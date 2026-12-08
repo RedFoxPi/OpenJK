@@ -131,6 +131,10 @@ struct vkShaderRgbWave_t
 };
 static std::unordered_map<std::string, vkShaderRgbWave_t> s_shaderRgbWave;
 
+// Shaders whose first stage declares `rgbGen lightingDiffuse` or
+// `rgbGen lightingDiffuseEntity` - see VK_ShaderUsesEntityLighting.
+static std::unordered_map<std::string, bool> s_shaderRgbLighting;
+
 // Whether the first stage declares ANY `tcGen` keyword at all, keyed by
 // shader name - not which kind. Exists purely as a safety gate for
 // RE_LoadWorldMap's map-image fallback (tr_world.cpp): `tcGen environment`
@@ -249,6 +253,10 @@ static std::unordered_map<std::string, int> s_shaderAlphaFunc;
 // vkGlobals_t::worldPipelineAlphaDepthWrite's own comment (tr_local.h).
 static std::unordered_map<std::string, bool> s_shaderDepthWrite;
 
+// Shaders whose shader-level `cull` keyword turns face culling off
+// (`cull none`/`twosided`/`disable`) - see VK_GetShaderTwoSided.
+static std::unordered_map<std::string, bool> s_shaderTwoSided;
+
 static vkBlendMode_t BlendFactorsToMode( const char *src, const char *dst )
 {
 	if ( !Q_stricmp( src, "GL_ONE" ) && !Q_stricmp( dst, "GL_ONE" ) )
@@ -317,12 +325,14 @@ static void ParseShaderFile( const char *text )
 		vkShaderRgbConst_t rgbConst = {};
 		bool haveRgbWave = false;
 		vkShaderRgbWave_t rgbWave = {};
+		bool rgbLighting = false;
 		bool hasTcGen = false;
 		bool tcGenEnvironment = false;
 		std::string mapImage;
 		bool clampMap = false;
 		int alphaFuncMode = 0;
 		bool depthWriteKeyword = false;
+		bool twoSided = false;
 
 		while ( depth > 0 )
 		{
@@ -350,6 +360,23 @@ static void ParseShaderFile( const char *text )
 				{
 					inFirstStage = false;
 					sawFirstStage = true;
+				}
+				continue;
+			}
+
+			// Shader-level `cull`, same values as rd-vanilla's ParseShader
+			// (tr_shader.cpp): none/twosided/disable draw both sides.
+			// back/backside/backsided (CT_BACK_SIDED, culls the other way)
+			// is treated as two-sided too, since only one culled pipeline
+			// direction exists here - drawing an extra side is the safe
+			// failure, culling the visible one is not.
+			if ( depth == 1 && !Q_stricmp( tok, "cull" ) )
+			{
+				const char *mode = COM_ParseExt( &p, qfalse );
+				if ( !Q_stricmp( mode, "none" ) || !Q_stricmp( mode, "twosided" ) || !Q_stricmp( mode, "disable" ) ||
+					!Q_stricmp( mode, "back" ) || !Q_stricmp( mode, "backside" ) || !Q_stricmp( mode, "backsided" ) )
+				{
+					twoSided = true;
 				}
 				continue;
 			}
@@ -478,7 +505,11 @@ static void ParseShaderFile( const char *text )
 			if ( depth == 2 && inFirstStage && !Q_stricmp( tok, "rgbGen" ) )
 			{
 				std::string a = COM_ParseExt( &p, qfalse );
-				if ( !Q_stricmp( a.c_str(), "const" ) )
+				if ( !Q_stricmp( a.c_str(), "lightingDiffuse" ) || !Q_stricmp( a.c_str(), "lightingDiffuseEntity" ) )
+				{
+					rgbLighting = true;
+				}
+				else if ( !Q_stricmp( a.c_str(), "const" ) )
 				{
 					const char *paren = COM_ParseExt( &p, qfalse );
 					if ( !strcmp( paren, "(" ) )
@@ -658,6 +689,16 @@ static void ParseShaderFile( const char *text )
 		if ( haveRgbWave && s_shaderRgbWave.find( name ) == s_shaderRgbWave.end() )
 		{
 			s_shaderRgbWave[name] = rgbWave;
+		}
+		if ( twoSided && s_shaderTwoSided.find( name ) == s_shaderTwoSided.end() )
+		{
+			s_shaderTwoSided[name] = true;
+		}
+		if ( s_shaderRgbLighting.find( name ) == s_shaderRgbLighting.end() )
+		{
+			// Recorded for every parsed shader (not just lit ones) so the
+			// first definition wins, like every other table here.
+			s_shaderRgbLighting[name] = rgbLighting;
 		}
 		if ( hasTcGen && s_shaderHasTcGen.find( name ) == s_shaderHasTcGen.end() )
 		{
@@ -914,6 +955,22 @@ bool VK_GetShaderRgbWave( const char *name, float *base, float *amp, float *phas
 // Whether a shader's first stage declares any `tcGen` keyword at all (see
 // RE_LoadWorldMap's map-image-fallback safety gate, tr_world.cpp, the only
 // caller, and s_shaderHasTcGen's own comment for why).
+// Whether a model surface drawn with this shader gets the entity's light
+// grid lighting, matching rd-vanilla (tr_shader.cpp): a shader with no
+// script definition becomes an implicit default whose single stage is
+// `rgbGen lightingDiffuse` (models are LIGHTMAP_NONE); a scripted shader is
+// lit only if its stage says `rgbGen lightingDiffuse(Entity)` - otherwise
+// its rgbGen defaults to identity (fullbright). Only the first stage is
+// considered, like every lookup in this file. lightingDiffuseEntity's
+// extra entity-colour multiply is not applied.
+bool VK_ShaderUsesEntityLighting( const char *name )
+{
+	VK_LoadShaderScripts();
+
+	auto it = s_shaderRgbLighting.find( VK_StripShaderNameExtension( name ) );
+	return it == s_shaderRgbLighting.end() || it->second;
+}
+
 bool VK_ShaderHasTcGen( const char *name )
 {
 	VK_LoadShaderScripts();
@@ -997,6 +1054,18 @@ int VK_GetShaderAlphaFunc( const char *name )
 // closes). RE_LoadWorldMap (tr_world.cpp), the only caller, stores this
 // per-batch to pick vk.worldPipelineAlphaDepthWrite over the default
 // vk.worldPipelineAlpha.
+// Whether a shader draws both faces (shader-level `cull none` and friends).
+// false - rd-vanilla's default CT_FRONT_SIDED - for every other shader,
+// including names with no script definition at all (an implicit default
+// shader is front-sided too).
+bool VK_GetShaderTwoSided( const char *name )
+{
+	VK_LoadShaderScripts();
+
+	auto it = s_shaderTwoSided.find( VK_StripShaderNameExtension( name ) );
+	return it != s_shaderTwoSided.end() && it->second;
+}
+
 bool VK_GetShaderDepthWrite( const char *name )
 {
 	VK_LoadShaderScripts();

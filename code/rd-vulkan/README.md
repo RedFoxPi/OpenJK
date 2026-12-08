@@ -1971,6 +1971,10 @@ touch this code)
 
 ## Overbright brightness bug (Ghoul2 characters and any real sky texture)
 
+**Later correction**: the `2.0` this section keeps for lightmapped world
+geometry was itself wrong - see "World lightmaps were drawn at twice
+vanilla's brightness". Every draw uses `1.0` now.
+
 A user directly reported that Vulkan screenshots read "much brighter" than
 `rd-vanilla`'s, across scenes with no obvious connection to the character-
 animation investigation above - the wrong pose was one bug, this was a
@@ -4164,6 +4168,10 @@ screenshot diff.
 
 ## `rgbGen lightingDiffuse` investigated and declined (real usage exists, but not a safe or well-scoped fix)
 
+**Superseded for models**: the light grid now exists and lights model
+surfaces - see "Models are lit from the BSP light grid" below. The
+plain-world-surface case discussed here is still not applied.
+
 Same evidence bar as `rgbGen exactVertex` and `tcMod rotate` above: real
 per-map usage exists, but implementing it correctly is either architecturally
 out of scope for one step or would deliberately make a currently-fine-looking
@@ -4591,10 +4599,12 @@ necessarily adjacent at all) - breaking the exact same assertion a second,
 different way.
 
 **Fix**: `VK_ResetGhoul2AnimHandles()` (tr_model.cpp) clears just this
-numbering overlay, called from `VK_ShutdownWorld` (tr_world.cpp) - which
-already runs at the start of every single `RE_LoadWorldMap`, i.e. exactly
-once per real level load, matching `level.knownAnimFileSets`'s own
-per-level lifecycle precisely. Deliberately does *not* touch
+numbering overlay once per real level load, matching
+`level.knownAnimFileSets`'s own per-level lifecycle. (It was first called
+from `VK_ShutdownWorld`, which turned out to run *after* the game had
+already precached the new level's handles and caused wrong animations. It
+now runs from `RE_SVModelInit` instead; see "Wrong animations from a
+mistimed anim-handle reset" below.) Deliberately does *not* touch
 `VK_LoadGhoul2Skeleton`'s own separate by-filename cache: a `.gla` already
 parsed on an earlier level (`_humanoid.gla` itself, almost certainly,
 since nearly every level needs it) is still found there and reused
@@ -4612,82 +4622,195 @@ completed cleanly end to end with no assertion and a clean shutdown -
 `_humanoid_yavin1.gla` (yavin1) all loaded successfully in that one run,
 the exact precache sequence that used to fail.
 
-## A real, pre-existing wrong-animation bug (`animModelIndexOffset` shared across bone regions)
+## Wrong animations from a mistimed anim-handle reset
 
-Same user, immediately after the crash fix above: "Before the fix the
-animations were fine - after the fix they are not the right ones." A
-misleading symptom to chase, because it turned out to have nothing to do
-with the crash fix at all - two clarifying questions confirmed the wrong
-clip shows up even on the very first map of a session, which rules out
-anything about `VK_ResetGhoul2AnimHandles` (that only changes behavior from
-the *second* map onward - resetting an already-empty cache on the first map
-is a no-op). What actually changed for the user was simply that the crash
-fix let a real campaign playthrough run long enough, through enough
-scripted cutscenes, to *notice* a bug that predates this whole session's
-work: "Implement Ghoul2 SetAnimIndex/GetAnimIndex" (an earlier checkpoint).
+The fix for the second-map crash above (resetting the Ghoul2 anim-handle
+numbering in `VK_ShutdownWorld`) made NPCs play the wrong animation clips,
+even on the first map of a session. A user reported it ("before the fix the
+animations were fine"). An intermediate attempt at a fix (per-bone
+anim-index offsets) was wrong and has been reverted.
 
-**Root cause**: `CGhoul2Info::animModelIndexOffset` (set by
-`G2API_SetAnimIndex`) picks which "_humanoid" family `.gla` file a live pose
-samples its animation frames from - 0 for the ordinary base
-`_humanoid.gla`, 1 for that map's own cinematic-only
-`_humanoid_<mapname>.gla` override (see `VK_PrecacheGhoul2AnimHandle`'s own
-comment). It is one field on the whole `CGhoul2Info` instance. But
-`game/bg_panimate.cpp` calls `G2API_SetAnimIndex` up to *twice* per
-`PM_SetAnimFinal` invocation - once immediately before torso's own
-`G2API_SetBoneAnimIndex(torsBone, ...)`, again immediately before legs' own
-`G2API_SetBoneAnimIndex(bodyBone, ...)` - and these two body regions'
-animations change independently over time (a torso gesture can still be
-mid-playback frames after legs already moved on to a new walk cycle, or
-vice versa). `VK_ResolveGhoul2SkeletonIndex` used to read
-`ghlInfo->animModelIndexOffset` live, once, for the *entire* skeleton's pose
-computation - so whichever body region's `SetAnimIndex` call happened most
-recently silently decided which `.gla`'s frame table *every other region's*
-already-set, still-playing track got sampled against too. A torso gesture
-sourced from a map's cinematic `.gla` (offset 1) landing after legs'
-ordinary walk cycle (whose stored `startFrame`/`endFrame` only mean
-something against the *base* `.gla`'s frame table) would make legs play
-back whatever frame numbers happen to land at those indices in the
-*cinematic* file instead - a genuinely different, wrong animation clip, not
-a corrupted mesh or a frozen pose (matching exactly what the user
-described).
+**Root cause**: the reset ran at the wrong point in SP's map-load order:
+`SV_SpawnServer` → `re.SVModelInit()` → `SV_InitGameProgs()` (the game's
+`G_ParseAnimFileSet` precaches `_humanoid.gla`, then
+`_humanoid_<map>.gla`, and stores the handles) → later the client's
+`CG_Init` → `RE_LoadWorldMap` → `VK_ShutdownWorld`. Resetting in
+`VK_ShutdownWorld` wiped the handles the game had *just* been given, so
+later lookups resolved them to different skeletons.
 
-**Fix**: `VulkanGhoul2AnimState` (the per-bone live animation-state struct,
-tr_model.cpp) gained `animIndexOffset`, captured once at
-`VK_SetGhoul2BoneAnim` call time from `ghlInfo->animModelIndexOffset` -
-exactly the same "frozen snapshot" pattern this struct's `blendFrame`/
-`blendStartTime` fields already used for the same reason (a value that can
-change out from under an in-flight animation must be captured when the
-track is set, not re-read live later). `VulkanGhoul2BonePose` (one bone's
-resolved per-frame pose data) gained `header`/`numFrames`, now resolved
-*per bone-track* in `VK_ResolveGhoul2BonePose` from that track's own
-captured offset (via a new `VK_ResolveGhoul2SkeletonIndexForOffset`,
-factored out of the existing per-instance resolver) instead of one shared
-header for the whole skeleton computed once in `VK_ComputeGhoul2Pose`.
-`VK_ComputeGhoul2BoneRecursive` now reads each bone's own resolved
-`header`/`numFrames` from its `VulkanGhoul2BonePose` rather than a
-parameter shared across the whole hierarchy walk. The bone *hierarchy*
-itself (names/parents/bind pose) still comes from one fixed skeleton for
-the whole call, unchanged - every "_humanoid" family `.gla` variant shares
-byte-identical hierarchy by real-game convention (that's the whole
-precondition the offset-swap mechanism relies on to begin with), only the
-*animation frame data* a given bone-track samples needed to vary
-per-track. Also fixed the same class of staleness in
-`VK_SetGhoul2BoneAnim`'s own blend-snapshot capture: the frame count used
-to clamp a blend-from snapshot now comes from the *old*, about-to-be-
-replaced track's own captured offset (a new
-`VK_GetGhoul2NumFramesForOffset`), not `ghlInfo`'s current offset - which,
-by the time a blend snapshot is captured, may already have been overwritten
-for the *new* track being set on a different bone region.
+**Fix**: the reset moved to `RE_SVModelInit` (tr_init.cpp), where
+rd-vanilla resets its own `tr.numModels`, i.e. before the game precaches
+anything for the new level. `VK_ShutdownWorld` no longer touches it.
+`G2API_SetAnimIndex` also now matches vanilla when the index changes: it
+clears that instance's running bone animations and angle overrides
+(`VK_ClearGhoul2BoneState`), like vanilla clearing `BONE_ANIM_TOTAL` and
+`BONE_ANGLES_TOTAL` on every bone.
 
-**Verified**: warning-free rebuild, full SP scene suite clean on all 5
-scenes. Directly re-ran the same academy1 → yavin1 multi-map reproduction
-used to verify the crash fix, this time comparing the *pose*, not just
-crash-freedom: before this fix, yavin1's second-map load (reached via
-academy1 first, in one session) rendered a visibly different camera
-framing/pose than a fresh single-map `devmap yavin1` load at the exact same
-simulated time (`waittime 4800`, deterministic via `fixedtime`) - direct
-evidence of a real divergence, not session noise. After this fix, both
-scenarios render pixel-for-pixel the same pose at that instant.
+**Verified**: academy1 NPC poses match rd-vanilla at the same simulated
+time. A three-map session (academy1 → yavin1 → yavin1b) loads all three
+cinematic GLAs with no "Cinematic GLA was not loaded after the normal GLA"
+error, and yavin1's player pose matches vanilla.
+
+## Second side-by-side review: lighting, fog, culling, and several real bugs
+
+A full vanilla-vs-Vulkan screenshot comparison (all five suite scenes plus
+the yavin1b cutscene and a three-map session), measured as the per-pixel
+brightness ratio Vulkan/vanilla, not just eyeballed. Before this pass every
+scene was `MAJOR_DIFF` in `diff.py`, with median ratios of 2.02 (academy1),
+2.04 (yavin1), 2.61 (vjun1) and 2.63 (hoth2). After it, every scene is
+`MINOR_DIFF`, with medians of 1.005 (academy1), 1.00 (yavin1), 1.08 (vjun1)
+and 1.10 (hoth2).
+
+### World lightmaps were drawn at twice vanilla's brightness
+
+`world.frag` multiplied every lightmapped surface by 2.0, a Quake 3
+"overbright bits" assumption. rd-vanilla with its actual defaults
+(`r_overBrightBits 0`, `r_mapOverBrightBits 0`; nothing in the game data
+overrides them) draws plain `texture * lightmap`. `tr.overbrightBits` is
+forced to 0 without hardware gamma or when windowed anyway. The median
+brightness ratio on academy1 and yavin1 was 2.02-2.04, exactly that
+factor. **Fix**: the factor is 1.0 for every world draw, and
+`r_mapOverBrightBits` (registered with vanilla's name, default and flags)
+is applied at load time to lightmap texels, vertex colours and light-grid
+colours by `VK_ColorShiftLightingBytes`, a port of
+`R_ColorShiftLightingBytes`. With the default cvar that is a no-op.
+
+### Models are lit from the BSP light grid (`rgbGen lightingDiffuse`)
+
+This replaces "`rgbGen lightingDiffuse` investigated and declined" above
+for models. Characters and static `.md3` props were drawn unlit
+(fullbright texture). In vanilla they get the light grid, very visibly in
+vjun1 (warm orange cockpit, whose interior is a static `.md3`) and yavin1
+(dark interior). Implemented as a port:
+
+- `VK_LoadLightGrid` (tr_world.cpp): `R_LoadLightGrid` +
+  `R_LoadLightGridArray`. It reads worldspawn `gridsize` (default
+  64 64 128), derives origin and bounds from the world model, and rejects
+  the same array-size mismatch vanilla does.
+- `VK_SetEntityLightingPush`: `R_SetupEntityLightingGrid` (trilinear
+  8-cell blend, skips in-wall cells, renormalizes, applies light-style
+  colours from `RE_SetLightStyle`, then `r_ambientScale 0.5` /
+  `r_directedScale 1`) plus `R_SetupEntityLighting`: `RF_LIGHTING_ORIGIN`,
+  the flat 150/150 + sun-direction fallback without a grid or for
+  `RDF_NOWORLDMODEL` views, the `RF_MORELIGHT` (+96) or minimum (+32)
+  ambient add, the ambient clamp, and the light direction moved into
+  entity space. **Dynamic lights are not added.**
+- `world.vert` evaluates `RB_CalcDiffuseColor` per vertex. The values
+  travel in three previously unused push-constant slots (`fogStart.w`,
+  `turb.zw`) as unorm8/snorm8, so `vkWorldPushConstants_t` stays at 144
+  bytes (a `static_assert` guards that).
+- Model normals: Ghoul2 bind-pose normals are skinned with the bones'
+  rotation (like `RB_SurfaceGhoul`), and MD3 lat/long normals are decoded
+  like `LerpMeshVertexes`.
+- Which surfaces are lit follows vanilla (`VK_ShaderUsesEntityLighting`):
+  a shader with no script definition becomes an implicit
+  `rgbGen lightingDiffuse` default (models are `LIGHTMAP_NONE`). A scripted
+  shader is lit only if its first stage says `rgbGen lightingDiffuse` or
+  `lightingDiffuseEntity`; otherwise it stays fullbright, i.e. identity.
+  `lightingDiffuseEntity`'s extra entity-colour multiply is not applied.
+
+### Models are fogged
+
+hoth2's fog vanished from part of the view once the MD3 shader fallback
+(below) made its background mountains, which are static `.md3` props,
+draw at all: model draws never got fog. Vanilla fogs entities too
+(`R_GComputeFogNum`/`R_ComputeFogNum`: a local fog volume, else the
+global fog, whose bounds are the whole world). `VK_SetEntityFogPush` now
+applies the map's global fog to every model draw. The camera goes into
+entity-local space because `world.vert` measures distance from the
+untransformed vertex, and distances are divided by the entity's scale.
+Local fog volumes are not applied to entities, because their bounds aren't
+kept.
+
+### Back-face culling for world geometry
+
+Every world surface drew both faces, so additive volumes were seen through
+their own back side and counted twice. academy1's `textures/common/
+dark_dust` light shafts made the upper half of that scene 1.4-1.8x too
+bright. Vanilla culls by default (`CT_FRONT_SIDED`) unless the shader says
+`cull none`/`twosided`/`disable`. **Fix**: face-culled copies of the four
+world pipelines (`vk.worldPipelineCulled` and friends), and a parsed
+shader-level `cull` keyword (`VK_GetShaderTwoSided`, stored per batch as
+`WorldSurfaceBatch::twoSided`). `back`/`backsided` is treated as
+two-sided, the safe direction. The cull direction was checked, not
+assumed: `VK_CULL_MODE_BACK_BIT` turned academy1 inside out, and
+`VK_CULL_MODE_FRONT_BIT` (with the pipeline's CCW front face) matches
+vanilla's `glCullFace(GL_FRONT)`. The hole that made an earlier culling
+attempt get reverted (see the back-face culling entry under "What's not
+implemented yet") came from culling two-sided shaders. With `cull`
+honoured, a culled vs. unculled capture of all four maps differs only in
+random snow and rain particles. Models still draw both faces.
+
+### Alpha-tested and alpha-blended surfaces that were skipped
+
+- **Models**: the MD3 loader's shader-name fallback skipped alpha-tested
+  shaders, and model draws couldn't alpha-test. yavin's tree canopies
+  (`tree2_b`, `tree09a_b`, ... `alphaFunc GE128`) were missing, leaving
+  bare trunks, and so was the grass. `GhoulSurfaceDraw::alphaFunc` is now
+  pushed per surface as `uvScale.w`, so world.frag discards like it does
+  for world geometry. Ghoul2 surfaces get it too.
+- **World**: the map-image fallback now also allows `BLEND_ALPHA` shaders,
+  under the same `tcGen` safety condition as additive ones. yavin1b's
+  stream and waterfall (`textures/h_evil/lakewater`/`wfall`) were missing
+  outright. Only their first stage is drawn (no `$lightmap` multiply or
+  later stages), so the water is lighter than vanilla's.
+- The MD3 loader now also falls back to the shader's first-stage `map`
+  for opaque shaders (yavin1/yavin1b's boulders and stream banks,
+  `models/map_objects/yavin/ymix_b`).
+
+### Other real bugs fixed in this pass
+
+- **2D drawn into a 640x480 corner**: SP's 2D API is always a fixed
+  640x480 virtual screen (`RB_SetGL2D`'s `qglOrtho(0, 640, 480, 0, 0, 1)`).
+  `VK_DrawQuad` used the swapchain size instead, so every menu filled only
+  the top-left 640x480 of a larger window.
+- **Deadlock after an `ERR_DROP`**: a `Com_Error` longjmps out of
+  `SCR_UpdateScreen` mid-frame, so that frame's `RE_EndFrame` never runs.
+  The next `RE_BeginFrame` then waited forever on a fence it had already
+  reset. Seen on yavin1b. `RE_BeginFrame` now finishes a still-open frame
+  first.
+- **yavin1b dropped to the menu** ("reliable command was cycled out"):
+  `G2API_PrecacheGhoul2Model` only handled `.gla`, so the game's howler
+  precache path issued extra configstring commands, 65 before the first
+  snapshot against a limit of 64. It now returns a real handle for any
+  model file (`VK_PrecacheModelHandle`), like vanilla's
+  `RE_RegisterModel`. `G2API_GetAnimFileNameIndex` returns the `.glm`'s
+  real `animName`, or `""` as vanilla does. yavin1b's server command
+  stream now matches vanilla's.
+- **On-screen diagnostic text**: ten capped "first frames" diagnostics
+  (`sprite/oriented-quad entities: ...`, `ghoul2: ... sub-model(s)`,
+  frustum-cull counts, ...) printed with `PRINT_ALL` and so appeared as
+  console notify lines over gameplay, which vanilla never shows. They are
+  `PRINT_DEVELOPER` now; run with `+set developer 1` to see them.
+- **Test harness**: the engine loads the SP game module only from the
+  homepath/basepath `base` or an OpenJK mod dir, never from the exe's own
+  directory, so `run_capture.sh` now copies `jagame*.so` into the fresh
+  homepath. Without that, every scene failed with "Failed to load jagame
+  library".
+
+### Investigated, not a bug: yavin1b's cutscene framing
+
+The yavin1b cutscene showed visibly different framing between renderers at
+the same `waittime`. Logging both renderers' refdefs showed identical
+camera paths (origin, direction, FOV) up to the shot change. Vanilla
+happened to spend one ~200 ms frame at the cut (game time 5950 → 6150), so
+its screenshot caught the first frame of the new shot. Vulkan was already
+160 ms into the same shot, where the scripted camera tilts down. It's
+screenshot timing, not projection or camera input.
+
+### Still different (known, not fixed here)
+
+- Menu: the animated star field inside the main menu's circle and the
+  mouse cursor are not drawn.
+- Dynamic lights don't affect anything, models included.
+- Multi-stage shaders still draw only their first stage (yavin1b's water,
+  for example).
+- `r_overBrightBits` (the hardware-gamma half of overbright) isn't
+  implemented, so this renderer never brightens beyond vanilla's default
+  look.
+- `VK_LoadGhoul2Model` still logs "no drawable surfaces" for some
+  `model.glm` loads with skin 0 (kyle, luke, ...), and failing loads
+  aren't negatively cached.
 
 ## What's actually implemented
 
@@ -4845,7 +4968,10 @@ scenarios render pixel-for-pixel the same pose at that instant.
   "Real per-vertex colour" below) baked per-vertex colour apply. No shadows
   other than what's already baked into those; nothing moves, casts, or
   receives a dynamic shadow.
-- BSP visibility (PVS) culling and back-face culling for world geometry -
+- BSP visibility (PVS) culling. (Back-face culling for world geometry *is*
+  implemented now - see "Back-face culling for world geometry" above; the
+  history below is kept for why the first attempt was reverted.) Formerly:
+  BSP visibility (PVS) culling and back-face culling for world geometry -
   view-frustum culling *is* implemented (see "3D world geometry" above),
   but every surface potentially in view is still submitted regardless of
   whether the level's BVH/PVS data would say it's actually occluded by
@@ -4942,7 +5068,9 @@ scenarios render pixel-for-pixel the same pose at that instant.
   "hoth2's missing terrain" above) now also covers a `BLEND_ADDITIVE`
   shader specifically when it has no `tcGen` (see the `rgbGen const`
   section above for exactly why that's the safe line, not blend mode
-  alone) - a `BLEND_ALPHA` shader needing the fallback is still unresolved.
+  alone). A `BLEND_ALPHA` shader needing the fallback is now covered
+  too, under the same `tcGen` condition - see "Alpha-tested and
+  alpha-blended surfaces that were skipped" above.
 - Cinematics (`DrawStretchRaw`/`UploadCinematic`), dissolves, tag queries
   (`R_LerpTag` - real vanilla's own MD3-only implementation already returns
   identity/zero for every real Ghoul2 weapon model this game actually ships

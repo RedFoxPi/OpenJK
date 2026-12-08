@@ -37,6 +37,7 @@ cvar_t *se_language = nullptr;
 cvar_t *com_buildScript = nullptr;
 cvar_t *r_lodbias = nullptr;
 cvar_t *r_ghoul2AnimDebug = nullptr;
+cvar_t *r_mapOverBrightBits = nullptr;
 
 extern void R_InitFonts( void );
 extern void R_ShutdownFonts( void );
@@ -1018,7 +1019,7 @@ static void VK_CreateWorldPipeline( void )
 	dynState.dynamicStateCount = 2;
 	dynState.pDynamicStates = dynStates;
 
-	VkGraphicsPipelineCreateInfo pipeInfos[5] = {};
+	VkGraphicsPipelineCreateInfo pipeInfos[9] = {};
 	pipeInfos[0] = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
 	pipeInfos[0].stageCount = 2;
 	pipeInfos[0].pStages = stages;
@@ -1053,13 +1054,35 @@ static void VK_CreateWorldPipeline( void )
 	pipeInfos[4].pDepthStencilState = &depthStencil;
 	pipeInfos[4].pColorBlendState = &colorBlendAlpha;
 
-	VkPipeline pipelines[5] = {};
-	VK_Check( vkCreateGraphicsPipelines( vk.device, VK_NULL_HANDLE, 5, pipeInfos, nullptr, pipelines ), "vkCreateGraphicsPipelines (world)" );
+	// Face-culled copies of the four world pipelines above (not the sky's),
+	// for batches whose shader is front-sided - rd-vanilla's default
+	// CT_FRONT_SIDED, i.e. every shader without `cull none`/`twosided`. See
+	// vkGlobals_t::worldPipelineCulled's comment (tr_local.h).
+	// VK_CULL_MODE_FRONT_BIT with this pipeline's CCW frontFace: like
+	// rd-vanilla's glCullFace(GL_FRONT) under GL's default CCW front face
+	// (GL_Cull, tr_backend.cpp) - Quake 3 BSP and model triangles are wound
+	// clockwise as seen from their visible side. Checked on academy1: BACK
+	// culled the visible faces (inside-out room), FRONT matches vanilla.
+	VkPipelineRasterizationStateCreateInfo rasterCulled = raster;
+	rasterCulled.cullMode = VK_CULL_MODE_FRONT_BIT;
+	const int culledSource[4] = { 0, 2, 3, 4 };
+	for ( int i = 0; i < 4; i++ )
+	{
+		pipeInfos[5 + i] = pipeInfos[culledSource[i]];
+		pipeInfos[5 + i].pRasterizationState = &rasterCulled;
+	}
+
+	VkPipeline pipelines[9] = {};
+	VK_Check( vkCreateGraphicsPipelines( vk.device, VK_NULL_HANDLE, 9, pipeInfos, nullptr, pipelines ), "vkCreateGraphicsPipelines (world)" );
 	vk.worldPipeline = pipelines[0];
 	vk.skyPipeline = pipelines[1];
 	vk.worldPipelineAlpha = pipelines[2];
 	vk.worldPipelineAdditive = pipelines[3];
 	vk.worldPipelineAlphaDepthWrite = pipelines[4];
+	vk.worldPipelineCulled = pipelines[5];
+	vk.worldPipelineAlphaCulled = pipelines[6];
+	vk.worldPipelineAdditiveCulled = pipelines[7];
+	vk.worldPipelineAlphaDepthWriteCulled = pipelines[8];
 
 	vkDestroyShaderModule( vk.device, vertModule, nullptr );
 	vkDestroyShaderModule( vk.device, fragModule, nullptr );
@@ -1293,6 +1316,9 @@ void R_Init( void )
 	// tr_local.h's comment for why this exists in both renderers with a
 	// matching name and output format.
 	r_ghoul2AnimDebug = ri.Cvar_Get( "r_ghoul2animdebug", "0", 0 );
+	// Same name/default/flags as rd-vanilla's registration (tr_init.cpp).
+	// Read by VK_ColorShiftLightingBytes (tr_world.cpp) when a map loads.
+	r_mapOverBrightBits = ri.Cvar_Get( "r_mapOverBrightBits", "0", CVAR_ARCHIVE_ND | CVAR_LATCH );
 
 	R_ImageLoader_Init();
 	R_InitFonts();
@@ -1346,6 +1372,10 @@ void VK_Shutdown( qboolean destroyWindow )
 	if ( vk.worldPipelineAlpha ) vkDestroyPipeline( vk.device, vk.worldPipelineAlpha, nullptr );
 	if ( vk.worldPipelineAdditive ) vkDestroyPipeline( vk.device, vk.worldPipelineAdditive, nullptr );
 	if ( vk.worldPipelineAlphaDepthWrite ) vkDestroyPipeline( vk.device, vk.worldPipelineAlphaDepthWrite, nullptr );
+	if ( vk.worldPipelineCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineCulled, nullptr );
+	if ( vk.worldPipelineAlphaCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAlphaCulled, nullptr );
+	if ( vk.worldPipelineAdditiveCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAdditiveCulled, nullptr );
+	if ( vk.worldPipelineAlphaDepthWriteCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAlphaDepthWriteCulled, nullptr );
 	if ( vk.worldPipelineLayout ) vkDestroyPipelineLayout( vk.device, vk.worldPipelineLayout, nullptr );
 	if ( vk.worldSampler ) vkDestroySampler( vk.device, vk.worldSampler, nullptr );
 	if ( vk.worldSamplerClamp ) vkDestroySampler( vk.device, vk.worldSamplerClamp, nullptr );
@@ -1635,14 +1665,23 @@ void R_ModelBounds( qhandle_t model, vec3_t mins, vec3_t maxs )
 	VectorClear( maxs );
 }
 void RE_GetLightStyle( int style, color4ub_t color ) { (void)style; color[0] = color[1] = color[2] = color[3] = 255; }
-void RE_SetLightStyle( int style, int color ) { (void)style; (void)color; }
+// Stored for light grid sampling (VK_SetEntityLightingPush, tr_world.cpp),
+// like rd-vanilla's styleColors.
+void RE_SetLightStyle( int style, int color ) { VK_SetLightStyle( style, color ); }
 void RE_GetBModelVerts( int bmodelIndex, vec3_t *vec, vec3_t normal ) { (void)bmodelIndex; (void)vec; (void)normal; }
 // Real implementation - tr_weather.cpp. See that file's own header comment
 // and tr_local.h's declarations for the full picture (a scoped port of
 // rd-vanilla's real tr_WorldEffects.cpp).
 void R_WorldEffectCommand( const char *command ) { VK_WorldEffectCommand( command ); }
 void RE_GetModelBounds( refEntity_t *refEnt, vec3_t bounds1, vec3_t bounds2 ) { (void)refEnt; VectorClear( bounds1 ); VectorClear( bounds2 ); }
-void RE_SVModelInit( void ) {}
+// Real rd-vanilla's RE_SVModelInit resets tr.numModels - the shared handle
+// space G_ParseAnimFileSet's cineGLAIndex == normalGLAIndex+1 check relies
+// on - and SV_SpawnServer calls it once per level, after the previous level
+// is torn down and before SV_InitGameProgs runs the new level's GLA
+// precache. That's exactly when this renderer's separate anim-handle
+// numbering must restart too: resetting any later (e.g. from the client's
+// RE_LoadWorldMap) wipes handles the game already registered for this map.
+void RE_SVModelInit( void ) { VK_ResetGhoul2AnimHandles(); }
 void R_InitWorldEffects( void ) { VK_InitWorldEffects(); }
 void R_ClearStuffToStopGhoul2CrashingThings( void ) {}
 qboolean R_inPVS( vec3_t p1, vec3_t p2 ) { (void)p1; (void)p2; return qtrue; }
@@ -1852,7 +1891,15 @@ void G2API_CopyGhoul2Instance( CGhoul2Info_v &from, CGhoul2Info_v &to, int model
 void G2API_DetachEnt( int *boltInfo ) { (void)boltInfo; }
 qboolean G2API_DetachG2Model( CGhoul2Info *ghlInfo ) { if ( !ghlInfo ) return qfalse; ghlInfo->mModelBoltLink = -1; return qtrue; }
 qboolean G2API_GetAnimFileName( CGhoul2Info *ghlInfo, char **filename ) { (void)ghlInfo; if ( filename ) *filename = nullptr; return qfalse; }
-char *G2API_GetAnimFileNameIndex( qhandle_t modelIndex ) { (void)modelIndex; return nullptr; }
+// Real rd-vanilla returns a .glm handle's mdxm->animName, and "" for any
+// other handle. NPC_Precache uses this on a G2API_PrecacheGhoul2Model
+// handle - see VK_PrecacheModelHandle (tr_model.cpp) for why that matters.
+char *G2API_GetAnimFileNameIndex( qhandle_t modelIndex )
+{
+	static char s_empty[1] = "";
+	const char *animName = VK_PrecachedModelAnimName( (int)modelIndex );
+	return animName ? const_cast<char *>( animName ) : s_empty;
+}
 char *G2API_GetAnimFileInternalNameIndex( qhandle_t modelIndex ) { (void)modelIndex; return nullptr; }
 // Real now - see G2API_SetAnimIndex's own comment below for the mechanism
 // this is the read side of (CGhoul2Info::animModelIndexOffset, already a
@@ -2211,8 +2258,13 @@ qhandle_t G2API_PrecacheGhoul2Model( const char *fileName )
 	{
 		return 0;
 	}
+	if ( !COM_CompareExtension( fileName, ".gla" ) )
+	{
+		// A .glm/.md3/etc. - see VK_PrecacheModelHandle (tr_model.cpp).
+		return (qhandle_t)VK_PrecacheModelHandle( fileName );
+	}
 	std::string name = fileName;
-	if ( COM_CompareExtension( fileName, ".gla" ) && name.size() > 4 )
+	if ( name.size() > 4 )
 	{
 		name.resize( name.size() - 4 );
 	}
@@ -2238,23 +2290,27 @@ void G2API_SaveGhoul2Models( CGhoul2Info_v &ghoul2 ) { (void)ghoul2; }
 // mechanism, NPC_stats.cpp - see VK_ResolveGhoul2SkeletonIndex's own
 // comment, tr_model.cpp, for the full story and why a matching
 // "_humanoid_<mapname>.gla" ships for every one of this checkout's 4 fixed
-// test maps). Just stores the offset - VK_ResolveGhoul2SkeletonIndex (used
-// by every place that computes a live pose) is what actually acts on it.
-// Real rd-vanilla (G2_API.cpp) also clears every bone slot's
-// BONE_ANIM_BLEND-family flags when the index actually changes, so a
-// blend-in-progress on some *other* bone doesn't carry a stale flag across
-// the switch; not replicated here (this renderer's simpler per-instance
-// animation state - VulkanGhoul2AnimState - doesn't track that flag the
-// same way, and the very next call on the same bone is always a fresh
-// SetBoneAnimIndex anyway per bg_panimate.cpp's own call pattern above) -
-// a known, minor, honestly-documented gap, not silently dropped.
+// test maps). VK_ResolveGhoul2SkeletonIndex (used by every place that
+// computes a live pose) resolves one .gla for the whole instance from this
+// offset, exactly like real rd-vanilla's
+// `animModel = R_GetModelByHandle(mdxm->animIndex + animModelIndexOffset)`.
+// When the index actually changes, real rd-vanilla (G2_API.cpp) also clears
+// BONE_ANIM_TOTAL and BONE_ANGLES_TOTAL on every bone of the instance -
+// every track still playing was set up with frame numbers from the previous
+// .gla, so it has to stop rather than keep playing against the new file.
+// bg_panimate.cpp calls this right before each torso/legs SetBoneAnimIndex,
+// so the region being animated gets its new track immediately.
 qboolean G2API_SetAnimIndex( CGhoul2Info *ghlInfo, const int index )
 {
 	if ( !ghlInfo )
 	{
 		return qfalse;
 	}
-	ghlInfo->animModelIndexOffset = index;
+	if ( ghlInfo->animModelIndexOffset != index )
+	{
+		ghlInfo->animModelIndexOffset = index;
+		VK_ClearGhoul2BoneState( ghlInfo );
+	}
 	return qtrue;
 }
 // boneName/index, setFrame, and blendTime are ignored - see

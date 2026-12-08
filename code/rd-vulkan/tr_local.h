@@ -64,6 +64,7 @@ extern cvar_t *r_lodbias;
 // answers "what is this NPC's animation state doing over time in each
 // renderer" directly, without re-deriving throwaway prints each time.
 extern cvar_t *r_ghoul2AnimDebug;
+extern cvar_t *r_mapOverBrightBits;
 
 #define MAX_VK_IMAGES 4096
 // vk.worldDescriptorPool/vk.ghoul2DescriptorPool's maxSets - deliberately a
@@ -283,7 +284,15 @@ struct PolyVertex
 // real formula's offset is amplitude-scaled) for the common no-turb case;
 // turb.y is `phase + time*frequency`, already precomputed CPU-side once
 // per distinct value (RE_RenderScene), same "not a separate time uniform"
-// approach fogStart.yz already uses for tcMod scroll. turb.zw unused.
+// approach fogStart.yz already uses for tcMod scroll.
+// ambientPacked/directedPacked/lightDirPacked (in what used to be the
+// unused fogStart.w and turb.zw, so the struct stays at 144 bytes) carry
+// one RT_MODEL entity's light-grid lighting (VK_SetEntityLightingPush,
+// tr_world.cpp): ambient and directed colour as unorm8 RGBA, the entity-
+// space light direction as snorm8 XYZ. ambientPacked's alpha byte is the
+// on/off flag - 0 (the zero-initialized default, and every world/sky/
+// effect draw) leaves fragColor alone; 255 makes world.vert replace it
+// with rd-vanilla's RB_CalcDiffuseColor result for that vertex's normal.
 // This field grows the push constant past 128 bytes (the Vulkan spec's
 // only *guaranteed* minimum) to 144 - a deliberate, evidence-based
 // tradeoff: real per-vertex world-position-dependent turbulence (`tcMod
@@ -302,10 +311,14 @@ struct vkWorldPushConstants_t
 	float mvp[16];
 	float camPos[4];
 	float fogColor[4];
-	float fogStart[4];
+	float fogStart[3];
+	uint32_t lightDirPacked;
 	float uvScale[4];
-	float turb[4];
+	float turb[2];
+	uint32_t ambientPacked;
+	uint32_t directedPacked;
 };
+static_assert( sizeof( vkWorldPushConstants_t ) == 144, "must match world.vert/world.frag's push_constant block" );
 
 typedef struct
 {
@@ -398,6 +411,17 @@ typedef struct
 	// one, `T2_Wedge_floorgrate`, that's a documented no-op here for an
 	// unrelated reason).
 	VkPipeline worldPipelineAlphaDepthWrite = VK_NULL_HANDLE;
+	// The same four pipelines with back-face culling, used for world batches
+	// whose shader is front-sided (rd-vanilla's default CT_FRONT_SIDED, every
+	// shader without `cull none`/`twosided` - WorldSurfaceBatch::twoSided).
+	// The originals above, which draw both faces, stay in use for two-sided
+	// shaders and for models. Drawing both faces doubled every additive
+	// volume seen through its own back side (academy1's `dark_dust` light
+	// shafts read ~1.5x too bright) - see README.md.
+	VkPipeline worldPipelineCulled = VK_NULL_HANDLE;
+	VkPipeline worldPipelineAlphaCulled = VK_NULL_HANDLE;
+	VkPipeline worldPipelineAdditiveCulled = VK_NULL_HANDLE;
+	VkPipeline worldPipelineAlphaDepthWriteCulled = VK_NULL_HANDLE;
 	VkSampler worldSampler = VK_NULL_HANDLE;
 	// Real `clampmap` addressing - see VK_GetShaderClampMap's own comment
 	// (tr_shader.cpp) and VK_BuildWorldDescriptorSet (tr_world.cpp), the
@@ -541,6 +565,15 @@ void VK_MultiplyMatrix( const float *a, const float *b, float *out );
 // tr_weather.cpp reaching into tr_world.cpp's own file-static fog state
 // directly.
 bool VK_HasWorldFog( void );
+// Fills camPos.xyz (entity-local) and the global fog for one RT_MODEL draw.
+// Fills the packed light-grid lighting for one RT_MODEL draw (tr_world.cpp).
+void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push );
+void VK_SetLightStyle( int style, int color );
+void VK_DecodeLatLong( int lat, int lng, float out[3] );
+// True if a model surface with this shader is lit by the entity's light
+// grid sample in rd-vanilla (tr_shader.cpp).
+bool VK_ShaderUsesEntityLighting( const char *name );
+void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push );
 void VK_GetWorldFogColor( float outColor[3] );
 void VK_SetWorldFogColor( const float color[3] );
 // Real implementation of the "ranged fog" API (RE_SetRangedFog, tr_init.cpp)
@@ -564,7 +597,7 @@ void RE_AddRefEntityToScene( const refEntity_t *re );
 // real RE_AddPolyToScene (tr_scene.cpp): callers routinely reuse/free verts
 // right after this call returns.
 void RE_AddPolyToScene( qhandle_t hShader, int numVerts, const polyVert_t *verts );
-void VK_DrawGhoul2Entities( const float *mvp, int currentTime );
+void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd );
 // Draws every poly queued this scene via RE_AddPolyToScene, plus every
 // RT_SPRITE/RT_ORIENTED_QUAD entity queued via RE_AddRefEntityToScene - see
 // its own comment in tr_model.cpp for the fan-to-triangle-list expansion,
@@ -668,15 +701,20 @@ static const int kG2BoltAnd = ( 1 << kG2BoltWidth ) - 1;
 // nullptr for an invalid modelCacheIndex, same convention as
 // VK_FindGhoul2Bone's -1.
 const char *VK_GetGhoul2GLAName( int modelCacheIndex );
-// VK_ComputeGhoul2Pose (computes every bone's object-space pose matrix for
-// one instance right now - see its own comment in tr_model.cpp for the
-// real, verified-against-rd-vanilla math, the per-bone hierarchy-
-// inheritance resolution, and its remaining deliberate scope cuts) takes a
-// VulkanGhoul2Model& (a tr_model.cpp-private type) since a per-bone-track
-// animation-file override needs to resolve *per bone* now, not once for the
-// whole call - see VulkanGhoul2BonePose::header's own comment for the real
-// bug that fixed - so it's `static` and only declared in tr_model.cpp; it
-// has no caller outside that file.
+// Computes every bone's object-space pose matrix for one instance right
+// now (see VK_ComputeGhoul2Pose's own comment in tr_model.cpp for the real,
+// verified-against-rd-vanilla math, the per-bone hierarchy-inheritance
+// resolution, and its remaining deliberate scope cuts). skeletonIndex is
+// VK_LoadGhoul2Skeleton's return value, not a model cache index. Clears
+// and leaves outBones empty on any invalid input. attachBase, if non-null,
+// replaces the fixed root-rotation constant every root bone would
+// otherwise seed its hierarchy walk with - see VK_DrawGhoul2Entities's own
+// comment ("Ghoul2 model-to-model attachment") for the one real case that
+// needs this: a sub-model attached to a bolt on a sibling sub-model within
+// the same entity (G2API_AttachG2Model) is seeded with that bolt's current
+// matrix instead of the ordinary fixed root rotation, so its own hierarchy
+// composes relative to the bolt rather than the entity's raw origin/axis.
+void VK_ComputeGhoul2Pose( int skeletonIndex, const CGhoul2Info *ghlInfo, int currentTime, std::vector<mdxaBone_t> &outBones, const mdxaBone_t *attachBase = nullptr );
 // Per-level animation-file-override handle space (G2API_SetAnimIndex/
 // GetAnimIndex/PrecacheGhoul2Model, tr_init.cpp) - see
 // VK_PrecacheGhoul2AnimHandle's own comment (tr_model.cpp) for the real
@@ -685,9 +723,16 @@ const char *VK_GetGhoul2GLAName( int modelCacheIndex );
 // Returns 0 (falsy) if the file doesn't exist, same as a failed
 // RE_RegisterModel in real vanilla.
 int VK_PrecacheGhoul2AnimHandle( const char *animNameNoExt );
+// G2API_PrecacheGhoul2Model for non-.gla files (a .glm, an .md3, ...) - a
+// handle in a range disjoint from the .gla handles above; 0 if the file
+// doesn't exist. VK_PrecachedModelAnimName returns a precached .glm's own
+// .gla name (mdxmHeader_t::animName; "" for a non-.glm), or nullptr for a
+// handle that isn't one of these. See VK_PrecacheModelHandle's comment.
+int VK_PrecacheModelHandle( const char *fileName );
+const char *VK_PrecachedModelAnimName( int handle );
 // Resets the above handle numbering - see this function's own comment
 // (tr_model.cpp) for the real per-level crash this fixes. Called from
-// VK_ShutdownWorld (tr_world.cpp), once per real level load.
+// RE_SVModelInit (tr_init.cpp), once per level, before the game's precache.
 void VK_ResetGhoul2AnimHandles( void );
 // Live per-instance, per-bone animation state (see VulkanGhoul2AnimState's
 // comment in tr_model.cpp for the real scope/simplifications) - backs
@@ -712,6 +757,9 @@ bool VK_GetGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex, int curren
 bool VK_PauseGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex, int currentTime );
 bool VK_IsGhoul2BoneAnimPaused( const CGhoul2Info *ghlInfo, int boneIndex );
 bool VK_StopGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex );
+// Clears all animation tracks and angle overrides on one instance - see
+// G2API_SetAnimIndex (tr_init.cpp) for why.
+void VK_ClearGhoul2BoneState( const CGhoul2Info *ghlInfo );
 // Real G2API_SetBoneAngles/SetBoneAnglesIndex (tr_init.cpp) - see this
 // function's own comment (tr_model.cpp) for the real G2_Generate_Matrix
 // formula it ports, and why only the BONE_ANGLES_POSTMULT flag is
@@ -763,6 +811,8 @@ int VK_GetShaderAlphaFunc( const char *name );
 // common case) - see this function's own comment (tr_shader.cpp) and
 // RE_LoadWorldMap/RE_RenderScene (the real consumers) for the actual fix.
 bool VK_GetShaderDepthWrite( const char *name );
+// Shader-level `cull none`/`twosided`/`disable` (tr_shader.cpp).
+bool VK_GetShaderTwoSided( const char *name );
 // First stage's `alphaGen portal <range>` numeric argument, or rd-vanilla's
 // own RB_SurfaceFlare default (30) if absent - see this function's own
 // comment (tr_shader.cpp) and RE_LoadWorldMap's MST_FLARE handling

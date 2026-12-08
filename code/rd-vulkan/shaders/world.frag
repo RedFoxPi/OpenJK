@@ -16,7 +16,8 @@ layout(push_constant) uniform PushConstants {
     // x = distance before which no fog applies (see below); yz = tcMod
     // scroll UV offset, already applied to fragUV in world.vert - not read
     // here
-    vec4 fogStart;
+    vec3 fogStart;
+    uint lightDirPacked; // entity lighting, world.vert only
     // xyz not read here (tcMod scale/tcGen-environment flag, both fully
     // handled in world.vert already - see vkWorldPushConstants_t's own
     // comment, tr_local.h). w = this batch's real alphaFunc mode (0=none,
@@ -29,19 +30,12 @@ void main() {
     // Baked lightmap, plus real per-vertex colour for vertex-lit surfaces
     // (fragColor, see below) - still no dynamic lights, see rd-vulkan/
     // README.md. pc.camPos.w carries a per-draw overbright factor
-    // (see vkWorldPushConstants_t's comment, tr_local.h) rather than a
-    // hardcoded 2.0: real BSP lightmaps are baked assuming the renderer
-    // doubles them back out at draw time ("overbright bits"), so world/sky
-    // draws pass 2.0 here - a reasonable approximation, not a verified match
-    // to rd-vanilla's own tone mapping - but Ghoul2 draws are paired with a
-    // plain white placeholder in the lightmap slot (this renderer has no
-    // real per-character lighting yet, see README.md), not an actual baked-
-    // and-compensated lightmap, so doubling it too would just be wrong: it
-    // silently rendered every character twice as bright as its own diffuse
-    // texture, not merely "unlit" - passing 1.0 there removes that extra,
-    // unearned doubling without pretending to add the real ambient/
-    // directional lighting rd-vanilla applies instead (still not
-    // implemented - this only removes a bug, it isn't the missing feature).
+    // (see vkWorldPushConstants_t's comment, tr_local.h). Every draw passes
+    // 1.0 today: rd-vanilla with its default cvars draws a plain
+    // texture * lightmap (any r_mapOverBrightBits boost is baked into the
+    // lightmap texels at load, VK_ColorShiftLightingBytes in tr_world.cpp).
+    // An earlier 2.0 here (Quake 3's "overbright bits") made every
+    // lightmapped surface twice as bright as vanilla - see README.md.
     // fragColor (WorldVertex::color) is real baked per-vertex colour for
     // vertex-lit surfaces, and a hardcoded (1,1,1,1) no-op for everything
     // else (real lightmapped world geometry, sky, Ghoul2) - see

@@ -49,6 +49,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <vector>
 #include <unordered_map>
 #include <string>
@@ -65,6 +66,15 @@ struct GhoulSurfaceDraw
 	// tr_init.cpp) against this baked draw-call list without needing to
 	// re-bake per-instance geometry - see that function's own comment.
 	int surfIndex;
+	// Whether this surface's shader gets the entity's light grid lighting
+	// (VK_ShaderUsesEntityLighting, tr_shader.cpp) - rd-vanilla's
+	// rgbGen lightingDiffuse, which every model shader without its own
+	// script definition implicitly uses.
+	bool entityLit;
+	// This surface's shader's alphaFunc mode (VK_GetShaderAlphaFunc, 0 =
+	// none), pushed as uvScale.w so world.frag discards like it does for
+	// world geometry - e.g. yavin's alpha-tested tree canopies and grass.
+	int alphaFunc;
 };
 
 // One vertex's CPU-side skinning inputs, parallel (same index) to the
@@ -79,6 +89,9 @@ struct GhoulSurfaceDraw
 struct GhoulSkinVertex
 {
 	float bindPos[3];
+	// Bind-pose normal (mdxmVertex_t::normal), skinned by the bones'
+	// rotation for the entity lighting in world.vert.
+	float bindNormal[3];
 	float uv[2];
 	int numWeights;
 	int boneIndex[iMAX_G2_BONEWEIGHTS_PER_VERT];
@@ -350,10 +363,15 @@ int VK_PrecacheGhoul2AnimHandle( const char *animNameNoExt )
 	return handle;
 }
 
-// Called from VK_ShutdownWorld (tr_world.cpp), which already runs at the
-// start of every RE_LoadWorldMap - i.e. once per real level load, matching
-// the real game code's own per-level lifecycle for the exact data this
-// handle space exists to support. A second, real crash from the same
+// Called from RE_SVModelInit (tr_init.cpp), the same per-level point where
+// real rd-vanilla resets tr.numModels: SV_SpawnServer calls it after the old
+// level is torn down and *before* SV_InitGameProgs runs the new level's
+// G_ParseAnimFileSet precache. It must not run any later: it originally ran
+// from VK_ShutdownWorld (the client's RE_LoadWorldMap), which in SP comes
+// after that precache, so it wiped the level's freshly registered handles
+// on every map - VK_ResolveGhoul2SkeletonIndex then never found the
+// cinematic GLA and played its frame numbers against the base GLA instead
+// (visibly wrong clips on every scripted NPC). A second, real crash from the same
 // underlying fragility this handle space's own comment already documents
 // (see VK_PrecacheGhoul2AnimHandle's comment above, "a real crash on
 // academy1"): that fix isolated this handle space from ordinary model
@@ -412,6 +430,72 @@ static int VK_Ghoul2AnimHandleSkeletonIndex( int handle )
 		return 0;
 	}
 	return s_animHandleSkeletonIndex[handle];
+}
+
+// G2API_PrecacheGhoul2Model for anything that isn't a .gla (a .glm player
+// model, a weapon .md3, ...). Real rd-vanilla returns an ordinary
+// RE_RegisterModel handle for these, and NPC_Precache (NPC_stats.cpp) then
+// passes a .glm's handle straight to G2API_GetAnimFileNameIndex to learn its
+// .gla, and calls G_ParseAnimFileSet with it - which parses the model's
+// animation.cfg/animevents.cfg and registers every animation-event sound
+// during spawn, so they go out in the gamestate. When this always returned
+// 0, that precache was skipped and those sounds were only registered once
+// the NPC actually spawned, arriving as extra reliable "cs" commands in the
+// client's first packet instead: yavin1b's howler alone pushed it to 65,
+// past the client's MAX_RELIABLE_COMMANDS (64) - an ERR_DROP ("a reliable
+// command was cycled out") right after loading. Kept out of the .gla handle
+// space above (see VK_PrecacheGhoul2AnimHandle's comment for why that space
+// must stay isolated) by using a disjoint handle range; only the .glm
+// header is read, nothing is uploaded - the real model loads when used.
+static const int VK_PRECACHED_MODEL_HANDLE_BASE = 0x100000;
+static std::unordered_map<std::string, int> s_precachedModelsByName;
+// A deque, not a vector: push_back never moves existing elements, so a
+// pointer VK_PrecachedModelAnimName handed out stays valid.
+static std::deque<std::string> s_precachedModelAnimNames; // index = handle - base
+
+int VK_PrecacheModelHandle( const char *fileName )
+{
+	if ( !fileName || !fileName[0] )
+	{
+		return 0;
+	}
+	auto cached = s_precachedModelsByName.find( fileName );
+	if ( cached != s_precachedModelsByName.end() )
+	{
+		return cached->second;
+	}
+
+	void *buffer = nullptr;
+	long len = ri.FS_ReadFile( fileName, &buffer );
+	if ( !buffer || len <= 0 )
+	{
+		return 0; // same as a failed RE_RegisterModel
+	}
+	std::string animName;
+	if ( COM_CompareExtension( fileName, ".glm" ) && len >= (long)sizeof( mdxmHeader_t ) )
+	{
+		const mdxmHeader_t *hdr = (const mdxmHeader_t *)buffer;
+		if ( hdr->ident == MDXM_IDENT && hdr->version == MDXM_VERSION )
+		{
+			animName.assign( hdr->animName, strnlen( hdr->animName, sizeof( hdr->animName ) ) );
+		}
+	}
+	ri.FS_FreeFile( buffer );
+
+	int handle = VK_PRECACHED_MODEL_HANDLE_BASE + (int)s_precachedModelAnimNames.size();
+	s_precachedModelAnimNames.push_back( animName );
+	s_precachedModelsByName[fileName] = handle;
+	return handle;
+}
+
+const char *VK_PrecachedModelAnimName( int handle )
+{
+	int index = handle - VK_PRECACHED_MODEL_HANDLE_BASE;
+	if ( index < 0 || (size_t)index >= s_precachedModelAnimNames.size() )
+	{
+		return nullptr;
+	}
+	return s_precachedModelAnimNames[index].c_str();
 }
 
 // Index 0 is reserved/invalid (mirrors CGhoul2Info::mModel's use as a
@@ -834,6 +918,9 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 					wv.pos[0] = verts[v].vertCoords[0];
 					wv.pos[1] = verts[v].vertCoords[1];
 					wv.pos[2] = verts[v].vertCoords[2];
+					wv.normal[0] = verts[v].normal[0];
+					wv.normal[1] = verts[v].normal[1];
+					wv.normal[2] = verts[v].normal[2];
 					wv.uv[0] = texCoords[v].texCoords[0];
 					wv.uv[1] = texCoords[v].texCoords[1];
 					wv.lightmapUV[0] = 0.0f;
@@ -849,6 +936,9 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 					sv.bindPos[0] = verts[v].vertCoords[0];
 					sv.bindPos[1] = verts[v].vertCoords[1];
 					sv.bindPos[2] = verts[v].vertCoords[2];
+					sv.bindNormal[0] = verts[v].normal[0];
+					sv.bindNormal[1] = verts[v].normal[1];
+					sv.bindNormal[2] = verts[v].normal[2];
 					sv.uv[0] = texCoords[v].texCoords[0];
 					sv.uv[1] = texCoords[v].texCoords[1];
 					sv.numWeights = G2_GetVertWeights( &verts[v] );
@@ -879,7 +969,8 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 				// init, destroyed once at renderer shutdown, unaffected by
 				// world reloads (see tr_init.cpp).
 				VkDescriptorSet descriptorSet = VK_BuildWorldDescriptorSet( vk.ghoul2DescriptorPool, img, vk.whiteImage );
-				drawSurfaces.push_back( { descriptorSet, firstIndex, (uint32_t)surf->numTriangles * 3, surfIndex } );
+				drawSurfaces.push_back( { descriptorSet, firstIndex, (uint32_t)surf->numTriangles * 3, surfIndex,
+					VK_ShaderUsesEntityLighting( shaderName->c_str() ), VK_GetShaderAlphaFunc( shaderName->c_str() ) } );
 			}
 			// No image resolved - same "skip rather than draw an opaque
 			// white quad" call as tr_world.cpp's RE_LoadWorldMap, and for
@@ -1048,13 +1139,26 @@ int VK_LoadMD3Model( const char *fileName )
 		{
 			// First shader only - the same "one texture per surface" scope this
 			// renderer already applies to world/Ghoul2 geometry (no multi-stage
-			// compositing). Unlike a .shader script's own name (RE_LoadWorldMap's
-			// VK_GetShaderMapImage fallback, tr_world.cpp), an MD3 surface's
-			// shader name is overwhelmingly already a direct texture path in
-			// practice - not worth threading that fallback through here too
-			// until a real model turns up that actually needs it.
+			// compositing). When the name isn't a texture file itself, fall
+			// back to its shader script's first-stage `map`, exactly like
+			// VK_LoadGhoul2Model above: yavin1/yavin1b's huge background
+			// boulders and stream banks (rock_b.md3/y_bank_b.md3, shader
+			// "models/map_objects/yavin/ymix_b", sometimes written with a
+			// stray ".jpg" - VK_GetShaderMapImage strips it, like vanilla's
+			// R_FindShader) were missing entirely without this. Same
+			// BLEND_OPAQUE gate. Alpha-tested shaders (yavin's grass_b/
+			// grass_tall_b and tree canopies, `alphaFunc GE128`) are drawn
+			// too: GhoulSurfaceDraw::alphaFunc makes world.frag discard.
 			const md3Shader_t *shaders = (const md3Shader_t *)( (const byte *)surf + surf->ofsShaders );
 			image_t *img = VK_FindImage( shaders[0].name );
+			if ( !img && VK_GetShaderBlendMode( shaders[0].name ) == BLEND_OPAQUE )
+			{
+				const char *mapImage = VK_GetShaderMapImage( shaders[0].name );
+				if ( mapImage )
+				{
+					img = VK_FindImage( mapImage );
+				}
+			}
 			if ( img )
 			{
 				const md3St_t *st = (const md3St_t *)( (const byte *)surf + surf->ofsSt );
@@ -1070,6 +1174,10 @@ int VK_LoadMD3Model( const char *fileName )
 					wv.pos[0] = xyz[v].xyz[0] * (float)MD3_XYZ_SCALE;
 					wv.pos[1] = xyz[v].xyz[1] * (float)MD3_XYZ_SCALE;
 					wv.pos[2] = xyz[v].xyz[2] * (float)MD3_XYZ_SCALE;
+					// Packed lat/long normal, decoded like rd-vanilla's
+					// LerpMeshVertexes (tr_surface.cpp) - for the entity
+					// lighting in world.vert.
+					VK_DecodeLatLong( ( xyz[v].normal >> 8 ) & 0xff, xyz[v].normal & 0xff, wv.normal );
 					wv.uv[0] = st[v].st[0];
 					wv.uv[1] = st[v].st[1];
 					wv.lightmapUV[0] = 0.0f;
@@ -1097,7 +1205,8 @@ int VK_LoadMD3Model( const char *fileName )
 				VkDescriptorSet descriptorSet = VK_BuildWorldDescriptorSet( vk.ghoul2DescriptorPool, img, vk.whiteImage );
 				// -1: plain .md3 statics have no Ghoul2 surface hierarchy to
 				// index into - see GhoulSurfaceDraw::surfIndex's own comment.
-				drawSurfaces.push_back( { descriptorSet, firstIndex, (uint32_t)surf->numTriangles * 3, -1 } );
+				drawSurfaces.push_back( { descriptorSet, firstIndex, (uint32_t)surf->numTriangles * 3, -1,
+					VK_ShaderUsesEntityLighting( shaders[0].name ), VK_GetShaderAlphaFunc( shaders[0].name ) } );
 			}
 			// No image resolved - skip rather than draw an opaque white quad,
 			// same call as tr_world.cpp's RE_LoadWorldMap and VK_LoadGhoul2Model
@@ -1256,19 +1365,14 @@ bool VK_GetGhoul2BoneBasePoseMat( int modelCacheIndex, int boneIndex, mdxaBone_t
 // never explicitly precached at all (most non-"_humanoid" models), or the
 // offset doesn't resolve to a loaded skeleton (points past whatever was
 // actually registered).
-// Explicit-offset core of the resolution - factored out so a caller that
-// needs to resolve against an offset *other* than ghlInfo's current live
-// value (VK_ResolveGhoul2BonePose, per-bone-track resolution - see that
-// function's own comment) can do so without a fake CGhoul2Info to read
-// from.
-static int VK_ResolveGhoul2SkeletonIndexForOffset( const VulkanGhoul2Model &model, int animIndexOffset )
+static int VK_ResolveGhoul2SkeletonIndex( const VulkanGhoul2Model &model, const CGhoul2Info *ghlInfo )
 {
-	if ( animIndexOffset != 0 )
+	if ( ghlInfo && ghlInfo->animModelIndexOffset != 0 )
 	{
 		int baseHandle = VK_FindGhoul2AnimHandle( model.baseAnimName.c_str() );
 		if ( baseHandle > 0 )
 		{
-			int altSkeletonIndex = VK_Ghoul2AnimHandleSkeletonIndex( baseHandle + animIndexOffset );
+			int altSkeletonIndex = VK_Ghoul2AnimHandleSkeletonIndex( baseHandle + ghlInfo->animModelIndexOffset );
 			if ( altSkeletonIndex > 0 )
 			{
 				return altSkeletonIndex;
@@ -1277,15 +1381,6 @@ static int VK_ResolveGhoul2SkeletonIndexForOffset( const VulkanGhoul2Model &mode
 	}
 	return model.skeletonIndex;
 }
-static int VK_ResolveGhoul2SkeletonIndex( const VulkanGhoul2Model &model, const CGhoul2Info *ghlInfo )
-{
-	return VK_ResolveGhoul2SkeletonIndexForOffset( model, ghlInfo ? ghlInfo->animModelIndexOffset : 0 );
-}
-
-// Defined further below (needs VulkanGhoul2BonePose/VulkanGhoul2AnimState,
-// which come later in file order) - forward declared here since this is its
-// first use. See its own definition for the real math/scope-cut comment.
-static void VK_ComputeGhoul2Pose( const VulkanGhoul2Model &model, int skeletonIndex, const CGhoul2Info *ghlInfo, int currentTime, std::vector<mdxaBone_t> &outBones, const mdxaBone_t *attachBase = nullptr );
 
 // Same contract as VK_GetGhoul2BoneBasePoseMat, but the bone's *currently
 // animated* world-space (relative to model root) matrix instead of its
@@ -1305,14 +1400,13 @@ bool VK_GetGhoul2BoneCurrentPoseMat( int modelCacheIndex, const CGhoul2Info *ghl
 	{
 		return false;
 	}
-	const VulkanGhoul2Model &model = s_ghoul2Models[modelCacheIndex];
-	int skeletonIndex = VK_ResolveGhoul2SkeletonIndex( model, ghlInfo );
+	int skeletonIndex = VK_ResolveGhoul2SkeletonIndex( s_ghoul2Models[modelCacheIndex], ghlInfo );
 	if ( skeletonIndex <= 0 || (size_t)skeletonIndex >= s_skeletons.size() )
 	{
 		return false;
 	}
 	std::vector<mdxaBone_t> pose;
-	VK_ComputeGhoul2Pose( model, skeletonIndex, ghlInfo, currentTime, pose );
+	VK_ComputeGhoul2Pose( skeletonIndex, ghlInfo, currentTime, pose );
 	if ( boneIndex < 0 || (size_t)boneIndex >= pose.size() )
 	{
 		return false;
@@ -1359,7 +1453,7 @@ bool VK_GetGhoul2SurfaceBoltMatrix( int modelCacheIndex, int surfIndex, const CG
 		return false;
 	}
 	std::vector<mdxaBone_t> pose;
-	VK_ComputeGhoul2Pose( model, skeletonIndex, ghlInfo, currentTime, pose );
+	VK_ComputeGhoul2Pose( skeletonIndex, ghlInfo, currentTime, pose );
 
 	float pTri[3][3];
 	for ( int t = 0; t < 3; t++ )
@@ -1479,21 +1573,6 @@ struct VulkanGhoul2BonePose
 	int blendLerpFrame = 0;  // the old animation's captured "next" frame
 	float blendFrameLerp = 0.0f; // fractional part of the captured position
 	float blendWeight = 0.0f;    // 0 = fully old pose, 1 = fully new pose
-	// Which .gla's frame data currentFrame/newFrame/blendFrame/blendLerpFrame
-	// above actually index into - resolved per bone-track (from that track's
-	// own captured VulkanGhoul2AnimState::animIndexOffset), NOT the same
-	// header/numFrames for every bone in the skeleton the way this used to
-	// work. See VK_ResolveGhoul2BonePose's own comment for the real bug this
-	// fixes: two bone regions (e.g. torso vs legs) can legitimately have an
-	// active track sourced from two *different* "_humanoid" family .gla
-	// files at the same instant, and each one's stored frame numbers only
-	// mean anything against the specific file they were set against.
-	// Defaults to the model's own base skeleton's file (set by
-	// VK_ResolveGhoul2BonePose before the per-track lookup, so a bone with no
-	// track at all - the frame-0 static fallback - still resolves to
-	// something valid).
-	const mdxaHeader_t *header = nullptr;
-	int numFrames = 0;
 	// Bone-angle override (G2API_SetBoneAngles/Index, BONE_ANGLES_POSTMULT -
 	// see VK_SetGhoul2BoneAngles's own comment) - applied in
 	// VK_ComputeGhoul2BoneRecursive as a post-multiply on top of the normal
@@ -1508,13 +1587,8 @@ struct VulkanGhoul2BonePose
 // Defined further below, alongside the rest of the live per-bone animation
 // state it reads (VulkanGhoul2AnimState/s_ghoul2AnimState) - forward
 // declared here since VK_ComputeGhoul2Pose needs it and this function
-// (bone-matrix composition) predates that state in file order. `skel`/
-// `defaultHeader` are the model's own base skeleton (the hierarchy - bone
-// names/parents/bind pose - which every "_humanoid" family .gla variant
-// shares, so this part never needs to change per bone); `model` is what
-// lets a per-bone override resolve a *different* file's frame data - see
-// VulkanGhoul2BonePose::header's own comment.
-static VulkanGhoul2BonePose VK_ResolveGhoul2BonePose( const VulkanSkeleton &skel, const mdxaHeader_t *defaultHeader, const VulkanGhoul2Model &model, const CGhoul2Info *ghlInfo, int boneIndex, int currentTime );
+// (bone-matrix composition) predates that state in file order.
+static VulkanGhoul2BonePose VK_ResolveGhoul2BonePose( const VulkanSkeleton &skel, const CGhoul2Info *ghlInfo, int boneIndex, int currentTime );
 
 // Uncompresses one bone's pool entry for one frame - just
 // VK_GetGhoul2BonePoolIndex + MC_UnCompressQuat, factored out since the
@@ -1555,7 +1629,7 @@ static void VK_LerpGhoul2BoneMatrix( mdxaBone_t &out, const mdxaBone_t &a, const
 // sub-model - see that function's own comment.
 static const mdxaBone_t s_g2RootRotation = { { { 0.0f, -1.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f, 0.0f } } };
 
-static void VK_ComputeGhoul2BoneRecursive( const VulkanSkeleton &skel, const std::vector<VulkanGhoul2BonePose> &bonePose,
+static void VK_ComputeGhoul2BoneRecursive( const VulkanSkeleton &skel, const mdxaHeader_t *header, const std::vector<VulkanGhoul2BonePose> &bonePose,
 	int boneIndex, std::vector<mdxaBone_t> &outBones, std::vector<bool> &computed, const mdxaBone_t &rootBase )
 {
 	if ( computed[boneIndex] )
@@ -1564,11 +1638,7 @@ static void VK_ComputeGhoul2BoneRecursive( const VulkanSkeleton &skel, const std
 	}
 
 	const VulkanGhoul2BonePose &pose = bonePose[boneIndex];
-	// This bone's own resolved frame-data source (VK_ResolveGhoul2BonePose) -
-	// not necessarily the same file every other bone in this same skeleton
-	// is using this frame - see VulkanGhoul2BonePose::header's own comment.
-	const mdxaHeader_t *header = pose.header;
-	int numFrames = pose.numFrames;
+	int numFrames = skel.numFrames;
 
 	// New animation's pose right now - a straight uncompress if this frame
 	// falls exactly on a whole frame (backlerp == 0, e.g. a paused anim or
@@ -1638,7 +1708,7 @@ static void VK_ComputeGhoul2BoneRecursive( const VulkanSkeleton &skel, const std
 	}
 	else
 	{
-		VK_ComputeGhoul2BoneRecursive( skel, bonePose, parent, outBones, computed, rootBase );
+		VK_ComputeGhoul2BoneRecursive( skel, header, bonePose, parent, outBones, computed, rootBase );
 		VK_Multiply3x4Matrix( &outBones[boneIndex], &outBones[parent], &delta );
 	}
 
@@ -1656,7 +1726,7 @@ static void VK_ComputeGhoul2BoneRecursive( const VulkanSkeleton &skel, const std
 	computed[boneIndex] = true;
 }
 
-static void VK_ComputeGhoul2Pose( const VulkanGhoul2Model &model, int skeletonIndex, const CGhoul2Info *ghlInfo, int currentTime, std::vector<mdxaBone_t> &outBones, const mdxaBone_t *attachBase )
+void VK_ComputeGhoul2Pose( int skeletonIndex, const CGhoul2Info *ghlInfo, int currentTime, std::vector<mdxaBone_t> &outBones, const mdxaBone_t *attachBase )
 {
 	const mdxaBone_t &rootBase = attachBase ? *attachBase : s_g2RootRotation;
 	outBones.clear();
@@ -1681,20 +1751,15 @@ static void VK_ComputeGhoul2Pose( const VulkanGhoul2Model &model, int skeletonIn
 	// bone's parent is composed using the parent's own (possibly
 	// different) resolved pose, not the child's - exactly the real
 	// engine's per-region behavior, not a single flattened frame applied
-	// uniformly to every bone. `skel`/`header` here (this call's own
-	// resolved skeleton) is only the *fallback* frame source and the
-	// hierarchy (bone names/parents/bind pose, shared by every "_humanoid"
-	// family variant) - VK_ResolveGhoul2BonePose may resolve a *different*
-	// file's frame data per bone-track (`model`, passed through for that
-	// lookup) - see VulkanGhoul2BonePose::header's own comment.
+	// uniformly to every bone.
 	std::vector<VulkanGhoul2BonePose> bonePose( numBones );
 	for ( int i = 0; i < numBones; i++ )
 	{
-		bonePose[i] = VK_ResolveGhoul2BonePose( skel, header, model, ghlInfo, i, currentTime );
+		bonePose[i] = VK_ResolveGhoul2BonePose( skel, ghlInfo, i, currentTime );
 	}
 	for ( int i = 0; i < numBones; i++ )
 	{
-		VK_ComputeGhoul2BoneRecursive( skel, bonePose, i, outBones, computed, rootBase );
+		VK_ComputeGhoul2BoneRecursive( skel, header, bonePose, i, outBones, computed, rootBase );
 	}
 }
 
@@ -1738,19 +1803,6 @@ struct VulkanGhoul2AnimState
 	int pauseTime = 0; // 0 = not paused
 	float animSpeed = 0.0f;
 	int flags = 0;
-	// CGhoul2Info::animModelIndexOffset (G2API_SetAnimIndex) *as it stood at
-	// the exact moment this track's SetBoneAnim call was made* - captured
-	// once, same as every other field here, NOT read live from ghlInfo at
-	// pose-compute time. See VK_ResolveGhoul2BonePose's own comment for why
-	// this is load-bearing: bg_panimate.cpp calls G2API_SetAnimIndex
-	// immediately before *each* body-region's own SetBoneAnimIndex call
-	// (torso, then legs, as two separate calls that can land at genuinely
-	// different times), but animModelIndexOffset is a single field shared by
-	// the whole CGhoul2Info instance - reading it live would let whichever
-	// region's call happened *last* silently decide which .gla's frame table
-	// *every other region's* already-set, still-playing track gets sampled
-	// against too, a real, confirmed bug (see that comment for the fix).
-	int animIndexOffset = 0;
 	// Blend-from state (BONE_ANIM_BLEND, game/ghoul2_shared.h 0x0080) -
 	// captured once, in VK_SetGhoul2BoneAnim, at the exact moment a new
 	// animation is set on top of an already-animating bone with a nonzero
@@ -1975,26 +2027,19 @@ static float VK_Ghoul2CurrentFramePosition( const VulkanGhoul2AnimState &state, 
 // frame-index clamp meaningful when capturing a blend snapshot; 0 (an
 // otherwise-invalid frame count) is a safe "don't clamp" sentinel for a not
 // -yet-resolvable model, matching VK_Ghoul2TimingModel's own `numFrames > 0`
-// guard. Explicit-offset variant - see VK_ResolveGhoul2SkeletonIndexForOffset's
-// own comment for why VK_SetGhoul2BoneAnim needs this instead of the plain
-// (ghlInfo's-current-offset) version when clamping an *old*, about-to-be-
-// replaced track's blend snapshot.
-static int VK_GetGhoul2NumFramesForOffset( const CGhoul2Info *ghlInfo, int animIndexOffset )
+// guard.
+static int VK_GetGhoul2NumFrames( const CGhoul2Info *ghlInfo )
 {
 	if ( !ghlInfo || ghlInfo->mModel <= 0 || (size_t)ghlInfo->mModel >= s_ghoul2Models.size() )
 	{
 		return 0;
 	}
-	int skeletonIndex = VK_ResolveGhoul2SkeletonIndexForOffset( s_ghoul2Models[ghlInfo->mModel], animIndexOffset );
+	int skeletonIndex = VK_ResolveGhoul2SkeletonIndex( s_ghoul2Models[ghlInfo->mModel], ghlInfo );
 	if ( skeletonIndex <= 0 || (size_t)skeletonIndex >= s_skeletons.size() )
 	{
 		return 0;
 	}
 	return s_skeletons[skeletonIndex].numFrames;
-}
-static int VK_GetGhoul2NumFrames( const CGhoul2Info *ghlInfo )
-{
-	return VK_GetGhoul2NumFramesForOffset( ghlInfo, ghlInfo ? ghlInfo->animModelIndexOffset : 0 );
 }
 
 // setFrame/blendTime are real parameters now (previously discarded by
@@ -2029,6 +2074,7 @@ void VK_SetGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex, int startF
 	}
 	auto &boneMap = s_ghoul2AnimState[ghlInfo];
 	auto existing = boneMap.find( boneIndex );
+	int numFrames = VK_GetGhoul2NumFrames( ghlInfo );
 
 	float blendFrame = 0.0f;
 	int blendLerpFrame = 0;
@@ -2051,15 +2097,7 @@ void VK_SetGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex, int startF
 			}
 			else
 			{
-				// The *old* track's own captured animIndexOffset, not
-				// ghlInfo's current one (which, by the time this runs, may
-				// already have been overwritten for the *new* track being
-				// set - see VulkanGhoul2AnimState::animIndexOffset's own
-				// comment) - this snapshot must be clamped against whichever
-				// .gla the old, about-to-be-replaced animation was actually
-				// sampling frames from.
-				int oldNumFrames = VK_GetGhoul2NumFramesForOffset( ghlInfo, old.animIndexOffset );
-				float currentFrame = VK_Ghoul2CurrentFramePosition( old, startTime, oldNumFrames );
+				float currentFrame = VK_Ghoul2CurrentFramePosition( old, startTime, numFrames );
 				if ( old.animSpeed < 0.0f )
 				{
 					blendFrame = floorf( currentFrame );
@@ -2092,7 +2130,6 @@ void VK_SetGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex, int startF
 	state.animSpeed = animSpeed;
 	state.pauseTime = 0;
 	state.flags = flags;
-	state.animIndexOffset = ghlInfo->animModelIndexOffset;
 	state.blendFrame = blendFrame;
 	state.blendLerpFrame = blendLerpFrame;
 	state.blendStartTime = blendStartTime;
@@ -2164,6 +2201,17 @@ bool VK_StopGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex )
 		return false;
 	}
 	return instIt->second.erase( boneIndex ) > 0;
+}
+
+// Drops every bone's animation track and angle override on one instance -
+// the equivalent of real rd-vanilla's G2API_SetAnimIndex clearing
+// BONE_ANIM_TOTAL and BONE_ANGLES_TOTAL on every mBlist entry when the
+// instance switches to a different .gla, so no track keeps playing frame
+// numbers that only mean something in the previous file.
+void VK_ClearGhoul2BoneState( const CGhoul2Info *ghlInfo )
+{
+	s_ghoul2AnimState.erase( ghlInfo );
+	s_ghoul2AngleOverride.erase( ghlInfo );
 }
 
 // Real bit value (game/ghoul2_shared.h) - not included from here (a
@@ -2295,11 +2343,9 @@ bool VK_SetGhoul2BoneAngles( const CGhoul2Info *ghlInfo, int boneIndex, const ve
 // bone near the skeleton root). Falls back to a static frame-0 pose (this
 // renderer's original "never animated" default) if no bone from boneIndex
 // up to the root has any track at all - see README.md's frame-0 caveat.
-static VulkanGhoul2BonePose VK_ResolveGhoul2BonePose( const VulkanSkeleton &skel, const mdxaHeader_t *defaultHeader, const VulkanGhoul2Model &model, const CGhoul2Info *ghlInfo, int boneIndex, int currentTime )
+static VulkanGhoul2BonePose VK_ResolveGhoul2BonePose( const VulkanSkeleton &skel, const CGhoul2Info *ghlInfo, int boneIndex, int currentTime )
 {
 	VulkanGhoul2BonePose pose;
-	pose.header = defaultHeader;
-	pose.numFrames = skel.numFrames;
 	auto instIt = s_ghoul2AnimState.find( ghlInfo );
 	if ( instIt != s_ghoul2AnimState.end() )
 	{
@@ -2310,23 +2356,7 @@ static VulkanGhoul2BonePose VK_ResolveGhoul2BonePose( const VulkanSkeleton &skel
 			if ( boneIt != instIt->second.end() )
 			{
 				const VulkanGhoul2AnimState &state = boneIt->second;
-
-				// This track's own captured animIndexOffset (see that
-				// field's own comment) picks which .gla's frame data
-				// currentFrame/newFrame/blendFrame/blendLerpFrame below
-				// actually index into - stays at this call's default (the
-				// model's base skeleton, set above) when the offset is 0,
-				// unresolved, or points past what's actually loaded, the
-				// same fallback semantics as VK_ResolveGhoul2SkeletonIndex.
-				int frameSkeletonIndex = VK_ResolveGhoul2SkeletonIndexForOffset( model, state.animIndexOffset );
-				if ( frameSkeletonIndex > 0 && (size_t)frameSkeletonIndex < s_skeletons.size() )
-				{
-					const VulkanSkeleton &frameSkel = s_skeletons[frameSkeletonIndex];
-					pose.header = (const mdxaHeader_t *)frameSkel.fileData.data();
-					pose.numFrames = frameSkel.numFrames;
-				}
-
-				VK_Ghoul2TimingModel( state, currentTime, pose.numFrames, pose.currentFrame, pose.newFrame, pose.backlerp );
+				VK_Ghoul2TimingModel( state, currentTime, skel.numFrames, pose.currentFrame, pose.newFrame, pose.backlerp );
 
 				// A blend is only actually applied for the window of time it
 				// covers - once elapsed time reaches blendDurationMs the
@@ -2388,6 +2418,7 @@ static void VK_SkinGhoul2Model( VulkanGhoul2Model &model, const std::vector<mdxa
 	{
 		const GhoulSkinVertex &sv = model.skinSource[v];
 		float pos[3] = { 0.0f, 0.0f, 0.0f };
+		float normal[3] = { 0.0f, 0.0f, 0.0f };
 
 		if ( !pose.empty() )
 		{
@@ -2403,6 +2434,11 @@ static void VK_SkinGhoul2Model( VulkanGhoul2Model &model, const std::vector<mdxa
 				pos[0] += w * ( m.matrix[0][0] * sv.bindPos[0] + m.matrix[0][1] * sv.bindPos[1] + m.matrix[0][2] * sv.bindPos[2] + m.matrix[0][3] );
 				pos[1] += w * ( m.matrix[1][0] * sv.bindPos[0] + m.matrix[1][1] * sv.bindPos[1] + m.matrix[1][2] * sv.bindPos[2] + m.matrix[1][3] );
 				pos[2] += w * ( m.matrix[2][0] * sv.bindPos[0] + m.matrix[2][1] * sv.bindPos[1] + m.matrix[2][2] * sv.bindPos[2] + m.matrix[2][3] );
+				// Rotation part only, weighted like the position - the
+				// same normal skinning rd-vanilla's RB_SurfaceGhoul does.
+				normal[0] += w * ( m.matrix[0][0] * sv.bindNormal[0] + m.matrix[0][1] * sv.bindNormal[1] + m.matrix[0][2] * sv.bindNormal[2] );
+				normal[1] += w * ( m.matrix[1][0] * sv.bindNormal[0] + m.matrix[1][1] * sv.bindNormal[1] + m.matrix[1][2] * sv.bindNormal[2] );
+				normal[2] += w * ( m.matrix[2][0] * sv.bindNormal[0] + m.matrix[2][1] * sv.bindNormal[1] + m.matrix[2][2] * sv.bindNormal[2] );
 			}
 		}
 		else
@@ -2410,6 +2446,9 @@ static void VK_SkinGhoul2Model( VulkanGhoul2Model &model, const std::vector<mdxa
 			pos[0] = sv.bindPos[0];
 			pos[1] = sv.bindPos[1];
 			pos[2] = sv.bindPos[2];
+			normal[0] = sv.bindNormal[0];
+			normal[1] = sv.bindNormal[1];
+			normal[2] = sv.bindNormal[2];
 		}
 
 		out[v].pos[0] = pos[0];
@@ -2417,6 +2456,9 @@ static void VK_SkinGhoul2Model( VulkanGhoul2Model &model, const std::vector<mdxa
 		out[v].pos[2] = pos[2];
 		out[v].uv[0] = sv.uv[0];
 		out[v].uv[1] = sv.uv[1];
+		out[v].normal[0] = normal[0];
+		out[v].normal[1] = normal[1];
+		out[v].normal[2] = normal[2];
 		out[v].lightmapUV[0] = 0.0f;
 		out[v].lightmapUV[1] = 0.0f;
 		// Real, confirmed bug: this function did not write `color` at all,
@@ -3000,7 +3042,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	if ( s_debugSpriteLogsRemaining > 0 && ( drawnSpriteCount > 0 || skippedThirdPersonCount > 0 ) )
 	{
 		s_debugSpriteLogsRemaining--;
-		ri.Printf( PRINT_ALL, "rd-vulkan: sprite/oriented-quad entities: %d drawn, %d skipped (third person)\n",
+		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: sprite/oriented-quad entities: %d drawn, %d skipped (third person)\n",
 			drawnSpriteCount, skippedThirdPersonCount );
 	}
 
@@ -3081,7 +3123,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	if ( s_debugSaberGlowLogsRemaining > 0 && drawnSaberGlowCount > 0 )
 	{
 		s_debugSaberGlowLogsRemaining--;
-		ri.Printf( PRINT_ALL, "rd-vulkan: RT_SABER_GLOW entities drawn: %d\n", drawnSaberGlowCount );
+		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: RT_SABER_GLOW entities drawn: %d\n", drawnSaberGlowCount );
 	}
 
 	// RT_BEAM - a 6-sided open tube from ent.origin to ent.oldorigin,
@@ -3200,7 +3242,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	if ( s_debugBeamLogsRemaining > 0 && drawnBeamCount > 0 )
 	{
 		s_debugBeamLogsRemaining--;
-		ri.Printf( PRINT_ALL, "rd-vulkan: RT_BEAM entities drawn: %d\n", drawnBeamCount );
+		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: RT_BEAM entities drawn: %d\n", drawnBeamCount );
 	}
 
 	// RT_LINE - a single flat quad from ent.origin to ent.oldorigin, always
@@ -3278,7 +3320,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	if ( s_debugLineLogsRemaining > 0 && drawnLineCount > 0 )
 	{
 		s_debugLineLogsRemaining--;
-		ri.Printf( PRINT_ALL, "rd-vulkan: RT_LINE entities drawn: %d\n", drawnLineCount );
+		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: RT_LINE entities drawn: %d\n", drawnLineCount );
 	}
 
 	// RT_CYLINDER - a tapered tube (cone when one end's radius is small
@@ -3438,7 +3480,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	if ( s_debugCylinderLogsRemaining > 0 && drawnCylinderCount > 0 )
 	{
 		s_debugCylinderLogsRemaining--;
-		ri.Printf( PRINT_ALL, "rd-vulkan: RT_CYLINDER entities drawn: %d\n", drawnCylinderCount );
+		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: RT_CYLINDER entities drawn: %d\n", drawnCylinderCount );
 	}
 
 	// RT_ELECTRICITY - procedural lightning bolts. See VK_DoElectricityBoltSeg/
@@ -3527,7 +3569,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	if ( s_debugElectricityLogsRemaining > 0 && drawnElectricityCount > 0 )
 	{
 		s_debugElectricityLogsRemaining--;
-		ri.Printf( PRINT_ALL, "rd-vulkan: RT_ELECTRICITY entities drawn: %d\n", drawnElectricityCount );
+		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: RT_ELECTRICITY entities drawn: %d\n", drawnElectricityCount );
 	}
 
 	// RT_LATHE - a cubic-Bezier profile curve revolved ("lathed") a full
@@ -3673,7 +3715,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	if ( s_debugLatheLogsRemaining > 0 && drawnLatheCount > 0 )
 	{
 		s_debugLatheLogsRemaining--;
-		ri.Printf( PRINT_ALL, "rd-vulkan: RT_LATHE entities drawn: %d\n", drawnLatheCount );
+		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: RT_LATHE entities drawn: %d\n", drawnLatheCount );
 	}
 
 	// RT_CLOUDS - a disk (default) or tube (RF_GROW) built from a small
@@ -3809,7 +3851,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	if ( s_debugCloudsLogsRemaining > 0 && drawnCloudsCount > 0 )
 	{
 		s_debugCloudsLogsRemaining--;
-		ri.Printf( PRINT_ALL, "rd-vulkan: RT_CLOUDS entities drawn: %d\n", drawnCloudsCount );
+		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: RT_CLOUDS entities drawn: %d\n", drawnCloudsCount );
 	}
 }
 
@@ -3881,8 +3923,29 @@ static void VK_DebugLogGhoul2Anim( const refEntity_t &ent, const CGhoul2Info *gh
 // rest-pose orientation instead of the NPC's actual current pose.
 int g_vkGhoul2LastRenderTime = 0;
 
-void VK_DrawGhoul2Entities( const float *mvp, int currentTime )
+// Re-pushes a model draw's push constants for the next surface's own state
+// (GhoulSurfaceDraw::entityLit / alphaFunc), only when that changes from
+// what was last pushed - most models use one state on every surface, so
+// this rarely pushes more than the one push each draw already does.
+// pushed.ambientPacked/uvScale[3] hold the state last pushed.
+static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t &push, uint32_t litAmbientPacked,
+	const GhoulSurfaceDraw &surface )
 {
+	const uint32_t ambient = surface.entityLit ? litAmbientPacked : 0;
+	const float alphaFunc = (float)surface.alphaFunc;
+	if ( ambient == push.ambientPacked && alphaFunc == push.uvScale[3] )
+	{
+		return;
+	}
+	push.ambientPacked = ambient;
+	push.uvScale[3] = alphaFunc;
+	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+		0, sizeof( push ), &push );
+}
+
+void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
+{
+	const int currentTime = fd->time;
 	g_vkGhoul2LastRenderTime = currentTime;
 	if ( s_sceneEntities.empty() || !vk.frameActive )
 	{
@@ -3955,10 +4018,13 @@ void VK_DrawGhoul2Entities( const float *mvp, int currentTime )
 
 			// Same push-constant shape/reasoning as the Ghoul2 branch below
 			// (no baked lightmap, so camPos.w=1.0 not world geometry's 2.0;
-			// not fogged, so fogColor.a stays 0).
+			// fogged like any entity - VK_SetEntityFogPush, tr_world.cpp).
 			vkWorldPushConstants_t staticPush = {};
 			memcpy( staticPush.mvp, staticEntityMvp, sizeof( staticEntityMvp ) );
 			staticPush.camPos[3] = 1.0f;
+			VK_SetEntityFogPush( fd, ent, staticPush );
+			VK_SetEntityLightingPush( fd, ent, staticPush );
+			const uint32_t staticLitAmbient = staticPush.ambientPacked;
 			// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's
 			// own comment (tr_local.h). tcMod scale isn't wired up for
 			// static (.md3) models, same scope as tcMod scroll.
@@ -3972,6 +4038,7 @@ void VK_DrawGhoul2Entities( const float *mvp, int currentTime )
 			vkCmdBindIndexBuffer( cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
 			for ( const GhoulSurfaceDraw &surface : model.surfaces )
 			{
+				VK_SetModelSurfaceState( cmd, staticPush, staticLitAmbient, surface );
 				vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
 					0, 1, &surface.descriptorSet, 0, nullptr );
 				vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
@@ -4104,7 +4171,7 @@ void VK_DrawGhoul2Entities( const float *mvp, int currentTime )
 			// tied to the base skeleton regardless.
 			int poseSkeletonIndex = VK_ResolveGhoul2SkeletonIndex( model, &g2Instance );
 			std::vector<mdxaBone_t> pose;
-			VK_ComputeGhoul2Pose( model, poseSkeletonIndex, &g2Instance, currentTime, pose, hasAttachBase ? &attachBase : nullptr );
+			VK_ComputeGhoul2Pose( poseSkeletonIndex, &g2Instance, currentTime, pose, hasAttachBase ? &attachBase : nullptr );
 			VK_SkinGhoul2Model( model, pose, skinSlot );
 			VK_DebugLogGhoul2Anim( ent, &g2Instance,
 				( poseSkeletonIndex > 0 && (size_t)poseSkeletonIndex < s_skeletons.size() ) ? &s_skeletons[poseSkeletonIndex] : nullptr,
@@ -4113,10 +4180,10 @@ void VK_DrawGhoul2Entities( const float *mvp, int currentTime )
 			// Full push constant struct (mvp + camPos + fogColor), both
 			// stages - matching vk.worldPipelineLayout's actual range (see
 			// tr_init.cpp) exactly, not just the mvp-sized/vertex-only push
-			// this used before the fog work touched that layout. Ghoul2
-			// models aren't fogged (see README.md), so fogColor.a stays 0
-			// (disabling the mix in world.frag) same as the sky's own push
-			// in tr_world.cpp. camPos.w is the overbright factor (world.
+			// this used before the fog work touched that layout. Fog (and
+			// camPos.xyz, in entity-local space) comes from
+			// VK_SetEntityFogPush (tr_world.cpp), like real rd-vanilla's
+			// R_GComputeFogNum. camPos.w is the overbright factor (world.
 			// frag's comment) - 1.0, NOT world/sky's 2.0: Ghoul2 surfaces are
 			// paired with a plain white placeholder in the lightmap slot
 			// (VK_BuildWorldDescriptorSet's ghoul2 call site, this file),
@@ -4129,6 +4196,9 @@ void VK_DrawGhoul2Entities( const float *mvp, int currentTime )
 			vkWorldPushConstants_t entityPush = {};
 			memcpy( entityPush.mvp, entityMvp, sizeof( entityMvp ) );
 			entityPush.camPos[3] = 1.0f;
+			VK_SetEntityFogPush( fd, ent, entityPush );
+			VK_SetEntityLightingPush( fd, ent, entityPush );
+			const uint32_t entityLitAmbient = entityPush.ambientPacked;
 			// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's
 			// own comment (tr_local.h). tcMod scale isn't wired up for
 			// Ghoul2 models, same scope as tcMod scroll.
@@ -4165,6 +4235,7 @@ void VK_DrawGhoul2Entities( const float *mvp, int currentTime )
 				{
 					continue;
 				}
+				VK_SetModelSurfaceState( cmd, entityPush, entityLitAmbient, surface );
 				vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
 					0, 1, &surface.descriptorSet, 0, nullptr );
 				vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
@@ -4181,7 +4252,7 @@ void VK_DrawGhoul2Entities( const float *mvp, int currentTime )
 	if ( s_debugEntityLogsRemaining > 0 )
 	{
 		s_debugEntityLogsRemaining--;
-		ri.Printf( PRINT_ALL, "rd-vulkan: ghoul2: %d/%d scene entities drew %d sub-model(s), %d static model(s)\n",
+		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: ghoul2: %d/%d scene entities drew %d sub-model(s), %d static model(s)\n",
 			drawnEntityCount, rtModelCount, drawnSubModelCount, drawnStaticModelCount );
 	}
 }

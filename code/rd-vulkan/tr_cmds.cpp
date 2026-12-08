@@ -110,9 +110,14 @@ void VK_DrawQuad( float x0, float y0, float u0, float v0,
 	vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.uiPipelineLayout,
 		0, 1, &img->descriptorSet, 0, nullptr );
 
+	// SP's 2D API is always in a 640x480 virtual screen, stretched to the
+	// real framebuffer - real rd-vanilla's RB_SetGL2D is a fixed
+	// qglOrtho(0, 640, 480, 0, 0, 1) regardless of vidWidth/vidHeight. Using
+	// the swapchain's pixel size here instead drew every menu into a 640x480
+	// corner of any larger window.
 	vkPushConstants_t pc;
-	pc.viewportSize[0] = (float)vk.swapchainExtent.width;
-	pc.viewportSize[1] = (float)vk.swapchainExtent.height;
+	pc.viewportSize[0] = 640.0f;
+	pc.viewportSize[1] = 480.0f;
 	memcpy( pc.color, vk.drawColor, sizeof( pc.color ) );
 	vkCmdPushConstants( cmd, vk.uiPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		0, sizeof( pc ), &pc );
@@ -132,6 +137,20 @@ void RE_StretchPic( float x, float y, float w, float h, float s1, float t1, floa
 void RE_BeginFrame( stereoFrame_t stereoFrame )
 {
 	(void)stereoFrame;
+
+	// A frame can still be open here: a Com_Error (ERR_DROP) longjmps out of
+	// SCR_UpdateScreen mid-frame, so that frame's RE_EndFrame never runs -
+	// e.g. yavin1b's "CL_GetServerCommand: a reliable command was cycled
+	// out" drop right after loading. Its fence was already reset and its
+	// swapchain image already acquired, so waiting on the fence below would
+	// block forever (a real deadlock, with every thread idle). Finishing the
+	// stale frame first submits it with that fence and presents its image,
+	// leaving the frame ring exactly as a normal EndFrame would. Real
+	// rd-vanilla never had this problem: its BeginFrame only queues commands.
+	if ( vk.frameActive )
+	{
+		RE_EndFrame( nullptr, nullptr );
+	}
 
 	vkFrame_t &frame = vk.frames[vk.currentFrame];
 	vkWaitForFences( vk.device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX );

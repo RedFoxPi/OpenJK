@@ -19,7 +19,10 @@ layout(push_constant) uniform PushConstants {
     // scroll UV offset (scrollSpeed * currentTimeSeconds, already computed
     // CPU-side - see tr_world.cpp's RE_RenderScene), 0,0 for the common
     // no-scroll case
-    vec4 fogStart;
+    vec3 fogStart;
+    // RT_MODEL entity lighting (see ambientPacked below): entity-space
+    // light direction, snorm8 xyz.
+    uint lightDirPacked;
     // xy = this batch's tcMod scale multiplier, 1,1 for the common
     // no-scale case (see vkWorldPushConstants_t's own comment, tr_local.h,
     // for why scale multiplies first and the scroll offset above is
@@ -31,8 +34,15 @@ layout(push_constant) uniform PushConstants {
     vec4 uvScale;
     // x = this batch's tcMod-turb amplitude (0 = a true no-op, the common
     // case); y = precomputed `phase + time*frequency` (see
-    // vkWorldPushConstants_t's own comment, tr_local.h). zw unused.
-    vec4 turb;
+    // vkWorldPushConstants_t's own comment, tr_local.h).
+    vec2 turb;
+    // RT_MODEL entity lighting from the BSP light grid
+    // (VK_SetEntityLightingPush, tr_world.cpp): ambient and directed colour,
+    // unorm8 rgb. ambientPacked's alpha byte is the on/off flag (0 for world
+    // geometry, sky, effects, and model surfaces whose shader isn't
+    // rgbGen lightingDiffuse).
+    uint ambientPacked;
+    uint directedPacked;
 } pc;
 
 void main() {
@@ -81,6 +91,21 @@ void main() {
     fragUV.y += sin( 6.283185307 * ( inPos.y * ( 1.0 / 128.0 ) * 0.125 + turbNow ) ) * pc.turb.x;
     fragLightmapUV = inLightmapUV;
     fragColor = inColor;
+    vec4 ambient = unpackUnorm4x8( pc.ambientPacked );
+    if ( ambient.a > 0.5 )
+    {
+        // rd-vanilla's RB_CalcDiffuseColor (tr_shade_calc.cpp): ambient
+        // alone for vertices facing away from the light, else ambient plus
+        // the directed light scaled by the incidence, clamped.
+        vec3 lightDir = unpackSnorm4x8( pc.lightDirPacked ).xyz;
+        float incoming = dot( inNormal, lightDir );
+        vec3 lit = ambient.rgb;
+        if ( incoming > 0.0 )
+        {
+            lit = min( ambient.rgb + incoming * unpackUnorm4x8( pc.directedPacked ).rgb, vec3( 1.0 ) );
+        }
+        fragColor = vec4( lit, 1.0 );
+    }
     // World-space Euclidean camera distance - a simplified stand-in for
     // rd-vanilla's real fog (tr_shade_calc.cpp RB_CalcFogTexCoords, a
     // dot-product "depth along the fog plane's normal" measure fed through

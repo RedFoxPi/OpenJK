@@ -77,6 +77,17 @@ fi
 rm -rf "$HOMEPATH"
 mkdir -p "$HOMEPATH" "$OUTDIR"
 
+# The engine loads the SP game module from fs_homepath/base or
+# fs_basepath/base (or the OpenJK mod dir), never from the executable's own
+# directory - so the freshly staged jagame in BINDIR has to be placed in the
+# fresh homepath, or the run silently depends on whatever (possibly stale,
+# possibly missing) copy happens to sit in the user's game install.
+for gamelib in "$BINDIR"/jagame*.so; do
+	[ -f "$gamelib" ] || continue
+	mkdir -p "$HOMEPATH/base"
+	cp "$gamelib" "$HOMEPATH/base/"
+done
+
 CAPTURE_ARGS=(--bindir "$BINDIR" --basepath "$BASEPATH" --homepath "$HOMEPATH" --out "$OUTDIR" --renderer "$RENDERER")
 if [ -n "$FILTER" ]; then
 	CAPTURE_ARGS+=(--filter "$FILTER")

@@ -177,6 +177,11 @@ struct WorldSurfaceBatch
 	// that. Deliberately appended last, same positional-aggregate-init
 	// reason as scaleS/scaleT/envMap/alphaFunc/turb above.
 	bool depthWrite = false;
+	// This surface's shader draws both faces (shader-level `cull none`/
+	// `twosided`/`disable`, VK_GetShaderTwoSided) - false, the common case,
+	// means front-sided like rd-vanilla's default, drawn with the culled
+	// pipelines (vk.worldPipelineCulled and friends).
+	bool twoSided = false;
 };
 
 static std::vector<WorldSurfaceBatch> s_worldSurfaces;
@@ -292,6 +297,31 @@ static float s_oldRangedFog = 0.0f; // exact port of rd-vanilla's g_oldRangedFog
 // change to expand it into this renderer's culling/projection code too.
 static float s_distanceCull = 12000.0f;
 
+// BSP light grid (LUMP_LIGHTGRID + LUMP_LIGHTARRAY), the per-cell ambient/
+// directed light that real rd-vanilla lights every RT_MODEL entity with
+// (R_SetupEntityLightingGrid, tr_light.cpp) - see VK_SetupEntityLighting
+// below. Same layout as rd-vanilla's mgrid_t (tr_local.h): all bytes, so the
+// lump is read as-is. lightGridSize comes from worldspawn "gridsize"
+// (default 64 64 128, like R_LoadEntities); origin/bounds are derived from
+// the world model's bounds exactly like R_LoadLightGrid.
+struct VkLightGridCell
+{
+	byte ambientLight[MAXLIGHTMAPS][3];
+	byte directLight[MAXLIGHTMAPS][3];
+	byte styles[MAXLIGHTMAPS];
+	byte latLong[2];
+};
+static_assert( sizeof( VkLightGridCell ) == 30, "must match rd-vanilla's mgrid_t / the BSP lump" );
+static std::vector<VkLightGridCell> s_lightGridData;
+static std::vector<unsigned short> s_lightGridArray;
+static float s_lightGridSize[3] = { 64.0f, 64.0f, 128.0f };
+static float s_lightGridOrigin[3];
+static int s_lightGridBounds[3];
+// Light style colours (RE_SetLightStyle, which cgame calls for every style
+// every frame - CG_RunLightStyles), read when weighting grid samples.
+// rd-vanilla's styleColors (tr_shade.cpp).
+static byte s_styleColors[MAX_LIGHT_STYLES][4];
+
 static void VK_DestroyWorldImage( image_t *img )
 {
 	if ( !img ) return;
@@ -320,15 +350,17 @@ void VK_ShutdownWorld( void )
 	s_worldFlares.clear();
 	s_worldFogs.clear();
 	s_globalFogIndex = -1;
-	// Real per-level crash fix - see VK_ResetGhoul2AnimHandles' own comment
-	// (tr_model.cpp) for the exact user-reported assertion failure this
-	// closes (G_ParseAnimFileSet's cineGLAIndex/normalGLAIndex adjacency
-	// invariant breaking on the second or later humanoid-family map in one
-	// running session).
-	VK_ResetGhoul2AnimHandles();
+	// Deliberately does NOT reset the Ghoul2 anim-handle numbering - that
+	// happens in RE_SVModelInit instead (tr_init.cpp). This function runs
+	// from the client's RE_LoadWorldMap, which in SP comes *after* the
+	// server's game init has already precached that level's GLA handles, so
+	// resetting here wiped them on every map - see README.md's "Wrong
+	// animations from a mistimed anim-handle reset".
 	s_rangedFog = 0.0f;
 	s_oldRangedFog = 0.0f;
 	s_distanceCull = 12000.0f;
+	s_lightGridData.clear();
+	s_lightGridArray.clear();
 	// Reset to the real default (tr_local.h's own member initializer) so a
 	// map with no global fog doesn't inherit a previously-loaded map's
 	// fog-tinted clear colour - see VK_LoadWorldFog's own comment for why
@@ -381,6 +413,37 @@ void VK_UploadDeviceLocalBuffer( const void *data, VkDeviceSize size, VkBufferUs
 // RGBA here since VK_UploadImage (tr_image.cpp) - reused as-is, this is a
 // plain texture upload once expanded - expects 4 bytes/pixel like every
 // other image this renderer handles.
+// Port of rd-vanilla's R_ColorShiftLightingBytes (tr_bsp.cpp), applied to
+// the same data vanilla applies it to (lightmap texels and vertex colours)
+// at load time: shift by r_mapOverBrightBits - tr.overbrightBits, then scale
+// the colour back down by its largest channel instead of clipping to white.
+// tr.overbrightBits is taken as 0: vanilla forces it to 0 without hardware
+// gamma or when windowed, and r_overBrightBits defaults to 0 anyway. With
+// the default r_mapOverBrightBits 0 this changes nothing - see README.md's
+// "World lightmaps were drawn at twice vanilla's brightness".
+static void VK_ColorShiftLightingBytes( const byte in[3], byte out[3] )
+{
+	int shift = r_mapOverBrightBits ? r_mapOverBrightBits->integer : 0;
+	if ( shift < 0 )
+	{
+		shift = 0;
+	}
+	int r = in[0] << shift;
+	int g = in[1] << shift;
+	int b = in[2] << shift;
+	if ( ( r | g | b ) > 255 )
+	{
+		int max = r > g ? r : g;
+		max = max > b ? max : b;
+		r = r * 255 / max;
+		g = g * 255 / max;
+		b = b * 255 / max;
+	}
+	out[0] = (byte)r;
+	out[1] = (byte)g;
+	out[2] = (byte)b;
+}
+
 static void VK_LoadLightmaps( const byte *lumpData, int lumpLen )
 {
 	const int imageSize = LIGHTMAP_WIDTH * LIGHTMAP_HEIGHT * 3;
@@ -392,9 +455,7 @@ static void VK_LoadLightmaps( const byte *lumpData, int lumpLen )
 		const byte *rgb = lumpData + (size_t)i * imageSize;
 		for ( int p = 0; p < LIGHTMAP_WIDTH * LIGHTMAP_HEIGHT; p++ )
 		{
-			rgba[(size_t)p * 4 + 0] = rgb[(size_t)p * 3 + 0];
-			rgba[(size_t)p * 4 + 1] = rgb[(size_t)p * 3 + 1];
-			rgba[(size_t)p * 4 + 2] = rgb[(size_t)p * 3 + 2];
+			VK_ColorShiftLightingBytes( rgb + (size_t)p * 3, &rgba[(size_t)p * 4] );
 			rgba[(size_t)p * 4 + 3] = 255;
 		}
 
@@ -720,6 +781,9 @@ static void VK_LoadWorldspawnFogKeys( const char *entityString )
 	s_distanceCull = 12000.0f;
 	s_rangedFog = 0.0f;
 	s_oldRangedFog = 0.0f;
+	s_lightGridSize[0] = 64.0f;
+	s_lightGridSize[1] = 64.0f;
+	s_lightGridSize[2] = 128.0f;
 
 	const char *text = entityString;
 	COM_BeginParseSession();
@@ -751,8 +815,76 @@ static void VK_LoadWorldspawnFogKeys( const char *entityString )
 		{
 			s_rangedFog = -(float)atof( token );
 		}
+		else if ( !Q_stricmp( key, "gridsize" ) )
+		{
+			// Same key/format as rd-vanilla's R_LoadEntities - read here
+			// rather than in a second worldspawn pass. Used by
+			// VK_LoadLightGrid.
+			sscanf( token, "%f %f %f", &s_lightGridSize[0], &s_lightGridSize[1], &s_lightGridSize[2] );
+		}
 	}
 	COM_EndParseSession();
+}
+
+// Port of rd-vanilla's R_LoadLightGrid + R_LoadLightGridArray (tr_bsp.cpp),
+// including the R_ColorShiftLightingBytes pass over every cell's colours.
+// Leaves the grid empty (entities then get vanilla's flat no-grid fallback,
+// see VK_SetupEntityLighting) on the same mismatch vanilla rejects.
+static void VK_LoadLightGrid( const byte *gridLump, int gridLen, const byte *arrayLump, int arrayLen,
+	const byte *modelsLump, int modelsLen )
+{
+	s_lightGridData.clear();
+	s_lightGridArray.clear();
+	if ( modelsLen < (int)sizeof( dmodel_t ) || gridLen <= 0 )
+	{
+		return;
+	}
+	const dmodel_t *world = (const dmodel_t *)modelsLump;
+	float maxs[3];
+	for ( int i = 0; i < 3; i++ )
+	{
+		s_lightGridOrigin[i] = s_lightGridSize[i] * ceilf( world->mins[i] / s_lightGridSize[i] );
+		maxs[i] = s_lightGridSize[i] * floorf( world->maxs[i] / s_lightGridSize[i] );
+		s_lightGridBounds[i] = (int)( ( maxs[i] - s_lightGridOrigin[i] ) / s_lightGridSize[i] ) + 1;
+	}
+
+	const size_t numArray = (size_t)s_lightGridBounds[0] * s_lightGridBounds[1] * s_lightGridBounds[2];
+	if ( (size_t)arrayLen != numArray * sizeof( unsigned short ) )
+	{
+		if ( arrayLen > 0 )
+		{
+			ri.Printf( PRINT_WARNING, "WARNING: light grid array mismatch\n" );
+		}
+		return;
+	}
+
+	s_lightGridData.resize( (size_t)gridLen / sizeof( VkLightGridCell ) );
+	memcpy( s_lightGridData.data(), gridLump, s_lightGridData.size() * sizeof( VkLightGridCell ) );
+	for ( VkLightGridCell &cell : s_lightGridData )
+	{
+		for ( int j = 0; j < MAXLIGHTMAPS; j++ )
+		{
+			VK_ColorShiftLightingBytes( cell.ambientLight[j], cell.ambientLight[j] );
+			VK_ColorShiftLightingBytes( cell.directLight[j], cell.directLight[j] );
+		}
+	}
+	s_lightGridArray.resize( numArray );
+	memcpy( s_lightGridArray.data(), arrayLump, numArray * sizeof( unsigned short ) );
+	for ( unsigned short &index : s_lightGridArray )
+	{
+		index = LittleShort( index );
+	}
+	ri.Printf( PRINT_ALL, "rd-vulkan: loaded light grid %dx%dx%d (%d cells)\n",
+		s_lightGridBounds[0], s_lightGridBounds[1], s_lightGridBounds[2], (int)s_lightGridData.size() );
+}
+
+void VK_SetLightStyle( int style, int color )
+{
+	if ( style < 0 || style >= MAX_LIGHT_STYLES )
+	{
+		return;
+	}
+	memcpy( s_styleColors[style], &color, 4 );
 }
 
 void VK_SetRangedFog( float dist )
@@ -946,6 +1078,10 @@ void RE_LoadWorldMap( const char *name )
 	// null terminator.
 	std::string entityLumpStr( (const char *)lumpData( LUMP_ENTITIES ), (size_t)header->lumps[LUMP_ENTITIES].filelen );
 	VK_LoadWorldspawnFogKeys( entityLumpStr.c_str() );
+	// After the worldspawn parse above (needs its "gridsize").
+	VK_LoadLightGrid( lumpData( LUMP_LIGHTGRID ), header->lumps[LUMP_LIGHTGRID].filelen,
+		lumpData( LUMP_LIGHTARRAY ), header->lumps[LUMP_LIGHTARRAY].filelen,
+		lumpData( LUMP_MODELS ), header->lumps[LUMP_MODELS].filelen );
 
 	// This renderer doesn't parse .shader `skyparms` (see README.md's notes
 	// on .shader script scope), so it uses the sky-flagged shader's own name
@@ -1204,8 +1340,17 @@ void RE_LoadWorldMap( const char *name )
 			// invisible outright rather than just wrongly-blended.
 			vkBlendMode_t fallbackBlendMode = VK_GetShaderBlendMode( shaders[surf.shaderNum].shader );
 			bool fallbackTcGenEnvironment = VK_GetShaderTcGenEnvironment( shaders[surf.shaderNum].shader );
+			//
+			// Widened again to BLEND_ALPHA under the same tcGen condition:
+			// yavin1b's stream and waterfall (`textures/h_evil/lakewater`/
+			// `wfall`, first stage `map textures/h_evil/wf3`, `blendFunc
+			// GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA`, `tcMod scroll`) were
+			// missing outright, showing the river bed through where vanilla
+			// draws water. Only that first stage is drawn (its later stages,
+			// including the `$lightmap` multiply, aren't composited), so the
+			// water is a close approximation, not exact.
 			bool safeForMapImageFallback = fallbackBlendMode == BLEND_OPAQUE ||
-				( fallbackBlendMode == BLEND_ADDITIVE &&
+				( ( fallbackBlendMode == BLEND_ADDITIVE || fallbackBlendMode == BLEND_ALPHA ) &&
 					( !VK_ShaderHasTcGen( shaders[surf.shaderNum].shader ) || fallbackTcGenEnvironment ) );
 			if ( safeForMapImageFallback )
 			{
@@ -1244,10 +1389,12 @@ void RE_LoadWorldMap( const char *name )
 			for ( int v = 0; v < surf.numVerts; v++ )
 			{
 				const byte *c = verts[surf.firstVert + v].color[0];
+				byte shifted[3];
+				VK_ColorShiftLightingBytes( c, shifted );
 				WorldVertex &wv = cpuVerts[surf.firstVert + v];
-				wv.color[0] = c[0] / 255.0f;
-				wv.color[1] = c[1] / 255.0f;
-				wv.color[2] = c[2] / 255.0f;
+				wv.color[0] = shifted[0] / 255.0f;
+				wv.color[1] = shifted[1] / 255.0f;
+				wv.color[2] = shifted[2] / 255.0f;
 				wv.color[3] = c[3] / 255.0f;
 			}
 		}
@@ -1398,7 +1545,8 @@ void RE_LoadWorldMap( const char *name )
 			scrollS, scrollT, blendMode, scaleS, scaleT, envMap,
 			VK_GetShaderAlphaFunc( shaders[surf.shaderNum].shader ),
 			turbAmplitude, turbPhase, turbFrequency,
-			VK_GetShaderDepthWrite( shaders[surf.shaderNum].shader ) } );
+			VK_GetShaderDepthWrite( shaders[surf.shaderNum].shader ),
+			VK_GetShaderTwoSided( shaders[surf.shaderNum].shader ) } );
 	}
 
 	ri.FS_FreeFile( buffer );
@@ -1434,7 +1582,12 @@ void RE_LoadWorldMap( const char *name )
 			// BLEND_ALPHA run, keeping RE_RenderScene's pipeline-switch count
 			// close to its documented handful-per-frame bound instead of
 			// scattering worldPipelineAlphaDepthWrite switches throughout it.
-			return a.depthWrite < b.depthWrite;
+			if ( a.depthWrite != b.depthWrite )
+			{
+				return a.depthWrite < b.depthWrite;
+			}
+			// Tertiary key: culled vs two-sided pipeline (twoSided).
+			return a.twoSided < b.twoSided;
 		} );
 
 	VK_UploadDeviceLocalBuffer( cpuVerts.data(), cpuVerts.size() * sizeof( WorldVertex ),
@@ -1925,10 +2078,15 @@ void RE_RenderScene( const refdef_t *fd )
 	worldPush.camPos[0] = fd->vieworg[0];
 	worldPush.camPos[1] = fd->vieworg[1];
 	worldPush.camPos[2] = fd->vieworg[2];
-	// Common-case default (real baked lightmaps) - overridden per-batch
-	// below for vertex-lit surfaces (WorldSurfaceBatch::vertexLit's
-	// comment).
-	worldPush.camPos[3] = 2.0f; // overbright factor - see world.frag's comment
+	// Overbright factor (world.frag) - 1.0 for every world batch, lightmapped
+	// or vertex-lit, like rd-vanilla: with its default cvars
+	// (r_overBrightBits 0, r_mapOverBrightBits 0) the lightmap stage is a
+	// plain texture * lightmap, and any r_mapOverBrightBits boost is baked
+	// into the texels at load instead (VK_ColorShiftLightingBytes). This was
+	// 2.0 (a Quake 3 "overbright bits" assumption) and rendered every
+	// lightmapped surface twice as bright as vanilla - see README.md's
+	// "World lightmaps were drawn at twice vanilla's brightness".
+	worldPush.camPos[3] = 1.0f;
 	// fogColor/fogStart left zeroed (no fog) here - each batch's own fog
 	// assignment, or lack of one, is applied per-batch in the draw loop
 	// below via batch.fogIndex, matching real Quake3's per-surface
@@ -2042,9 +2200,19 @@ void RE_RenderScene( const refdef_t *fd )
 		// worldPipelineAlphaDepthWrite rather than a strict two-total bound -
 		// an accepted, minor cost for how rare real usage is, not worth a
 		// second sort key over.
-		VkPipeline pipeline = ( batch.blendMode == BLEND_ALPHA )
-			? ( batch.depthWrite ? vk.worldPipelineAlphaDepthWrite : vk.worldPipelineAlpha )
-			: ( batch.blendMode == BLEND_ADDITIVE ) ? vk.worldPipelineAdditive : vk.worldPipeline;
+		VkPipeline pipeline;
+		if ( batch.twoSided )
+		{
+			pipeline = ( batch.blendMode == BLEND_ALPHA )
+				? ( batch.depthWrite ? vk.worldPipelineAlphaDepthWrite : vk.worldPipelineAlpha )
+				: ( batch.blendMode == BLEND_ADDITIVE ) ? vk.worldPipelineAdditive : vk.worldPipeline;
+		}
+		else
+		{
+			pipeline = ( batch.blendMode == BLEND_ALPHA )
+				? ( batch.depthWrite ? vk.worldPipelineAlphaDepthWriteCulled : vk.worldPipelineAlphaCulled )
+				: ( batch.blendMode == BLEND_ADDITIVE ) ? vk.worldPipelineAdditiveCulled : vk.worldPipelineCulled;
+		}
 		if ( pipeline != vk.lastBoundPipeline )
 		{
 			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
@@ -2068,7 +2236,6 @@ void RE_RenderScene( const refdef_t *fd )
 			currentTurbAmplitude = batch.turbAmplitude;
 			currentTurbPhase = batch.turbPhase;
 			currentTurbFrequency = batch.turbFrequency;
-			worldPush.camPos[3] = currentPushIsVertexLit ? 1.0f : 2.0f;
 			worldPush.uvScale[0] = currentScaleS;
 			worldPush.uvScale[1] = currentScaleT;
 			// See vkWorldPushConstants_t's own comment (tr_local.h) - uvScale.z
@@ -2114,7 +2281,7 @@ void RE_RenderScene( const refdef_t *fd )
 	if ( s_debugCullLogsRemaining > 0 )
 	{
 		s_debugCullLogsRemaining--;
-		ri.Printf( PRINT_ALL, "rd-vulkan: frustum culling: %d/%d world batches culled\n",
+		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: frustum culling: %d/%d world batches culled\n",
 			culledCount, (int)s_worldSurfaces.size() );
 	}
 
@@ -2122,7 +2289,7 @@ void RE_RenderScene( const refdef_t *fd )
 	// scissor (set above) is still active, same mvp (entities apply their own
 	// model matrix on top of it, see VK_DrawGhoul2Entities). fd->time drives
 	// each entity's live animation frame (VK_GetGhoul2PoseFrame).
-	VK_DrawGhoul2Entities( mvp, fd->time );
+	VK_DrawGhoul2Entities( mvp, fd );
 
 	// Runtime polys (RE_AddPolyToScene) and sprite/oriented-quad entities -
 	// world-space so they use the same mvp directly (no per-entity model
@@ -2165,6 +2332,217 @@ void RE_RenderScene( const refdef_t *fd )
 bool VK_HasWorldFog( void )
 {
 	return s_globalFogIndex >= 0;
+}
+
+// Fog for one RT_MODEL entity draw (Ghoul2 or static .md3), which shares
+// world.vert/world.frag with world geometry. Real rd-vanilla fogs entities
+// too: R_GComputeFogNum (tr_ghoul2.cpp) / R_ComputeFogNum (tr_mesh.cpp)
+// pick a local fog volume the entity sits in, and otherwise the global fog,
+// whose bounds R_LoadFogs (tr_bsp.cpp) sets to the whole world, so every
+// entity counts as "totally inside" it. Only that global-fog part is ported:
+// local volumes' bounds aren't kept by VK_LoadWorldFog, so an entity inside
+// one (e.g. vjun1's fog_black) gets the global fog instead.
+//
+// world.vert measures fog distance from the untransformed vertex position,
+// which for a model is entity-local. So the camera goes in entity-local
+// space (exact inverse for orthogonal axes, scaled or not), and the fog
+// distances are divided by the entity's scale so a scaled model fogs at the
+// same world-space distances (exact for uniform scale).
+void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push )
+{
+	float delta[3] = {
+		fd->vieworg[0] - ent.origin[0],
+		fd->vieworg[1] - ent.origin[1],
+		fd->vieworg[2] - ent.origin[2],
+	};
+	float scale = 0.0f;
+	for ( int i = 0; i < 3; i++ )
+	{
+		float len2 = DotProduct( ent.axis[i], ent.axis[i] );
+		push.camPos[i] = ( len2 > 0.0f ) ? DotProduct( delta, ent.axis[i] ) / len2 : 0.0f;
+		scale += sqrtf( len2 );
+	}
+	scale /= 3.0f;
+	if ( scale <= 0.0f )
+	{
+		scale = 1.0f;
+	}
+
+	push.fogColor[0] = push.fogColor[1] = push.fogColor[2] = push.fogColor[3] = 0.0f;
+	push.fogStart[0] = 0.0f;
+	if ( ( fd->rdflags & RDF_NOWORLDMODEL ) || s_globalFogIndex < 0 )
+	{
+		return;
+	}
+	const WorldFogEntry &fog = s_worldFogs[s_globalFogIndex];
+	if ( fog.opaqueDist <= 0.0f )
+	{
+		return;
+	}
+	push.fogColor[0] = fog.color[0];
+	push.fogColor[1] = fog.color[1];
+	push.fogColor[2] = fog.color[2];
+	push.fogColor[3] = fog.opaqueDist / scale;
+	push.fogStart[0] = VK_ComputeRangedFogStart( s_globalFogIndex, fog.opaqueDist ) / scale;
+}
+
+// Decodes a light grid / MD3 lat-long byte pair the way rd-vanilla does
+// (tr.sinTable lookups with FUNCTABLE_SIZE/256 scaling == angle * 2pi/256).
+void VK_DecodeLatLong( int lat, int lng, float out[3] )
+{
+	const float a = (float)lat * ( 2.0f * (float)M_PI / 256.0f );
+	const float b = (float)lng * ( 2.0f * (float)M_PI / 256.0f );
+	out[0] = cosf( a ) * sinf( b );
+	out[1] = sinf( a ) * sinf( b );
+	out[2] = cosf( b );
+}
+
+// Port of rd-vanilla's R_SetupEntityLightingGrid (tr_light.cpp): trilinear
+// blend of the 8 surrounding grid cells, skipping cells inside walls
+// (styles[0] == LS_NONE) and renormalizing by the weight that remained.
+static void VK_SampleLightGrid( const float origin[3], float ambient[3], float directed[3], float dir[3] )
+{
+	float lightOrigin[3];
+	int pos[3];
+	float frac[3];
+	for ( int i = 0; i < 3; i++ )
+	{
+		lightOrigin[i] = origin[i] - s_lightGridOrigin[i];
+		float v = lightOrigin[i] / s_lightGridSize[i];
+		pos[i] = (int)floorf( v );
+		frac[i] = v - (float)pos[i];
+		if ( pos[i] < 0 )
+		{
+			pos[i] = 0;
+		}
+		else if ( pos[i] >= s_lightGridBounds[i] - 1 )
+		{
+			pos[i] = s_lightGridBounds[i] - 1;
+		}
+	}
+
+	VectorClear( ambient );
+	VectorClear( directed );
+	float direction[3] = { 0.0f, 0.0f, 0.0f };
+	const int gridStep[3] = { 1, s_lightGridBounds[0], s_lightGridBounds[0] * s_lightGridBounds[1] };
+	const size_t start = (size_t)pos[0] * gridStep[0] + (size_t)pos[1] * gridStep[1] + (size_t)pos[2] * gridStep[2];
+	float totalFactor = 0.0f;
+	for ( int i = 0; i < 8; i++ )
+	{
+		float factor = 1.0f;
+		size_t gridPos = start;
+		for ( int j = 0; j < 3; j++ )
+		{
+			if ( i & ( 1 << j ) )
+			{
+				factor *= frac[j];
+				gridPos += gridStep[j];
+			}
+			else
+			{
+				factor *= 1.0f - frac[j];
+			}
+		}
+		if ( gridPos >= s_lightGridArray.size() || s_lightGridArray[gridPos] >= s_lightGridData.size() )
+		{
+			continue;
+		}
+		const VkLightGridCell &data = s_lightGridData[s_lightGridArray[gridPos]];
+		if ( data.styles[0] == LS_NONE )
+		{
+			continue;
+		}
+		totalFactor += factor;
+		for ( int j = 0; j < MAXLIGHTMAPS && data.styles[j] != LS_NONE; j++ )
+		{
+			const byte *style = s_styleColors[data.styles[j]];
+			for ( int c = 0; c < 3; c++ )
+			{
+				ambient[c] += factor * data.ambientLight[j][c] * style[c] / 255.0f;
+				directed[c] += factor * data.directLight[j][c] * style[c] / 255.0f;
+			}
+		}
+		float normal[3];
+		VK_DecodeLatLong( data.latLong[1], data.latLong[0], normal );
+		VectorMA( direction, factor, normal, direction );
+	}
+
+	if ( totalFactor > 0.0f && totalFactor < 0.99f )
+	{
+		VectorScale( ambient, 1.0f / totalFactor, ambient );
+		VectorScale( directed, 1.0f / totalFactor, directed );
+	}
+	// r_ambientScale / r_directedScale defaults (rd-vanilla tr_init.cpp,
+	// both CVAR_CHEAT, so fixed in normal play).
+	VectorScale( ambient, 0.5f, ambient );
+	VectorScale( directed, 1.0f, directed );
+	VectorNormalize2( direction, dir );
+}
+
+static uint32_t VK_PackUnorm4x8( float r, float g, float b, float a )
+{
+	auto q = []( float v ) -> uint32_t {
+		v = v < 0.0f ? 0.0f : ( v > 1.0f ? 1.0f : v );
+		return (uint32_t)( v * 255.0f + 0.5f );
+	};
+	return q( r ) | ( q( g ) << 8 ) | ( q( b ) << 16 ) | ( q( a ) << 24 );
+}
+
+static uint32_t VK_PackSnorm4x8( float x, float y, float z )
+{
+	auto q = []( float v ) -> uint32_t {
+		v = v < -1.0f ? -1.0f : ( v > 1.0f ? 1.0f : v );
+		return (uint32_t)(uint8_t)(int8_t)lrintf( v * 127.0f );
+	};
+	return q( x ) | ( q( y ) << 8 ) | ( q( z ) << 16 );
+}
+
+// Port of rd-vanilla's R_SetupEntityLighting (tr_light.cpp) for one RT_MODEL
+// entity, minus dynamic lights (not implemented in this renderer): light
+// grid sample (or vanilla's flat 150/150 + sun direction fallback without a
+// grid / for RDF_NOWORLDMODEL views like menus), the RF_MORELIGHT or
+// minimum ambient add, ambient clamped to 255, and the light direction
+// moved into entity space. Packed for world.vert (vkWorldPushConstants_t's
+// comment, tr_local.h), which evaluates RB_CalcDiffuseColor per vertex.
+// tr.identityLight is 1 here (overbright bits are always 0, see
+// VK_ColorShiftLightingBytes).
+void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push )
+{
+	const float *lightOrigin = ( ent.renderfx & RF_LIGHTING_ORIGIN ) ? ent.lightingOrigin : ent.origin;
+	float ambient[3], directed[3], dir[3];
+	if ( !( fd->rdflags & RDF_NOWORLDMODEL ) && !s_lightGridData.empty() )
+	{
+		VK_SampleLightGrid( lightOrigin, ambient, directed, dir );
+	}
+	else
+	{
+		ambient[0] = ambient[1] = ambient[2] = 150.0f;
+		directed[0] = directed[1] = directed[2] = 150.0f;
+		// rd-vanilla's default tr.sunDirection (RE_LoadWorldMap_Actual).
+		dir[0] = 0.45f; dir[1] = 0.3f; dir[2] = 0.9f;
+		VectorNormalize( dir );
+	}
+	const float add = ( ent.renderfx & RF_MORELIGHT ) ? 96.0f : 32.0f;
+	for ( int i = 0; i < 3; i++ )
+	{
+		ambient[i] += add;
+		if ( ambient[i] > 255.0f )
+		{
+			ambient[i] = 255.0f;
+		}
+	}
+	float localDir[3] = {
+		DotProduct( dir, ent.axis[0] ),
+		DotProduct( dir, ent.axis[1] ),
+		DotProduct( dir, ent.axis[2] ),
+	};
+	VectorNormalize( localDir );
+
+	// Alpha 255 = "apply lighting" flag (world.vert); see the caller for
+	// surfaces whose shader isn't lightingDiffuse.
+	push.ambientPacked = VK_PackUnorm4x8( ambient[0] / 255.0f, ambient[1] / 255.0f, ambient[2] / 255.0f, 1.0f );
+	push.directedPacked = VK_PackUnorm4x8( directed[0] / 255.0f, directed[1] / 255.0f, directed[2] / 255.0f, 1.0f );
+	push.lightDirPacked = VK_PackSnorm4x8( localDir[0], localDir[1], localDir[2] );
 }
 
 void VK_GetWorldFogColor( float outColor[3] )

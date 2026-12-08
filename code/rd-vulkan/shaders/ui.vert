@@ -5,9 +5,9 @@ layout(location = 1) in vec2 inUV;
 
 layout(location = 0) out vec2 fragUV;
 
-// x,y = viewport size in pixels; converts pixel-space vertices (as used
-// throughout the engine's 2D draw calls) to Vulkan NDC without requiring
-// callers to know about NDC at all.
+// x,y = size of the 2D coordinate space the engine's draw calls use (SP's
+// fixed 640x480 virtual screen - see VK_DrawQuad, tr_cmds.cpp); converts
+// those vertices to Vulkan NDC, stretched across the real viewport.
 layout(push_constant) uniform PushConstants {
 	vec2 viewportSize;
 	vec4 color;
