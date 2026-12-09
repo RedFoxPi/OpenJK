@@ -2696,8 +2696,43 @@ static void VK_SkinGhoul2Model( VulkanGhoul2Model &model, const std::vector<mdxa
 	}
 }
 
-void VK_ShutdownGhoul2Models( void )
+// Models loaded before a vid_restart, in handle order (index i holds what
+// handle i + 1 was), for VK_ReplayModelRegistrations.
+static std::vector<std::pair<std::string, int>> s_replayGhoul2Models;	// file, skin handle
+static std::vector<std::string> s_replayStaticModels;
+
+void VK_ShutdownGhoul2Models( bool restarting )
 {
+	s_replayGhoul2Models.clear();
+	s_replayStaticModels.clear();
+	if ( restarting )
+	{
+		// The renderer module isn't actually unloaded by vid_restart (its
+		// statics, including the Ghoul2 info array and skins, survive), but
+		// the game's CGhoul2Info::mModel values and its MD3 handles index
+		// the model tables cleared below. rd-vanilla re-resolves mModel by
+		// file name on every use (G2_SetupModelPointers); this renderer's
+		// mModel also selects a skin variant, so the tables are rebuilt in
+		// their old order instead and every handle keeps its meaning.
+		s_replayGhoul2Models.resize( s_ghoul2Models.empty() ? 0 : s_ghoul2Models.size() - 1 );
+		for ( const auto &entry : s_ghoul2ModelsByKey )
+		{
+			const size_t hash = entry.first.rfind( '#' );
+			if ( entry.second > 0 && (size_t)entry.second < s_ghoul2Models.size() && hash != std::string::npos )
+			{
+				s_replayGhoul2Models[entry.second - 1] = { entry.first.substr( 0, hash ), atoi( entry.first.c_str() + hash + 1 ) };
+			}
+		}
+		s_replayStaticModels.resize( s_staticModels.empty() ? 0 : s_staticModels.size() - 1 );
+		for ( const auto &entry : s_staticModelsByName )
+		{
+			if ( entry.second > 0 && (size_t)entry.second < s_staticModels.size() )
+			{
+				s_replayStaticModels[entry.second - 1] = entry.first;
+			}
+		}
+	}
+
 	// Both hold descriptor sets from vk.ghoul2DescriptorPool, which goes
 	// away with the renderer (vid_restart recreates it).
 	s_modelStageDescriptorSets.clear();
@@ -2727,8 +2762,13 @@ void VK_ShutdownGhoul2Models( void )
 	// Stale CGhoul2Info* keys (game-owned instances this renderer never
 	// allocated, freed on the game side across a map load) could otherwise
 	// collide with a genuinely different instance later allocated at the
-	// same address - see s_ghoul2AnimState's comment.
-	s_ghoul2AnimState.clear();
+	// same address - see s_ghoul2AnimState's comment. Not on vid_restart:
+	// the instances outlive it (rd-vanilla keeps this state in their
+	// mBlist), so clearing would drop every running animation.
+	if ( !restarting )
+	{
+		s_ghoul2AnimState.clear();
+	}
 	// Descriptor sets built above come from vk.ghoul2DescriptorPool, not
 	// individually tracked - reclaim them all at once, same reasoning as
 	// tr_world.cpp's VK_ShutdownWorld and vk.worldDescriptorPool.
@@ -4351,6 +4391,53 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipeline );
 		vk.lastBoundPipeline = vk.worldPipeline;
 	}
+}
+
+void VK_ReplayModelRegistrations( void )
+{
+	if ( s_replayGhoul2Models.empty() && s_replayStaticModels.empty() )
+	{
+		return;
+	}
+	int mismatches = 0;
+	for ( size_t i = 0; i < s_replayGhoul2Models.size(); i++ )
+	{
+		const int expected = (int)i + 1;
+		const auto &entry = s_replayGhoul2Models[i];
+		int index = entry.first.empty() ? 0 : VK_LoadGhoul2Model( entry.first.c_str(), entry.second );
+		if ( index == 0 && (int)s_ghoul2Models.size() <= expected )
+		{
+			// Failed this time (or an unrecorded slot): an empty model keeps
+			// the following handles where they were.
+			if ( s_ghoul2Models.empty() )
+			{
+				s_ghoul2Models.emplace_back();
+			}
+			s_ghoul2Models.emplace_back();
+			index = (int)s_ghoul2Models.size() - 1;
+		}
+		mismatches += ( index != expected );
+	}
+	for ( size_t i = 0; i < s_replayStaticModels.size(); i++ )
+	{
+		const int expected = (int)i + 1;
+		const std::string &name = s_replayStaticModels[i];
+		int index = name.empty() ? 0 : VK_LoadMD3Model( name.c_str() );
+		if ( index == 0 && (int)s_staticModels.size() <= expected )
+		{
+			if ( s_staticModels.empty() )
+			{
+				s_staticModels.emplace_back();
+			}
+			s_staticModels.emplace_back();
+			index = (int)s_staticModels.size() - 1;
+		}
+		mismatches += ( index != expected );
+	}
+	ri.Printf( mismatches ? PRINT_WARNING : PRINT_DEVELOPER, "rd-vulkan: reloaded %d Ghoul2 and %d MD3 model(s) after restart, %d handle mismatch(es)\n",
+		(int)s_replayGhoul2Models.size(), (int)s_replayStaticModels.size(), mismatches );
+	s_replayGhoul2Models.clear();
+	s_replayStaticModels.clear();
 }
 
 void VK_GetBrushEntities( std::vector<const refEntity_t *> &out )

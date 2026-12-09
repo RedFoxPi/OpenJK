@@ -1470,9 +1470,13 @@ void R_Init( void )
 
 	ri.Printf( PRINT_ALL, "rd-vulkan: initialized on %s (%dx%d)\n",
 		vk.physicalDeviceProps.deviceName, vk.glConfig.vidWidth, vk.glConfig.vidHeight );
+
+	// After a vid_restart: the game's Ghoul2 instances still hold the
+	// previous renderer's model handles.
+	VK_ReplayModelRegistrations();
 }
 
-void VK_Shutdown( qboolean destroyWindow )
+void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 {
 	// CL_FlushMemory() (client/cl_main.cpp) calls re.Shutdown(qfalse, qfalse)
 	// - "don't destroy window or context" - on every map load, expecting a
@@ -1496,7 +1500,7 @@ void VK_Shutdown( qboolean destroyWindow )
 
 	VK_ShutdownImages();
 	VK_DestroyReadbackImage();
-	VK_ShutdownGhoul2Models();
+	VK_ShutdownGhoul2Models( restarting != qfalse );
 	VK_ShutdownWorld();
 	VK_ShutdownWorldEffects();
 
@@ -1592,8 +1596,7 @@ void VK_Shutdown( qboolean destroyWindow )
 
 void RE_Shutdown( qboolean destroyWindow, qboolean restarting )
 {
-	(void)restarting;
-	VK_Shutdown( destroyWindow );
+	VK_Shutdown( destroyWindow, restarting );
 }
 
 void RE_BeginRegistration( glconfig_t *config )

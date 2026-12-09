@@ -4810,8 +4810,8 @@ screenshot timing, not projection or camera input.
 - `r_overBrightBits` (the hardware-gamma half of overbright) isn't
   implemented, so this renderer never brightens beyond vanilla's default
   look.
-- After `vid_restart` the player's Ghoul2 model disappears (see "Entity
-  shells" below).
+- (The player's model disappearing after `vid_restart` is fixed - see
+  "Ghoul2 models across vid_restart" below.)
 - (BSP inline models - doors, movers, fans - are drawn per entity now; see
   "BSP inline models" below.)
 - t3_rift's `textures/rift/env_crystal` crystals look purple where vanilla
@@ -5097,8 +5097,7 @@ sessions with vid_restart on t2_rancor and academy1 run clean.
 
 Found while testing, not caused by this change (the build before it
 behaves the same): after `vid_restart` the player's Ghoul2 model is no
-longer drawn. Vanilla can't be compared headlessly here, because it
-segfaults on vid_restart under the SDL offscreen driver.
+longer drawn. Fixed since, see "Ghoul2 models across vid_restart".
 
 ## BSP inline models (doors, movers, fans, func_static, breakables)
 
@@ -5157,6 +5156,44 @@ them in full. The suite scenes are unchanged (medians
 1.01/1.005/1.10/1.00/1.08), and a multi-map session (t2_rancor with
 vid_restart, academy1, yavin1, yavin1b) runs clean, with the brush models
 still drawn after the restart.
+
+## Ghoul2 models across vid_restart
+
+After `vid_restart` the player (and every other Ghoul2 character) was no
+longer drawn. SP's vid_restart shuts the renderer down and starts it again
+(`CL_Vid_Restart_f`). The server-side game, which owns the Ghoul2
+instances, keeps running. The client does "unload" the renderer module,
+but a temporary probe showed its statics survive: the second `GetRefAPI`
+call still sees the 58 slots of the Ghoul2 info array, and skins are
+never cleared either. The renderer's model tables are emptied in
+shutdown, though (`VK_ShutdownGhoul2Models`), while the game's
+`CGhoul2Info::mModel` values still index them. Here `mModel` is an index
+for a (file, skin) pair, set by `G2API_InitGhoul2Model`/`G2API_SetSkin`.
+So after the restart every instance pointed at an empty or wrong slot.
+MD3 handles held by the game have the same problem.
+
+rd-vanilla avoids this by re-registering `mFileName` on every use
+(`G2_SetupModelPointers`), and it saves its Ghoul2 array through the
+restart (`SaveGhoul2InfoArray`). Re-resolving by name isn't enough here,
+because `mModel` also selects the skin variant. Instead:
+
+- On a restarting shutdown, the loaded Ghoul2 models (file, skin) and MD3
+  models are recorded in handle order before the tables are cleared.
+- At the end of `R_Init`, `VK_ReplayModelRegistrations` loads them again
+  in that order, so every handle maps to the same model as before. A load
+  that fails this time gets an empty placeholder so later handles don't
+  shift. The log reports mismatches, and none occur in the tests below.
+- Per-bone animation state (`s_ghoul2AnimState`, keyed by the game's own
+  `CGhoul2Info` pointers) is kept on a restart; vanilla keeps it in the
+  instances' `mBlist`. Other shutdowns (map changes, quitting) still clear
+  it.
+
+**Verified**: on t2_rancor the player is drawn again after vid_restart
+(13 Ghoul2 and 95 MD3 models reloaded, 0 mismatches). On hoth2 the player
+and the tauntauns survive two restarts in a row, with their animations
+still running, and the following `devmap academy1` works. The suite
+scenes are unchanged. Vanilla can't be compared headlessly here, because
+it segfaults on vid_restart under the SDL offscreen driver.
 
 ## What's actually implemented
 

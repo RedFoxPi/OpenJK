@@ -494,7 +494,7 @@ typedef struct
 extern vkGlobals_t vk;
 
 // tr_init.cpp
-void VK_Shutdown( qboolean destroyWindow );
+void VK_Shutdown( qboolean destroyWindow, qboolean restarting = qfalse );
 VkShaderModule VK_CreateShaderModule( const uint32_t *code, size_t codeSize );
 void VK_Check( VkResult r, const char *what );
 void VK_CreateBuffer( VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
@@ -578,7 +578,12 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd );
 // camera's own left/up basis vectors) - mvp is still passed separately
 // since it's already computed by the caller.
 void VK_DrawScenePolys( const float *mvp, const refdef_t *fd );
-void VK_ShutdownGhoul2Models( void );
+// restarting (vid_restart): the game keeps its Ghoul2 instances and the
+// model handles in them across the restart, so the loaded models are
+// recorded and VK_ReplayModelRegistrations reloads them under the same
+// handles once the new renderer is up (tr_model.cpp).
+void VK_ShutdownGhoul2Models( bool restarting = false );
+void VK_ReplayModelRegistrations( void );
 // Non-Ghoul2 static models (.md3) - map set pieces (misc_model_static),
 // weapon world models, gibs/props. Loads (or returns the cached index of)
 // the .md3 at fileName; single LOD, single frame (see VulkanStaticModel's
