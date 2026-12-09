@@ -108,6 +108,10 @@ extern cvar_t *r_mapOverBrightBits;
 // MAX_WEATHER_PARTICLES_PER_CLOUD's own comment. 4096 particles' worth
 // (WEATHER_VERTEX_BUFFER_CAPACITY / 6 verts-per-quad).
 #define WEATHER_VERTEX_BUFFER_CAPACITY 24576u
+// Surface sprites (VK_DrawWorldSurfaceSprites, tr_world.cpp): WorldVertex
+// capacity of vk.spriteVertexBuffer, 6 per sprite - room for 32768 sprites
+// a frame; beyond that the rest are dropped for the frame.
+#define SPRITE_VERTEX_BUFFER_CAPACITY ( 32768u * 6u )
 // Per-cloud particle count cap - real presets top out at 2000 (rain/
 // heavyrain/acidrain); generous headroom above that for any future preset,
 // same spirit as MAX_SCENE_ENTITIES/MAX_SCENE_POLYS elsewhere in this
@@ -227,85 +231,32 @@ struct PolyVertex
 	float color[4];
 };
 
-// Layout must match world.vert/world.frag's `layout(push_constant) uniform
-// PushConstants { mat4 mvp; vec4 camPos; vec4 fogColor; vec4 fogStart; vec4
-// uvScale; }`. A plain column-major float[16] matches GLSL's mat4 layout
-// directly (16-byte-aligned columns); the vec4 fields are already
-// vec4-sized/aligned so no padding trap there either. fogColor[3] doubles
-// as the fog's "opaque" distance (see VK_LoadWorldFog in tr_world.cpp) - 0
-// disables fog entirely (the sky draw always passes 0 here; see
-// RE_RenderScene), matching world.frag's `if (fogColor.a > 0.0)` gate.
-// fogStart[0] is the world-space distance before which no fog applies at
-// all (0 for the common case - fog ramps in starting right at the camera,
-// same behaviour as before this field existed) - only nonzero when this
-// batch's fog is the map's single global one AND "ranged fog" is active
-// (VK_SetRangedFog/a worldspawn `linFogStart` key - see tr_world.cpp's own
-// comment on s_rangedFog for what that's for and why it's unverified
-// against this renderer's own test maps). fogStart[1]/fogStart[2] double
-// again as this batch's tcMod scroll UV offset (world.vert adds them to
-// the diffuse UV, after uvScale below is applied) - already-computed
-// CPU-side as `scrollSpeed * currentTimeSeconds` (see RE_RenderScene), not
-// the raw per-second speed itself, so world.vert never needs the current
-// time as its own separate uniform. 0,0 for the common case (no `tcMod
-// scroll` on this batch's shader - see VK_GetShaderTcModScroll,
-// tr_shader.cpp). fogStart[3] is unused padding. camPos[3] similarly
-// doubles as a per-draw overbright factor (world.frag's comment): 2.0 for
-// real BSP lightmapped world/sky geometry (baked assuming this doubling -
-// Quake3's "overbright bits"), 1.0 for Ghoul2 draws (tr_model.cpp), which
-// are paired with a plain white placeholder in the lightmap slot rather
-// than an actual baked-and-compensated one - doubling that too silently
-// rendered every character twice as bright as its own diffuse texture, a
-// real, user-reported bug (Vulkan screenshots reading much brighter than
-// rd-vanilla's), not a deliberate simplification. uvScale.xy is this
-// batch's `tcMod scale` multiplier (world.vert multiplies the diffuse UV
-// by it before adding the scroll offset above) - 1.0,1.0 (a true no-op)
-// for the common case (no `tcMod scale` on this batch's shader). uvScale.z
-// is the tcGen-environment flag (VK_GetShaderTcGenEnvironment, tr_shader.cpp)
-// - 1.0 makes world.vert ignore inUV/uvScale.xy entirely and instead
-// generate UVs per-vertex from the vertex normal and camPos (real
-// RB_CalcEnvironmentTexCoords, rd-vanilla's tr_shade_calc.cpp); 0.0 (the
-// common case) draws ordinary UVs exactly as before. uvScale.w is this
-// batch's `alphaFunc` mode (VK_GetShaderAlphaFunc, tr_shader.cpp: 0=none,
-// 1=GT0, 2=LT128, 3=GE128, 4=GE192 - real rd-vanilla threshold values,
-// see that function's own comment) - world.frag discards a fragment
-// whose diffuse alpha fails the real per-mode comparison; 0.0 (the common
-// case) skips the test entirely, drawing exactly as before. Every call
-// site must set camPos[3] AND uvScale.xy explicitly - a zero-initialized
-// push (`= {}`) defaults camPos[3] to 0.0 (multiplies the surface to solid
-// black, not "no overbright") and uvScale.xy to 0.0,0.0 (multiplies every
-// UV to (0,0), not "no rescale") - both are silent-black/silent-wrong-
-// texture bugs, not crashes, so a missed call site is easy to overlook
-// without a direct screenshot check. uvScale.z and uvScale.w are both
-// safe to leave at a zero-initialized push's default 0.0 (ordinary UVs, no
-// alpha test - the correct behaviour for every call site except world
-// geometry's own per-batch loop, which sets both explicitly either way for
-// clarity). turb.x is this batch's `tcMod turb` amplitude
-// (VK_GetShaderTcModTurb, tr_shader.cpp) - 0.0 (a true no-op, since the
-// real formula's offset is amplitude-scaled) for the common no-turb case;
-// turb.y is `phase + time*frequency`, already precomputed CPU-side once
-// per distinct value (RE_RenderScene), same "not a separate time uniform"
-// approach fogStart.yz already uses for tcMod scroll.
-// ambientPacked/directedPacked/lightDirPacked (in what used to be the
-// unused fogStart.w and turb.zw, so the struct stays at 144 bytes) carry
-// one RT_MODEL entity's light-grid lighting (VK_SetEntityLightingPush,
-// tr_world.cpp): ambient and directed colour as unorm8 RGBA, the entity-
-// space light direction as snorm8 XYZ. ambientPacked's alpha byte is the
-// on/off flag - 0 (the zero-initialized default, and every world/sky/
-// effect draw) leaves fragColor alone; 255 makes world.vert replace it
-// with rd-vanilla's RB_CalcDiffuseColor result for that vertex's normal.
-// This field grows the push constant past 128 bytes (the Vulkan spec's
-// only *guaranteed* minimum) to 144 - a deliberate, evidence-based
-// tradeoff: real per-vertex world-position-dependent turbulence (`tcMod
-// turb`, confirmed real usage - vjun1's electric containment field and a
-// real water surface, yavin1's cloudlayer) needs its own 2 floats and
-// there was no room left in the existing 128 bytes without fragile
-// bit-packing into fields already spoken for (uvScale.z/w). Every desktop
-// Vulkan implementation this renderer has been tested against (and Mesa's
-// lavapipe, used for headless testing) supports well over 128 bytes in
-// practice; a hard failure here would show up immediately and loudly
-// (VK_Check's fatal error on device creation/pipeline layout, not a
-// silent visual bug), unlike every other pitfall this struct's own
-// comment documents.
+// Push constants shared by world.vert/world.frag for every draw on
+// vk.worldPipelineLayout (world batches, sky, models). 144 bytes - over the
+// spec's guaranteed 128, which every implementation this renderer was tested
+// on (and lavapipe) exceeds; the static_assert below keeps the layout in
+// step with the shaders. Fields:
+//   mvp          model-view-projection
+//   camPos.xyz   camera position, in the same space as the vertices (world,
+//                or entity-local for models - VK_SetEntityFogPush)
+//   fogColor     rgb fog colour (or a pass's black/white override), a =
+//                opaque distance; a == 0 means no fog
+//   fogStart.x   distance before fog starts (ranged fog)
+//   texture matrix, s' = m0 s + m1 t + m2, t' = m3 s + m4 t + m5 (a stage's
+//                composed tcMods, VK_StageTexMatrix): m0 = uvScale.x,
+//                m1 = camPos.w, m2 = fogStart.y, m3 = uvScale.z,
+//                m4 = uvScale.y, m5 = fogStart.z. Every call site must set
+//                at least m0/m4 = 1: a zero-initialized push maps all UVs
+//                to (0,0).
+//   uvScale.w    alphaFunc mode (world.frag discards)
+//   turb.xy      tcMod turb amplitude and phase + time * frequency
+//   lightDirPacked  low 3 bytes: a model's entity-space light direction
+//                (snorm8); top byte: per-draw flags (stage colour sources,
+//                tcGen environment/lightmap, specular - see world.vert)
+//   ambientPacked/directedPacked  a model's light-grid ambient/directed
+//                light (unorm8; ambient alpha = "lit" flag, directed alpha
+//                = lit alpha), or for an unlit pass directedPacked is the
+//                stage colour.
 struct vkWorldPushConstants_t
 {
 	float mvp[16];
@@ -479,6 +430,13 @@ typedef struct
 	// VK_DrawScenePolys' own (RE_AddPolyToScene decals, sprite/oriented-quad
 	// entities, electricity, ...) - two independent systems sharing one
 	// pipeline's compiled state, not one buffer's write cursor.
+	// Surface sprites (grass, vines - tr_world.cpp's
+	// VK_DrawWorldSurfaceSprites): WorldVertex quads rebuilt every frame,
+	// drawn with the world pipelines; same host-visible, persistently mapped
+	// scratch pattern as polyVertexBuffer.
+	VkBuffer spriteVertexBuffer = VK_NULL_HANDLE;
+	VkDeviceMemory spriteVertexBufferMemory = VK_NULL_HANDLE;
+	void *spriteVertexBufferMapped = nullptr;
 	VkBuffer weatherVertexBuffer = VK_NULL_HANDLE;
 	VkDeviceMemory weatherVertexBufferMemory = VK_NULL_HANDLE;
 	void *weatherVertexBufferMapped = nullptr;
@@ -834,12 +792,56 @@ enum vkStageColorGen_t
 	STAGECOLOR_IDENTITY,	// white / alpha 1 (also identityLighting: overbright bits are 0)
 	STAGECOLOR_VERTEX,		// vertex / exactVertex
 	STAGECOLOR_CONST,
-	STAGECOLOR_WAVE
+	STAGECOLOR_WAVE,
+	STAGECOLOR_ENTITY,		// the entity's shaderRGBA (models)
+	STAGECOLOR_SPECULAR		// alphaGen lightingSpecular
 };
 struct vkStageWave_t
 {
 	int func = 0;	// 0 sin, 1 square, 2 triangle, 3 sawtooth, 4 inverseSawtooth, 5 noise
 	float base = 0.0f, amp = 0.0f, phase = 0.0f, freq = 0.0f;
+};
+// One `tcMod` (in script order). Everything but turb is an affine UV
+// transform, so a stage's list composes into one 2x3 matrix per frame
+// (VK_StageTexMatrix); turb is applied per vertex in world.vert.
+enum vkTexModType_t
+{
+	TEXMOD_SCROLL,			// p[0..1] speeds
+	TEXMOD_SCALE,			// p[0..1]
+	TEXMOD_ROTATE,			// p[0] degrees per second
+	TEXMOD_STRETCH,			// wave
+	TEXMOD_TRANSFORM,		// p[0..5] = m00 m01 m10 m11 t0 t1
+	TEXMOD_ENTITY_TRANSLATE	// entity shaderTexCoord * time
+};
+struct vkTexMod_t
+{
+	vkTexModType_t type;
+	float p[6];
+	vkStageWave_t wave;
+};
+// A stage's `surfaceSprites` parameters (rd-vanilla's surfaceSprite_t):
+// sprites (grass, hanging vines, ...) scattered over a surface's triangles
+// instead of drawing the stage over the surface itself - see
+// VK_BuildWorldSurfaceSprites (tr_world.cpp).
+enum vkSurfaceSpriteType_t
+{
+	SURFSPRITE_TYPE_NONE,
+	SURFSPRITE_TYPE_VERTICAL,
+	SURFSPRITE_TYPE_ORIENTED,
+	SURFSPRITE_TYPE_EFFECT,
+	SURFSPRITE_TYPE_FLATTENED
+};
+struct vkSurfaceSprite_t
+{
+	vkSurfaceSpriteType_t type = SURFSPRITE_TYPE_NONE;
+	float width = 0.0f, height = 0.0f, density = 0.0f;
+	float fadeDist = 0.0f, fadeMax = 0.0f, fadeScale = 0.0f;
+	float wind = 0.0f, windIdle = 0.0f;
+	float variance[2] = { 0.0f, 0.0f };
+	float vertSkew = 0.0f;
+	// 0 normal, 1 up (ssFaceup), 2 down (ssHangdown), 3 any (ssAnyangle) -
+	// rd-vanilla's SURFSPRITE_FACING_*.
+	int facing = 0;
 };
 struct vkShaderStage_t
 {
@@ -869,10 +871,16 @@ struct vkShaderStage_t
 	float alphaConst = 1.0f;
 	vkStageWave_t alphaWave;
 	bool tcGenEnvironment = false;
+	bool tcGenLightmap = false;	// image sampled with the lightmap UVs
+	// Every affine tcMod in order (see vkTexMod_t).
+	std::vector<vkTexMod_t> texMods;
 	// tcMod scale/scroll (scroll speed pre-multiplied by a later scale, like
 	// the first-stage table) and turb; other tcMods are ignored.
 	float scaleS = 1.0f, scaleT = 1.0f, scrollS = 0.0f, scrollT = 0.0f;
 	float turbAmplitude = 0.0f, turbPhase = 0.0f, turbFrequency = 0.0f;
+	// surfaceSprites (type NONE for an ordinary stage). A sprite stage is
+	// never drawn over the surface itself, only as sprites.
+	vkSurfaceSprite_t ss;
 	// Stage can't be drawn here (videoMap, surfaceSprites, tcGen vector/
 	// lightmap on an image, alphaGen lightingSpecular/dot, ...) - skipped.
 	bool unsupported = false;
@@ -882,6 +890,11 @@ struct vkShaderStage_t
 const std::vector<vkShaderStage_t> *VK_GetShaderStages( const char *name );
 // Evaluates a shader wave (rd-vanilla's EvalWaveForm, tr_shade_calc.cpp).
 float VK_EvalStageWave( const vkStageWave_t &wave, float timeSeconds );
+// A stage's affine tcMods composed for this frame, as s' = m[0]s + m[1]t +
+// m[2], t' = m[3]s + m[4]t + m[5] (rd-vanilla's ComputeTexCoords order).
+// entityTexCoord is the entity's shaderTexCoord (tcMod entityTranslate),
+// or nullptr for world geometry.
+void VK_StageTexMatrix( const vkShaderStage_t &stage, float timeSeconds, const float *entityTexCoord, float m[6] );
 // A world pipeline for one shader stage's blend/depth/cull state, created
 // on first use and cached (tr_init.cpp).
 VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled );

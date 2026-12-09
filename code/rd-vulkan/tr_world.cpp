@@ -195,6 +195,10 @@ struct WorldSurfaceBatch
 	// the stage's own blendFunc/depth write/cull) instead of picking one
 	// from blendMode.
 	VkPipeline pipeline = VK_NULL_HANDLE;
+	// The stage this pass draws (tcMods, tcGen lightmap, specular alpha) -
+	// points into tr_shader.cpp's stage table, which never changes after
+	// the scripts load. nullptr for a single-pass batch.
+	const vkShaderStage_t *stage = nullptr;
 	// Sort keys keeping a surface's passes together and in stage order -
 	// groupId is the BSP surface index (unique per surface).
 	int groupId = 0;
@@ -216,6 +220,31 @@ struct WorldSurfaceBatch
 };
 
 static std::vector<WorldSurfaceBatch> s_worldSurfaces;
+
+// Surface sprite placements (see VK_BuildWorldSurfaceSprites).
+struct WorldSprite
+{
+	float pos[3];
+	float width, height;	// width negative = mirrored (vanilla's flip)
+	float light;			// vertex colour blue channel, 0..1
+	float fadeRand;			// per-sprite fade threshold randomness
+	float skew[2];
+	uint8_t rightIndex;		// which of the 4 view-right variants
+	uint16_t v[3];			// group-local triangle vertices
+	float w[3];				// barycentric weights
+};
+
+struct WorldSpriteGroup
+{
+	const vkShaderStage_t *stage;
+	VkDescriptorSet descriptorSet;
+	VkPipeline pipeline;
+	int fogIndex;
+	float mins[3], maxs[3];
+	std::vector<float> vertPos;		// 3 floats per group-local vertex
+	std::vector<WorldSprite> sprites;
+};
+static std::vector<WorldSpriteGroup> s_spriteGroups;
 // Descriptor sets for stage passes, shared by every pass using the same
 // (image, lightmap, clamp) - most surfaces of a map share a handful of
 // combinations, and one set per pass would multiply vk.worldDescriptorPool
@@ -414,6 +443,7 @@ void VK_ShutdownWorld( void )
 	// vkFreeDescriptorSets calls aren't valid on it anyway).
 	if ( vk.worldDescriptorPool ) vkResetDescriptorPool( vk.device, vk.worldDescriptorPool, 0 );
 	s_stageDescriptorSets.clear();
+	s_spriteGroups.clear();
 	s_worldSurfaces.clear();
 	s_worldLoaded = false;
 }
@@ -1126,7 +1156,7 @@ static void VK_BuildWorldStagePasses( const std::vector<vkShaderStage_t> &stages
 		{
 			pass.exactVertex = true;
 		}
-		if ( stage.unsupported )
+		if ( stage.unsupported || stage.ss.type != SURFSPRITE_TYPE_NONE )
 		{
 			continue;
 		}
@@ -1199,6 +1229,403 @@ static VkDescriptorSet VK_GetStageDescriptorSet( image_t *diffuse, image_t *ligh
 	return set;
 }
 
+// ---- Surface sprites (rd-vanilla's tr_surfacesprites.cpp) ----------------
+// Vertical/flattened sprites (grass, hanging vines) scattered over a
+// surface whose shader has a `surfaceSprites` stage. Placement is a port of
+// RB_DrawVerticalSurfaceSprites' per-triangle loop - same random table, same
+// index stepping, so the same sprites land in the same places - done once at
+// map load, since nothing in it depends on the frame. Each frame only the
+// distance fade, fadeScale, idle sway and camera-facing quads are computed
+// (VK_DrawWorldSurfaceSprites).
+static const float s_ssRandomChart[256] = {
+	0.6554f, 0.6909f, 0.4806f, 0.6218f, 0.5717f, 0.3896f, 0.0677f, 0.7356f,
+	0.8333f, 0.1105f, 0.4445f, 0.8161f, 0.4689f, 0.0433f, 0.7152f, 0.0336f,
+	0.0186f, 0.9140f, 0.1626f, 0.6553f, 0.8340f, 0.7094f, 0.2020f, 0.8087f,
+	0.9119f, 0.8009f, 0.1339f, 0.8492f, 0.9173f, 0.5003f, 0.6012f, 0.6117f,
+	0.5525f, 0.5787f, 0.1586f, 0.3293f, 0.9273f, 0.7791f, 0.8589f, 0.4985f,
+	0.0883f, 0.8545f, 0.2634f, 0.4727f, 0.3624f, 0.1631f, 0.7825f, 0.0662f,
+	0.6704f, 0.3510f, 0.7525f, 0.9486f, 0.4685f, 0.1535f, 0.1545f, 0.1121f,
+	0.4724f, 0.8483f, 0.3833f, 0.1917f, 0.8207f, 0.3885f, 0.9702f, 0.9200f,
+	0.8348f, 0.7501f, 0.6675f, 0.4994f, 0.0301f, 0.5225f, 0.8011f, 0.1696f,
+	0.5351f, 0.2752f, 0.2962f, 0.7550f, 0.5762f, 0.7303f, 0.2835f, 0.4717f,
+	0.1818f, 0.2739f, 0.6914f, 0.7748f, 0.7640f, 0.8355f, 0.7314f, 0.5288f,
+	0.7340f, 0.6692f, 0.6813f, 0.2810f, 0.8057f, 0.0648f, 0.8749f, 0.9199f,
+	0.1462f, 0.5237f, 0.3014f, 0.4994f, 0.0278f, 0.4268f, 0.7238f, 0.5107f,
+	0.1378f, 0.7303f, 0.7200f, 0.3819f, 0.2034f, 0.7157f, 0.5552f, 0.4887f,
+	0.0871f, 0.3293f, 0.2892f, 0.4545f, 0.0088f, 0.1404f, 0.0275f, 0.0238f,
+	0.0515f, 0.4494f, 0.7206f, 0.2893f, 0.6060f, 0.5785f, 0.4182f, 0.5528f,
+	0.9118f, 0.8742f, 0.3859f, 0.6030f, 0.3495f, 0.4550f, 0.9875f, 0.6900f,
+	0.6416f, 0.2337f, 0.7431f, 0.9788f, 0.6181f, 0.2464f, 0.4661f, 0.7621f,
+	0.7020f, 0.8203f, 0.8869f, 0.2145f, 0.7724f, 0.6093f, 0.6692f, 0.9686f,
+	0.5609f, 0.0310f, 0.2248f, 0.2950f, 0.2365f, 0.1347f, 0.2342f, 0.1668f,
+	0.3378f, 0.4330f, 0.2775f, 0.9901f, 0.7053f, 0.7266f, 0.4840f, 0.2820f,
+	0.5733f, 0.4555f, 0.6049f, 0.0770f, 0.4760f, 0.6060f, 0.4159f, 0.3427f,
+	0.1234f, 0.7062f, 0.8569f, 0.1878f, 0.9057f, 0.9399f, 0.8139f, 0.1407f,
+	0.1794f, 0.9123f, 0.9493f, 0.2827f, 0.9934f, 0.0952f, 0.4879f, 0.5160f,
+	0.4118f, 0.4873f, 0.3642f, 0.7470f, 0.0866f, 0.5172f, 0.6365f, 0.2676f,
+	0.2407f, 0.7223f, 0.5761f, 0.1143f, 0.7137f, 0.2342f, 0.3353f, 0.6880f,
+	0.2296f, 0.6023f, 0.6027f, 0.4138f, 0.5408f, 0.9859f, 0.1503f, 0.7238f,
+	0.6054f, 0.2477f, 0.6804f, 0.1432f, 0.4540f, 0.9776f, 0.8762f, 0.7607f,
+	0.9025f, 0.9807f, 0.0652f, 0.8661f, 0.7663f, 0.2586f, 0.3994f, 0.0335f,
+	0.7328f, 0.0166f, 0.9589f, 0.4348f, 0.5493f, 0.7269f, 0.6867f, 0.6614f,
+	0.6800f, 0.7804f, 0.5591f, 0.8381f, 0.0910f, 0.7573f, 0.8985f, 0.3083f,
+	0.3188f, 0.8481f, 0.2356f, 0.6736f, 0.4770f, 0.4560f, 0.6266f, 0.4677f
+};
+
+
+// Builds sprite groups for one surface's sprite stages from its generated
+// triangles (indices [firstIndex, end) into verts).
+static void VK_BuildWorldSurfaceSprites( const std::vector<vkShaderStage_t> &stages, const std::vector<WorldVertex> &verts,
+	const std::vector<uint32_t> &indexes, uint32_t firstIndex, int fogIndex )
+{
+	for ( const vkShaderStage_t &stage : stages )
+	{
+		const vkSurfaceSprite_t &ss = stage.ss;
+		if ( ss.type != SURFSPRITE_TYPE_VERTICAL && ss.type != SURFSPRITE_TYPE_FLATTENED )
+		{
+			continue;
+		}
+		image_t *img = stage.images.empty() ? nullptr : VK_FindImage( stage.images[0].c_str() );
+		if ( !img )
+		{
+			continue;
+		}
+		WorldSpriteGroup group;
+		group.stage = &stage;
+		group.descriptorSet = VK_GetStageDescriptorSet( img, s_whiteLightmap, stage.clamp );
+		group.pipeline = VK_GetWorldStagePipeline( stage.blend, stage.srcBlend, stage.dstBlend, !stage.blend || stage.depthWrite, false );
+		group.fogIndex = fogIndex;
+		for ( int c = 0; c < 3; c++ )
+		{
+			group.mins[c] = 1e30f;
+			group.maxs[c] = -1e30f;
+		}
+		std::unordered_map<uint32_t, uint16_t> localIndex;
+		auto local = [&]( uint32_t vi ) -> uint16_t {
+			auto it = localIndex.find( vi );
+			if ( it != localIndex.end() )
+			{
+				return it->second;
+			}
+			const uint16_t li = (uint16_t)( group.vertPos.size() / 3 );
+			group.vertPos.insert( group.vertPos.end(), verts[vi].pos, verts[vi].pos + 3 );
+			localIndex[vi] = li;
+			return li;
+		};
+
+		for ( size_t idx = firstIndex; idx + 2 < indexes.size(); idx += 3 )
+		{
+			const uint32_t vi[3] = { indexes[idx], indexes[idx + 1], indexes[idx + 2] };
+			bool facingOk = true;
+			for ( int k = 0; k < 3; k++ )
+			{
+				// Any non-normal facing is "hang down" for this type, like
+				// rd-vanilla's `if (stage->ss->facing)`.
+				const float nz = verts[vi[k]].normal[2];
+				if ( ss.facing ? ( nz > -0.5f ) : ( nz < 0.5f ) )
+				{
+					facingOk = false;
+				}
+			}
+			if ( !facingOk )
+			{
+				continue;
+			}
+			const float *v1 = verts[vi[0]].pos, *v2 = verts[vi[1]].pos, *v3 = verts[vi[2]].pos;
+			const float vec1to2[2] = { v2[0] - v1[0], v2[1] - v1[1] };
+			const float vec1to3[2] = { v3[0] - v1[0], v3[1] - v1[1] };
+			const float triarea = fabsf( vec1to3[0] * vec1to2[1] - vec1to3[1] * vec1to2[0] );
+			if ( triarea <= 1.0f )
+			{
+				continue;
+			}
+			const float step = ss.density / sqrtf( triarea );
+			// rd-vanilla converts these float sums to a byte via int.
+			uint8_t randomindex = (uint8_t)(int)( v1[0] + v1[1] + v2[0] + v2[1] + v3[0] + v3[1] );
+			const uint8_t randominterval = (uint8_t)( (uint8_t)(int)( v1[0] + v2[1] + v3[2] ) | 0x03 );
+			int rightvectorcount = 0;
+			for ( float posi = 0.0f; posi < 1.0f; posi += step )
+			{
+				for ( float posj = 0.0f; posj < ( 1.0f - posi ); posj += step )
+				{
+					const float fa = posi + s_ssRandomChart[randomindex] * step;
+					randomindex += randominterval;
+					const float fb = posj + s_ssRandomChart[randomindex] * step;
+					randomindex += randominterval;
+					rightvectorcount = ( rightvectorcount + 1 ) & 3;
+					if ( fa > 1.0f || fb > ( 1.0f - fa ) )
+					{
+						continue;
+					}
+					const float fc = 1.0f - fa - fb;
+					WorldSprite sp;
+					sp.fadeRand = s_ssRandomChart[randomindex];
+					randomindex += randominterval;
+					for ( int c = 0; c < 3; c++ )
+					{
+						sp.pos[c] = v1[c] * fa + v2[c] * fb + v3[c] * fc;
+					}
+					sp.light = verts[vi[0]].color[2] * fa + verts[vi[1]].color[2] * fb + verts[vi[2]].color[2] * fc;
+					uint8_t randomindex2 = randomindex;
+					sp.width = ss.width * ( 1.0f + ss.variance[0] * s_ssRandomChart[randomindex2] );
+					sp.height = ss.height * ( 1.0f + ss.variance[1] * s_ssRandomChart[randomindex2++] );
+					if ( s_ssRandomChart[randomindex2++] > 0.5f )
+					{
+						sp.width = -sp.width;
+					}
+					sp.skew[0] = sp.skew[1] = 0.0f;
+					if ( ss.vertSkew != 0.0f )
+					{
+						sp.skew[0] = sp.height * ( ( ss.vertSkew * 2.0f * s_ssRandomChart[randomindex2++] ) - ss.vertSkew );
+						sp.skew[1] = sp.height * ( ( ss.vertSkew * 2.0f * s_ssRandomChart[randomindex2++] ) - ss.vertSkew );
+					}
+					sp.rightIndex = (uint8_t)rightvectorcount;
+					sp.v[0] = local( vi[0] );
+					sp.v[1] = local( vi[1] );
+					sp.v[2] = local( vi[2] );
+					sp.w[0] = fa;
+					sp.w[1] = fb;
+					sp.w[2] = fc;
+					group.sprites.push_back( sp );
+					const float reach = fabsf( sp.width ) + sp.height * ( 1.0f + ss.windIdle ) + 1.0f;
+					for ( int c = 0; c < 3; c++ )
+					{
+						group.mins[c] = std::min( group.mins[c], sp.pos[c] - reach );
+						group.maxs[c] = std::max( group.maxs[c], sp.pos[c] + reach );
+					}
+				}
+			}
+			if ( group.vertPos.size() / 3 > 60000 )
+			{
+				break;	// group-local indices are 16-bit
+			}
+		}
+		if ( !group.sprites.empty() )
+		{
+			s_spriteGroups.push_back( std::move( group ) );
+		}
+	}
+}
+
+static float VK_DistanceToAABB( const float p[3], const float mins[3], const float maxs[3] )
+{
+	float d2 = 0.0f;
+	for ( int c = 0; c < 3; c++ )
+	{
+		const float v = p[c] < mins[c] ? mins[c] - p[c] : ( p[c] > maxs[c] ? p[c] - maxs[c] : 0.0f );
+		d2 += v * v;
+	}
+	return sqrtf( d2 );
+}
+
+static bool VK_AABBOutsideFrustum( const float mins[3], const float maxs[3], const float planes[6][4] );
+
+// Draws every visible sprite group (see VK_BuildWorldSurfaceSprites) with
+// rd-vanilla's per-frame math: RB_DrawVerticalSurfaceSprites' distance fade
+// (vertex alphas interpolated with the sprite's barycentric weights, a
+// per-sprite random fade start, FADE_RANGE 250), fadeScale widening,
+// R_SurfaceSpriteFrameUpdate's four view-right variants and range scale for
+// a non-standard FOV, and RB_VerticalSurfaceSprite's quad with idle sway.
+// Global wind is off (r_windSpeed defaults to 0) and weather wind points
+// aren't modelled. worldPush is the world loop's last-pushed state; it's
+// updated to what this pushes. Leaves the world vertex buffer bound again.
+static void VK_DrawWorldSurfaceSprites( VkCommandBuffer cmd, const refdef_t *fd, const float planes[6][4],
+	vkWorldPushConstants_t &worldPush )
+{
+	if ( s_spriteGroups.empty() || !vk.spriteVertexBufferMapped )
+	{
+		return;
+	}
+	// R_SurfaceSpriteFrameUpdate's range scale: shader fade ranges are tuned
+	// for the first "normal" FOV seen; zoomed views scale them up.
+	static float s_standardFovX = 0.0f;
+	if ( s_standardFovX == 0.0f && fd->fov_x > 50.0f && fd->fov_x < 135.0f )
+	{
+		s_standardFovX = fd->fov_x;
+	}
+	float rangeScale = 1.0f;
+	if ( s_standardFovX != 0.0f && fd->fov_x != s_standardFovX )
+	{
+		const float fov = std::min( fd->fov_x, 135.0f );
+		rangeScale = tanf( s_standardFovX * 0.5f * (float)M_PI / 180.0f ) / tanf( fov * 0.5f * (float)M_PI / 180.0f );
+	}
+	const float *viewRight = fd->viewaxis[1];
+	const float fwd[3] = { viewRight[1], -viewRight[0], 0.0f };	// cross( right, up )
+	float rightVecs[4][3];
+	const float rk[4][2] = { { 0.985f, 0.174f }, { 0.866f, -0.5f }, { 0.866f, 0.5f }, { 0.985f, -0.174f } };
+	for ( int i = 0; i < 4; i++ )
+	{
+		for ( int c = 0; c < 3; c++ )
+		{
+			rightVecs[i][c] = viewRight[c] * rk[i][0] + fwd[c] * rk[i][1];
+		}
+	}
+	const float timeMs = (float)fd->time;
+
+	WorldVertex *out = (WorldVertex *)vk.spriteVertexBufferMapped;
+	uint32_t cursor = 0;
+	std::vector<float> vertAlpha;
+	bool drewAny = false;
+	for ( const WorldSpriteGroup &group : s_spriteGroups )
+	{
+		const vkSurfaceSprite_t &ss = group.stage->ss;
+		const float cutdist = ss.fadeMax * rangeScale;
+		const float fadedist = ss.fadeDist * rangeScale;
+		if ( cutdist <= fadedist || VK_DistanceToAABB( fd->vieworg, group.mins, group.maxs ) > cutdist ||
+			VK_AABBOutsideFrustum( group.mins, group.maxs, planes ) )
+		{
+			continue;
+		}
+		const float cutdist2 = cutdist * cutdist, fadedist2 = fadedist * fadedist;
+		const float invFadeDiff = 1.0f / ( cutdist2 - fadedist2 );
+		const float faderange = std::min( 250.0f / ( cutdist - fadedist ), 1.0f );
+		const size_t numVerts = group.vertPos.size() / 3;
+		vertAlpha.resize( numVerts );
+		for ( size_t i = 0; i < numVerts; i++ )
+		{
+			const float *vp = &group.vertPos[i * 3];
+			const float dx = fd->vieworg[0] - vp[0], dy = fd->vieworg[1] - vp[1], dz = fd->vieworg[2] - vp[2];
+			vertAlpha[i] = 1.0f - ( dx * dx + dy * dy + dz * dz - fadedist2 ) * invFadeDiff;
+		}
+		const bool additive = group.stage->blend && group.stage->srcBlend == VK_BLEND_FACTOR_ONE &&
+			group.stage->dstBlend == VK_BLEND_FACTOR_ONE;
+		const uint32_t first = cursor;
+		for ( const WorldSprite &sp : group.sprites )
+		{
+			const float a1 = vertAlpha[sp.v[0]], a2 = vertAlpha[sp.v[1]], a3 = vertAlpha[sp.v[2]];
+			if ( a1 <= 0.0f && a2 <= 0.0f && a3 <= 0.0f )
+			{
+				continue;
+			}
+			const float alphapos = a1 * sp.w[0] + a2 * sp.w[1] + a3 * sp.w[2];
+			const float fadeStart = faderange + ( 1.0f - faderange ) * sp.fadeRand;
+			float alpha = 1.0f - ( ( fadeStart - alphapos ) / faderange );
+			if ( alpha <= 0.0f )
+			{
+				continue;
+			}
+			if ( cursor + 6 > SPRITE_VERTEX_BUFFER_CAPACITY )
+			{
+				break;
+			}
+			alpha = std::min( alpha, 1.0f );
+			float light = sp.light;
+			if ( additive )
+			{
+				// RB_DrawVerticalSurfaceSprites' additive case (light in
+				// 0..255 there).
+				light = ( 128.0f + sp.light * 255.0f * 0.5f ) * alpha / 255.0f;
+				alpha = 1.0f;
+			}
+			float width = sp.width;
+			if ( ss.fadeScale != 0.0f && alphapos < 1.0f )
+			{
+				width *= 1.0f + ss.fadeScale * ( 1.0f - alphapos );
+			}
+			const float height = sp.height;
+
+			// RB_VerticalSurfaceSprite.
+			const float *loc = sp.pos;
+			float loc2[3];
+			const float angle = ( loc[0] + loc[1] ) * 0.02f + timeMs * 0.0015f;
+			const float sway = ss.windIdle > 0.0f ? height * ss.windIdle * 0.075f : 0.0f;
+			loc2[0] = loc[0] + sp.skew[0] + cosf( angle ) * sway;
+			loc2[1] = loc[1] + sp.skew[1] + sinf( angle ) * sway;
+			loc2[2] = ss.facing ? loc[2] - height : loc[2] + height;
+			float right[3];
+			if ( ss.type == SURFSPRITE_TYPE_FLATTENED )
+			{
+				right[0] = sinf( DEG2RAD( loc[0] ) ) * width;
+				right[1] = cosf( DEG2RAD( loc[0] ) ) * height;
+				right[2] = 0.0f;
+			}
+			else
+			{
+				for ( int c = 0; c < 3; c++ )
+				{
+					right[c] = rightVecs[sp.rightIndex][c] * width * 0.5f;
+				}
+			}
+			const float corner[4][3] = {
+				{ loc[0] + right[0], loc[1] + right[1], loc[2] + right[2] },		// bottom right
+				{ loc2[0] + right[0], loc2[1] + right[1], loc2[2] + right[2] },	// top right
+				{ loc2[0] - right[0] + fwd[0] * width * 0.2f, loc2[1] - right[1] + fwd[1] * width * 0.2f, loc2[2] - right[2] },	// top left
+				{ loc[0] - right[0], loc[1] - right[1], loc[2] - right[2] },		// bottom left
+			};
+			// SQuickSprite's texture coordinates per corner.
+			const float uv[4][2] = { { 1.0f, 1.0f }, { 1.0f, 0.0f }, { 0.0f, 0.0f }, { 0.0f, 1.0f } };
+			static const int order[6] = { 0, 1, 2, 0, 2, 3 };
+			for ( int k = 0; k < 6; k++ )
+			{
+				const int ci = order[k];
+				WorldVertex &v = out[cursor++];
+				v.pos[0] = corner[ci][0];
+				v.pos[1] = corner[ci][1];
+				v.pos[2] = corner[ci][2];
+				v.uv[0] = uv[ci][0];
+				v.uv[1] = uv[ci][1];
+				v.lightmapUV[0] = v.lightmapUV[1] = 0.0f;
+				v.normal[0] = v.normal[1] = 0.0f;
+				v.normal[2] = 1.0f;
+				v.color[0] = v.color[1] = v.color[2] = light;
+				v.color[3] = alpha;
+			}
+		}
+		const uint32_t count = cursor - first;
+		if ( count == 0 )
+		{
+			continue;
+		}
+
+		vkWorldPushConstants_t push = worldPush;
+		push.uvScale[0] = 1.0f;
+		push.uvScale[1] = 1.0f;
+		push.uvScale[2] = 0.0f;
+		push.camPos[3] = 0.0f;
+		push.fogStart[1] = push.fogStart[2] = 0.0f;
+		push.uvScale[3] = (float)group.stage->alphaFunc;
+		push.turb[0] = push.turb[1] = 0.0f;
+		push.lightDirPacked = 0;	// vertex colour and alpha
+		push.ambientPacked = 0;
+		push.directedPacked = 0;
+		if ( group.fogIndex >= 0 )
+		{
+			const WorldFogEntry &fog = s_worldFogs[group.fogIndex];
+			push.fogColor[0] = fog.color[0];
+			push.fogColor[1] = fog.color[1];
+			push.fogColor[2] = fog.color[2];
+			push.fogColor[3] = fog.opaqueDist;
+			push.fogStart[0] = VK_ComputeRangedFogStart( group.fogIndex, fog.opaqueDist );
+		}
+		else
+		{
+			push.fogColor[0] = push.fogColor[1] = push.fogColor[2] = push.fogColor[3] = 0.0f;
+			push.fogStart[0] = 0.0f;
+		}
+		if ( group.pipeline != vk.lastBoundPipeline )
+		{
+			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, group.pipeline );
+			vk.lastBoundPipeline = group.pipeline;
+		}
+		if ( memcmp( &push, &worldPush, sizeof( push ) ) != 0 )
+		{
+			worldPush = push;
+			vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+				0, sizeof( push ), &push );
+		}
+		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout, 0, 1, &group.descriptorSet, 0, nullptr );
+		const VkDeviceSize offset = (VkDeviceSize)first * sizeof( WorldVertex );
+		vkCmdBindVertexBuffers( cmd, 0, 1, &vk.spriteVertexBuffer, &offset );
+		vkCmdDraw( cmd, count, 1, 0, 0 );
+		drewAny = true;
+	}
+	if ( drewAny )
+	{
+		const VkDeviceSize zero = 0;
+		vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
+	}
+}
+
 // Appends one WorldSurfaceBatch per pass of a multi-stage surface - see
 // WorldSurfaceBatch's multi-stage fields. lightmap is the surface's own
 // lightmap image (s_whiteLightmap without one).
@@ -1242,6 +1669,7 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		// Depth is written by unblended stages, and by blended ones only
 		// with `depthWrite` - rd-vanilla's GLS_DEPTHMASK_TRUE rule.
 		b.pipeline = VK_GetWorldStagePipeline( pass.blend, st.srcBlend, st.dstBlend, !pass.blend || st.depthWrite, !twoSided );
+		b.stage = &st;
 		b.groupId = groupId;
 		b.stageIndex = (int)k;
 
@@ -1833,6 +2261,7 @@ void RE_LoadWorldMap( const char *name )
 		{
 			VK_AddWorldStageBatches( stagePasses, shaders[surf.shaderNum].shader, i, firstIndex,
 				(uint32_t)( cpuIndexes.size() - firstIndex ), mins, maxs, fogIndex, lightmap );
+			VK_BuildWorldSurfaceSprites( *scriptStages, cpuVerts, cpuIndexes, firstIndex, fogIndex );
 		}
 		else
 		{
@@ -1913,6 +2342,17 @@ void RE_LoadWorldMap( const char *name )
 
 	s_worldLoaded = true;
 
+	{
+		size_t numSprites = 0;
+		for ( const WorldSpriteGroup &group : s_spriteGroups )
+		{
+			numSprites += group.sprites.size();
+		}
+		if ( numSprites )
+		{
+			ri.Printf( PRINT_ALL, "rd-vulkan: %d surface sprite group(s), %d sprites\n", (int)s_spriteGroups.size(), (int)numSprites );
+		}
+	}
 	ri.Printf( PRINT_ALL, "rd-vulkan: loaded %s: %d draw batches, %d verts, %d indexes, %d lightmaps, %d flares\n",
 		name, (int)s_worldSurfaces.size(), (int)cpuVerts.size(), (int)cpuIndexes.size(), (int)s_lightmapImages.size(),
 		(int)s_worldFlares.size() );
@@ -2362,7 +2802,7 @@ void RE_RenderScene( const refdef_t *fd )
 		// not zero.
 		vkWorldPushConstants_t skyPush = {};
 		memcpy( skyPush.mvp, skyMvp, sizeof( skyMvp ) );
-		skyPush.camPos[3] = 1.0f;
+		skyPush.camPos[3] = 0.0f; // texture matrix m1 (see world.vert)
 		// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's own
 		// comment (tr_local.h). Sky doesn't support tcMod scale (not a real
 		// .shader-driven surface the same way BSP geometry is).
@@ -2402,7 +2842,7 @@ void RE_RenderScene( const refdef_t *fd )
 	// 2.0 (a Quake 3 "overbright bits" assumption) and rendered every
 	// lightmapped surface twice as bright as vanilla - see README.md's
 	// "World lightmaps were drawn at twice vanilla's brightness".
-	worldPush.camPos[3] = 1.0f;
+	worldPush.camPos[3] = 0.0f; // texture matrix m1 (see world.vert)
 	// fogColor/fogStart left zeroed (no fog) here - each batch's own fog
 	// assignment, or lack of one, is applied per-batch in the draw loop
 	// below via batch.fogIndex, matching real Quake3's per-surface
@@ -2480,29 +2920,17 @@ void RE_RenderScene( const refdef_t *fd )
 	static int s_debugCullLogsRemaining = 3;
 	int culledCount = 0;
 
-	// worldPush.camPos[3] (overbright factor) already holds the common case
-	// (2.0, real baked lightmaps) from the push issued above this loop, and
-	// fogColor/fogStart already hold "no fog"/"no scroll" (all zero) - only
-	// re-issue the push when a batch's vertexLit/fogIndex/scroll speed
-	// actually differs from the last one drawn, rather than unconditionally
-	// per-batch. See WorldSurfaceBatch::vertexLit/fogIndex/scrollS's own
-	// comments for why they can't just share one fixed value across the
-	// whole draw. fd->time (ms) drives the scroll offset - see
-	// vkWorldPushConstants_t's own comment (tr_local.h) for why that
-	// multiply happens here, once per distinct scroll speed, rather than in
-	// world.vert every vertex.
-	bool currentPushIsVertexLit = false;
-	int currentFogIndex = -1;
-	float currentScrollS = 0.0f, currentScrollT = 0.0f;
-	float currentScaleS = 1.0f, currentScaleT = 1.0f;
-	bool currentEnvMap = false;
-	int currentAlphaFunc = 0;
-	float currentTurbAmplitude = 0.0f, currentTurbPhase = 0.0f, currentTurbFrequency = 0.0f;
-	uint32_t currentStageFlags = 0, currentStageColor = 0;
-	int currentFogOverride = 0;
 	float timeSeconds = (float)fd->time / 1000.0f;
+	// Surface sprites draw once the opaque world batches are done, before
+	// the first translucent one (VK_DrawWorldSurfaceSprites).
+	bool spritesDrawn = false;
 	for ( const WorldSurfaceBatch &batch : s_worldSurfaces )
 	{
+		if ( !spritesDrawn && batch.blendMode != BLEND_OPAQUE )
+		{
+			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
+			spritesDrawn = true;
+		}
 		if ( VK_AABBOutsideFrustum( batch.mins, batch.maxs, frustumPlanes ) )
 		{
 			culledCount++;
@@ -2540,8 +2968,55 @@ void RE_RenderScene( const refdef_t *fd )
 			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
 			vk.lastBoundPipeline = pipeline;
 		}
-		// Multi-stage pass colour (WorldSurfaceBatch::stageFlags): constants,
-		// with rgbGen/alphaGen waves evaluated now and clamped to 0..1 like
+		// This batch's push constants, rebuilt every time and only sent when
+		// they differ from the last push - consecutive batches usually match.
+		vkWorldPushConstants_t next = worldPush;
+
+		// Texture matrix (see world.vert): a multi-stage pass composes its
+		// stage's tcMods for this frame; a single-pass batch has the
+		// first-stage table's scale + scroll (scroll speed already scaled
+		// when the script scrolls before scaling).
+		float texMatrix[6];
+		uint32_t flags = batch.stageFlags;
+		if ( batch.stage )
+		{
+			VK_StageTexMatrix( *batch.stage, timeSeconds, nullptr, texMatrix );
+			if ( batch.stage->tcGenLightmap )
+			{
+				flags |= 8u;
+			}
+			if ( batch.stage->alphaGen == STAGECOLOR_SPECULAR )
+			{
+				flags |= 16u;
+			}
+		}
+		else
+		{
+			float ss = batch.scrollS * timeSeconds, st = batch.scrollT * timeSeconds;
+			ss -= floorf( ss );
+			st -= floorf( st );
+			texMatrix[0] = batch.scaleS; texMatrix[1] = 0.0f; texMatrix[2] = ss;
+			texMatrix[3] = 0.0f; texMatrix[4] = batch.scaleT; texMatrix[5] = st;
+		}
+		if ( batch.envMap )
+		{
+			flags |= 4u;
+		}
+		next.uvScale[0] = texMatrix[0];
+		next.camPos[3] = texMatrix[1];
+		next.fogStart[1] = texMatrix[2];
+		next.uvScale[2] = texMatrix[3];
+		next.uvScale[1] = texMatrix[4];
+		next.fogStart[2] = texMatrix[5];
+		// alphaFunc mode (VK_GetShaderAlphaFunc) - world.frag discards.
+		next.uvScale[3] = (float)batch.alphaFunc;
+		// tcMod turb: amplitude and `phase + time * frequency`
+		// (RB_CalcTurbulentTexCoords).
+		next.turb[0] = batch.turbAmplitude;
+		next.turb[1] = batch.turbPhase + batch.turbFrequency * timeSeconds;
+
+		// Stage colour (WorldSurfaceBatch::stageFlags): constants, with
+		// rgbGen/alphaGen waves evaluated now and clamped to 0..1 like
 		// rd-vanilla's RB_CalcWaveColor/RB_CalcWaveAlpha.
 		uint32_t stageColorPacked = 0;
 		if ( batch.stageFlags )
@@ -2562,75 +3037,33 @@ void RE_RenderScene( const refdef_t *fd )
 				stageColorPacked |= (uint32_t)( v * 255.0f + 0.5f ) << ( c * 8 );
 			}
 		}
-		if ( batch.stageFlags != currentStageFlags || stageColorPacked != currentStageColor ||
-			batch.fogOverride != currentFogOverride ||
-			batch.vertexLit != currentPushIsVertexLit || batch.fogIndex != currentFogIndex ||
-			batch.scrollS != currentScrollS || batch.scrollT != currentScrollT ||
-			batch.scaleS != currentScaleS || batch.scaleT != currentScaleT ||
-			batch.envMap != currentEnvMap || batch.alphaFunc != currentAlphaFunc ||
-			batch.turbAmplitude != currentTurbAmplitude || batch.turbPhase != currentTurbPhase ||
-			batch.turbFrequency != currentTurbFrequency )
+		next.lightDirPacked = flags << 24;
+		next.directedPacked = stageColorPacked;
+
+		if ( batch.fogIndex >= 0 )
 		{
-			currentStageFlags = batch.stageFlags;
-			currentStageColor = stageColorPacked;
-			currentFogOverride = batch.fogOverride;
-			// See world.vert: top byte of lightDirPacked = stage colour
-			// bits, directedPacked = the stage colour (both unused by
-			// world geometry otherwise).
-			worldPush.lightDirPacked = currentStageFlags << 24;
-			worldPush.directedPacked = currentStageColor;
-			currentPushIsVertexLit = batch.vertexLit;
-			currentFogIndex = batch.fogIndex;
-			currentScrollS = batch.scrollS;
-			currentScrollT = batch.scrollT;
-			currentScaleS = batch.scaleS;
-			currentScaleT = batch.scaleT;
-			currentEnvMap = batch.envMap;
-			currentAlphaFunc = batch.alphaFunc;
-			currentTurbAmplitude = batch.turbAmplitude;
-			currentTurbPhase = batch.turbPhase;
-			currentTurbFrequency = batch.turbFrequency;
-			worldPush.uvScale[0] = currentScaleS;
-			worldPush.uvScale[1] = currentScaleT;
-			// See vkWorldPushConstants_t's own comment (tr_local.h) - uvScale.z
-			// doubles as the tcGen-environment flag for this batch (1.0 =
-			// generate reflection UVs in world.vert, ignoring uvScale.xy/inUV
-			// entirely; 0.0 = the common ordinary-UV case).
-			worldPush.uvScale[2] = currentEnvMap ? 1.0f : 0.0f;
-			// uvScale.w is this batch's real alphaFunc mode (0=none, 1=GT0,
-			// 2=LT128, 3=GE128, 4=GE192 - see VK_GetShaderAlphaFunc's own
-			// comment, tr_shader.cpp) - world.frag discards fragments that
-			// fail the corresponding real per-mode alpha comparison.
-			worldPush.uvScale[3] = (float)currentAlphaFunc;
-			// turb.x/y are this batch's real tcMod-turb amplitude and
-			// precomputed `phase + time*frequency` (real rd-vanilla's own
-			// RB_CalcTurbulentTexCoords, tr_shade_calc.cpp) - see
-			// vkWorldPushConstants_t's own comment (tr_local.h).
-			worldPush.turb[0] = currentTurbAmplitude;
-			worldPush.turb[1] = currentTurbPhase + currentTurbFrequency * timeSeconds;
-			if ( currentFogIndex >= 0 )
+			const WorldFogEntry &fog = s_worldFogs[batch.fogIndex];
+			next.fogColor[0] = fog.color[0];
+			next.fogColor[1] = fog.color[1];
+			next.fogColor[2] = fog.color[2];
+			// A multi-stage pass may fog toward black or white instead
+			// (WorldSurfaceBatch::fogOverride).
+			if ( batch.fogOverride != 0 )
 			{
-				const WorldFogEntry &fog = s_worldFogs[currentFogIndex];
-				worldPush.fogColor[0] = fog.color[0];
-				worldPush.fogColor[1] = fog.color[1];
-				worldPush.fogColor[2] = fog.color[2];
-				// A multi-stage pass may fog toward black or white instead
-				// (WorldSurfaceBatch::fogOverride).
-				if ( currentFogOverride != 0 )
-				{
-					const float v = currentFogOverride == 2 ? 1.0f : 0.0f;
-					worldPush.fogColor[0] = worldPush.fogColor[1] = worldPush.fogColor[2] = v;
-				}
-				worldPush.fogColor[3] = fog.opaqueDist;
-				worldPush.fogStart[0] = VK_ComputeRangedFogStart( currentFogIndex, fog.opaqueDist );
+				const float v = batch.fogOverride == 2 ? 1.0f : 0.0f;
+				next.fogColor[0] = next.fogColor[1] = next.fogColor[2] = v;
 			}
-			else
-			{
-				worldPush.fogColor[0] = worldPush.fogColor[1] = worldPush.fogColor[2] = worldPush.fogColor[3] = 0.0f;
-				worldPush.fogStart[0] = 0.0f;
-			}
-			worldPush.fogStart[1] = currentScrollS * timeSeconds;
-			worldPush.fogStart[2] = currentScrollT * timeSeconds;
+			next.fogColor[3] = fog.opaqueDist;
+			next.fogStart[0] = VK_ComputeRangedFogStart( batch.fogIndex, fog.opaqueDist );
+		}
+		else
+		{
+			next.fogColor[0] = next.fogColor[1] = next.fogColor[2] = next.fogColor[3] = 0.0f;
+			next.fogStart[0] = 0.0f;
+		}
+		if ( memcmp( &next, &worldPush, sizeof( next ) ) != 0 )
+		{
+			worldPush = next;
 			vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 				0, sizeof( worldPush ), &worldPush );
 		}
@@ -2652,6 +3085,10 @@ void RE_RenderScene( const refdef_t *fd )
 		vkCmdDrawIndexed( cmd, batch.indexCount, 1, batch.firstIndex, 0, 0 );
 	}
 
+	if ( !spritesDrawn )
+	{
+		VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
+	}
 	if ( s_debugCullLogsRemaining > 0 )
 	{
 		s_debugCullLogsRemaining--;

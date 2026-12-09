@@ -4893,13 +4893,79 @@ stay `MINOR_DIFF` with unchanged brightness medians, and yavin1's changed
 pixels dropped from 3.58% to 2.57%. A three-map session runs clean. A
 spawned C-3PO shows the gold chrome layer close to vanilla's.
 
-**Not handled**: stages with `alphaGen lightingSpecular`/`dot` (shiny
-specular layers on characters and weapons - skipped, so those read a bit
-duller than vanilla), `videoMap`, `surfaceSprites`, `tcGen vector`, and
-`tcMod rotate/stretch/transform` (the stage draws without them). Extra
+**Not handled** (at the time - see "Rare shader effects" below for what
+has been added since): stages with `alphaGen lightingSpecular`/`dot`,
+`videoMap`, `surfaceSprites`, `tcGen vector`, and `tcMod rotate/stretch/
+transform`. Extra
 lightmap-style stages vanilla adds for light styles aren't generated.
 `rgbGen lightingDiffuse` on world geometry is still drawn as identity (see
 "`rgbGen lightingDiffuse` investigated and declined").
+
+## Rare shader effects: specular, all tcMods, tcGen lightmap, noise, surface sprites
+
+Follow-up to "Multi-stage shaders for world geometry". Usage was measured
+first across the game's 68 shader files: specular layers 168,
+`tcMod stretch` 120, `tcMod rotate` 109, `surfaceSprites` 70,
+`tcGen lightmap` 57, `rgbGen wave noise` 54, `rgbGen/alphaGen entity`
+34, `tcMod transform`/`entityTranslate` 19. `tcGen vector` and
+`alphaGen dot`/`oneMinusDot` have 0 uses and stay unsupported.
+
+- **Specular ("shiny") layers**, `alphaGen lightingSpecular`: a port of
+  `RB_CalcSpecularAlpha` in world.vert. Reflect the light direction about
+  the normal; alpha = (R·V)^4, clamped, and 0 when facing away. Models use
+  their entity light direction (already in `lightDirPacked`); world
+  geometry uses vanilla's fixed light origin (-960, 1980, 96). C-3PO's head,
+  saber hilts and similar now get their highlights.
+- **Every tcMod**: scroll, scale, rotate, stretch, transform and
+  entityTranslate are affine, so each stage's list, in script order,
+  composes into one 2x3 texture matrix per frame (`VK_StageTexMatrix`).
+  The formulas are vanilla's `RB_Calc*TexCoords`, including the scroll's
+  fractional wrap. The matrix travels in `uvScale.xyz`, `camPos.w` and
+  `fogStart.yz`. `camPos.w` was free: it held the overbright factor, which
+  had been 1.0 for every draw since the lightmap fix. `tcMod turb` stays a
+  per-vertex term applied after the matrix. The env-map flag moved into
+  the flag byte.
+- **`tcGen lightmap`** on an image stage samples that image with the
+  lightmap UVs (flag bit 3).
+- **`wave noise`** uses rd-common's real `R_NoiseGet4f` (`R_NoiseInit` is
+  now called at renderer init, as in vanilla). Note: like vanilla, that
+  reseeds the process-wide `rand()`, so random weather (snow, fog puffs)
+  differs from before. A hoth2 capture shifted about 2% in overall
+  brightness from that alone, and is pixel-identical with the call
+  disabled.
+- **`rgbGen/alphaGen entity`** on model stages use the entity's
+  `shaderRGBA`.
+- **Surface sprites** (`surfaceSprites vertical/flattened`, 43 of the
+  69 sprite stages - grass, hanging vines): placement ports
+  `RB_DrawVerticalSurfaceSprites`' per-triangle loop with vanilla's own
+  random table and index stepping, so sprites land where vanilla puts
+  them. None of it depends on the frame, so it's computed once at map load
+  (`VK_BuildWorldSurfaceSprites`). Each frame, `VK_DrawWorldSurfaceSprites`
+  applies the distance fade (vertex alphas interpolated by the sprite's
+  barycentric weights, per-sprite random fade start, `FADE_RANGE` 250),
+  `ssFadescale`, the four view-right variants and FOV range scale from
+  `R_SurfaceSpriteFrameUpdate`, and `RB_VerticalSurfaceSprite`'s quad with
+  idle sway. The quads go into a per-frame `WorldVertex` buffer and are
+  drawn with the world pipelines between the opaque and translucent world
+  batches. yavin1b: 17 groups, 1834 sprites, and the grass tuft vanilla
+  shows by the stream now appears in the same place. Global wind is off by
+  default in vanilla (`r_windSpeed 0`); weather wind points aren't
+  modelled. The `oriented` (6) and `effect` (20, mostly weather) types
+  aren't drawn.
+- **Load messages off the screen**: "loaded Ghoul2 skeleton/model",
+  "loaded static model" and the renderer-specific "no drawable surfaces"
+  note printed as console notify text whenever a model loaded mid-game.
+  They're `PRINT_DEVELOPER` now; real "not found" warnings stay visible.
+
+**Verified**: all five suite scenes stay `MINOR_DIFF`, with brightness
+medians unchanged apart from hoth2's random-weather shift. yavin1b's grass
+sprites match vanilla's placement, and a spawned C-3PO shows specular
+highlights.
+
+**Still missing**: `videoMap` (13 uses, RoQ video on a surface),
+`oriented`/`effect` surface sprites, `alphaGen portal` (21, drawn
+opaque), and `deformVertexes` (wave 17, bulge 12, move 8, autosprite 16 -
+geometry rather than texture effects).
 
 ## What's actually implemented
 

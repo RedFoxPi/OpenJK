@@ -74,6 +74,9 @@ struct ModelStagePass
 	bool rgbWave = false, alphaWave = false;
 	vkStageWave_t rgbWaveParams, alphaWaveParams;
 	int fogOverride = 0;		// 0 fog colour, 1 black, 2 white
+	// The stage (tcMods, tcGen, specular alpha, entity colour) - points into
+	// tr_shader.cpp's stage table, fixed once the scripts are loaded.
+	const vkShaderStage_t *stage = nullptr;
 };
 
 struct GhoulSurfaceDraw
@@ -312,7 +315,7 @@ int VK_LoadGhoul2Skeleton( const char *animName )
 	int index = (int)s_skeletons.size() - 1;
 	s_skeletonsByName[fileName] = index;
 
-	ri.Printf( PRINT_ALL, "rd-vulkan: loaded Ghoul2 skeleton %s: %d bones\n", fileName.c_str(), numBones );
+	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: loaded Ghoul2 skeleton %s: %d bones\n", fileName.c_str(), numBones );
 
 	return index;
 }
@@ -813,7 +816,7 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 	}
 	for ( const vkShaderStage_t &st : *stages )
 	{
-		if ( st.unsupported )
+		if ( st.unsupported || st.ss.type != SURFSPRITE_TYPE_NONE )
 		{
 			continue;
 		}
@@ -852,6 +855,7 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 			pass.animFrames.clear();
 		}
 		pass.pipeline = VK_GetWorldStagePipeline( st.blend, st.srcBlend, st.dstBlend, !st.blend || st.depthWrite, false );
+		pass.stage = &st;
 		pass.entityLit = st.rgbLightingDiffuse;
 		pass.entityColor = st.rgbEntityColor;
 		pass.alphaFunc = st.alphaFunc;
@@ -1178,7 +1182,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 
 	if ( cpuVerts.empty() || cpuIndexes.empty() )
 	{
-		ri.Printf( PRINT_WARNING, "rd-vulkan: VK_LoadGhoul2Model: %s has no drawable surfaces\n", fileName );
+		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: VK_LoadGhoul2Model: %s has no drawable surfaces\n", fileName );
 		return 0;
 	}
 
@@ -1224,7 +1228,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	int index = (int)s_ghoul2Models.size() - 1;
 	s_ghoul2ModelsByKey[cacheKey] = index;
 
-	ri.Printf( PRINT_ALL, "rd-vulkan: loaded Ghoul2 model %s (skin %d): %d surfaces, %d verts, %d indexes\n",
+	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: loaded Ghoul2 model %s (skin %d): %d surfaces, %d verts, %d indexes\n",
 		fileName, skinHandle, (int)s_ghoul2Models[index].surfaces.size(), (int)cpuVerts.size(), (int)cpuIndexes.size() );
 
 	return index;
@@ -1427,7 +1431,7 @@ int VK_LoadMD3Model( const char *fileName )
 
 	if ( cpuVerts.empty() || cpuIndexes.empty() )
 	{
-		ri.Printf( PRINT_WARNING, "rd-vulkan: VK_LoadMD3Model: %s has no drawable surfaces\n", fileName );
+		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: VK_LoadMD3Model: %s has no drawable surfaces\n", fileName );
 		return 0;
 	}
 
@@ -1448,7 +1452,7 @@ int VK_LoadMD3Model( const char *fileName )
 	int index = (int)s_staticModels.size() - 1;
 	s_staticModelsByName[fileName] = index;
 
-	ri.Printf( PRINT_ALL, "rd-vulkan: loaded static model %s: %d surfaces, %d verts, %d indexes\n",
+	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: loaded static model %s: %d surfaces, %d verts, %d indexes\n",
 		fileName, (int)s_staticModels[index].surfaces.size(), (int)cpuVerts.size(), (int)cpuIndexes.size() );
 
 	return index;
@@ -4130,6 +4134,10 @@ struct ModelLight
 {
 	uint32_t ambient, directed;
 	uint32_t tintAmbient, tintDirected;
+	// The entity's shaderRGBA (rgbGen/alphaGen entity) and shaderTexCoord
+	// (tcMod entityTranslate).
+	byte rgba[4];
+	float texCoord[2];
 };
 
 // rd-vanilla's RB_CalcDiffuseEntityColor scales the lit colour by the
@@ -4155,6 +4163,9 @@ static ModelLight VK_MakeModelLight( const vkWorldPushConstants_t &push, const r
 	};
 	light.tintAmbient = tint( light.ambient, true );
 	light.tintDirected = tint( light.directed, false );
+	memcpy( light.rgba, ent.shaderRGBA, sizeof( light.rgba ) );
+	light.texCoord[0] = ent.shaderTexCoord[0];
+	light.texCoord[1] = ent.shaderTexCoord[1];
 	return light;
 }
 
@@ -4189,25 +4200,56 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 	for ( const ModelStagePass &pass : surface.stagePasses )
 	{
 		vkWorldPushConstants_t p = push;
-		p.uvScale[0] = pass.scaleS;
-		p.uvScale[1] = pass.scaleT;
-		p.uvScale[2] = pass.envMap ? 1.0f : 0.0f;
+		const vkShaderStage_t &st = *pass.stage;
+		// Texture matrix and flags exactly as for world passes (see
+		// world.vert); tcMod entityTranslate scrolls by the entity's
+		// shaderTexCoord.
+		float m[6];
+		VK_StageTexMatrix( st, timeSeconds, light.texCoord, m );
+		p.uvScale[0] = m[0];
+		p.camPos[3] = m[1];
+		p.fogStart[1] = m[2];
+		p.uvScale[2] = m[3];
+		p.uvScale[1] = m[4];
+		p.fogStart[2] = m[5];
 		p.uvScale[3] = (float)pass.alphaFunc;
-		p.fogStart[1] = pass.scrollS * timeSeconds;
-		p.fogStart[2] = pass.scrollT * timeSeconds;
 		p.turb[0] = pass.turbAmplitude;
 		p.turb[1] = pass.turbPhase + pass.turbFrequency * timeSeconds;
+		uint32_t extraFlags = 0;
+		if ( pass.envMap )
+		{
+			extraFlags |= 4u;
+		}
+		if ( st.alphaGen == STAGECOLOR_SPECULAR )
+		{
+			// Specular from the entity's light direction, which the low
+			// bytes of lightDirPacked already carry (bit 5).
+			extraFlags |= 16u | 32u;
+		}
 		if ( pass.entityLit )
 		{
 			p.ambientPacked = pass.entityColor ? light.tintAmbient : light.ambient;
 			p.directedPacked = pass.entityColor ? light.tintDirected : light.directed;
-			p.lightDirPacked = push.lightDirPacked & 0x00ffffffu;
+			p.lightDirPacked = ( push.lightDirPacked & 0x00ffffffu ) | ( extraFlags << 24 );
 		}
 		else
 		{
 			// See world.vert: stage colour bits in lightDirPacked's top
 			// byte, the colour itself in directedPacked.
 			float color[4] = { pass.stageColor[0], pass.stageColor[1], pass.stageColor[2], pass.stageColor[3] };
+			if ( st.rgbGen == STAGECOLOR_ENTITY )
+			{
+				// rgbGen entity: the entity's shaderRGBA (all four
+				// channels, like RB_CalcColorFromEntity).
+				for ( int c = 0; c < 4; c++ )
+				{
+					color[c] = light.rgba[c] / 255.0f;
+				}
+			}
+			if ( st.alphaGen == STAGECOLOR_ENTITY )
+			{
+				color[3] = light.rgba[3] / 255.0f;
+			}
 			if ( pass.rgbWave )
 			{
 				color[0] = color[1] = color[2] = VK_EvalStageWave( pass.rgbWaveParams, timeSeconds );
@@ -4224,7 +4266,7 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 			}
 			p.ambientPacked = 0;
 			p.directedPacked = packed;
-			p.lightDirPacked = ( push.lightDirPacked & 0x00ffffffu ) | ( pass.stageFlags << 24 );
+			p.lightDirPacked = ( push.lightDirPacked & 0x00ffffffu ) | ( ( pass.stageFlags | extraFlags ) << 24 );
 		}
 		if ( pass.fogOverride != 0 && p.fogColor[3] > 0.0f )
 		{
@@ -4340,7 +4382,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			// fogged like any entity - VK_SetEntityFogPush, tr_world.cpp).
 			vkWorldPushConstants_t staticPush = {};
 			memcpy( staticPush.mvp, staticEntityMvp, sizeof( staticEntityMvp ) );
-			staticPush.camPos[3] = 1.0f;
+			staticPush.camPos[3] = 0.0f; // texture matrix m1 (see world.vert)
 			VK_SetEntityFogPush( fd, ent, staticPush );
 			VK_SetEntityLightingPush( fd, ent, staticPush );
 			const ModelLight staticLight = VK_MakeModelLight( staticPush, ent );
@@ -4519,7 +4561,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			// deliberate simplification.
 			vkWorldPushConstants_t entityPush = {};
 			memcpy( entityPush.mvp, entityMvp, sizeof( entityMvp ) );
-			entityPush.camPos[3] = 1.0f;
+			entityPush.camPos[3] = 0.0f; // texture matrix m1 (see world.vert)
 			VK_SetEntityFogPush( fd, ent, entityPush );
 			VK_SetEntityLightingPush( fd, ent, entityPush );
 			const ModelLight entityLight = VK_MakeModelLight( entityPush, ent );

@@ -47,33 +47,34 @@ layout(push_constant) uniform PushConstants {
 
 void main() {
     gl_Position = pc.mvp * vec4(inPos, 1.0);
-    if ( pc.uvScale.z > 0.5 )
+    // Per-draw flags in lightDirPacked's top byte (models use the low three
+    // bytes as their light direction):
+    //   bit 0  rgb from the stage colour (directedPacked) instead of the vertex
+    //   bit 1  alpha likewise
+    //   bit 2  tcGen environment
+    //   bit 3  tcGen lightmap (image sampled with the lightmap UVs)
+    //   bit 4  alphaGen lightingSpecular
+    //   bit 5  ...using the entity light direction (models) instead of
+    //          rd-vanilla's fixed world light origin
+    uint stageFlags = pc.lightDirPacked >> 24;
+    vec2 baseUV = ( ( stageFlags & 8u ) != 0u ) ? inLightmapUV : inUV;
+    if ( ( stageFlags & 4u ) != 0u )
     {
-        // Real per-vertex reflection-mapped UV generation - ports
-        // rd-vanilla's RB_CalcEnvironmentTexCoords (tr_shade_calc.cpp)
-        // exactly, including its curious "only x/y, z never touched"
-        // convention (real Quake3 code, not a simplification here). World
-        // geometry has no per-entity transform, so inPos/inNormal are
-        // already in the same world space as pc.camPos - matches real
-        // rd-vanilla's own backEnd.ori-identity case for non-viewmodel
-        // entities exactly (the RF_FIRST_PERSON branch of the real
-        // function, which uses a light direction instead of the viewer
-        // vector, has no real per-map world-surface user and is not
-        // ported). No remap to 0..1 is applied - real Quake3 doesn't
-        // either, relying on the texture sampler's wrap addressing to
-        // tile the roughly [-1,1]-ish range this produces.
+        // Per-vertex reflection-mapped UVs - rd-vanilla's
+        // RB_CalcEnvironmentTexCoords (tr_shade_calc.cpp), including its
+        // "only x/y" convention. inPos/inNormal are in the same space as
+        // pc.camPos (world for world geometry, entity-local for models).
         vec3 viewer = normalize( pc.camPos.xyz - inPos );
         float d = dot( inNormal, viewer );
-        fragUV = vec2( inNormal.x * d - 0.5 * viewer.x, inNormal.y * d - 0.5 * viewer.y );
+        baseUV = vec2( inNormal.x * d - 0.5 * viewer.x, inNormal.y * d - 0.5 * viewer.y );
     }
-    else
-    {
-        // tcMod scroll/scale only ever apply to the diffuse UV, never the
-        // lightmap UV - real Quake3's lightmap coordinates are baked
-        // per-vertex from the BSP compile and never move or rescale
-        // independently of the surface itself.
-        fragUV = inUV * pc.uvScale.xy + pc.fogStart.yz;
-    }
+    // The stage's affine tcMods (scroll/scale/rotate/stretch/transform/
+    // entityTranslate) composed CPU-side into one 2x3 matrix per frame
+    // (VK_StageTexMatrix): s' = m0 s + m1 t + m2, t' = m3 s + m4 t + m5,
+    // with m0 = uvScale.x, m1 = camPos.w, m2 = fogStart.y, m3 = uvScale.z,
+    // m4 = uvScale.y, m5 = fogStart.z. Identity for a stage with no tcMod.
+    fragUV = vec2( pc.uvScale.x * baseUV.x + pc.camPos.w * baseUV.y + pc.fogStart.y,
+                   pc.uvScale.z * baseUV.x + pc.uvScale.y * baseUV.y + pc.fogStart.z );
     // Real per-vertex `tcMod turb` UV wobble - ports rd-vanilla's own
     // RB_CalcTurbulentTexCoords (tr_shade_calc.cpp) exactly, including its
     // real "(x+z) drives s, y alone drives t" axis convention (not a
@@ -91,13 +92,8 @@ void main() {
     fragUV.y += sin( 6.283185307 * ( inPos.y * ( 1.0 / 128.0 ) * 0.125 + turbNow ) ) * pc.turb.x;
     fragLightmapUV = inLightmapUV;
     fragColor = inColor;
-    // Multi-stage world shaders (one draw per stage, RE_RenderScene): the
-    // top byte of lightDirPacked holds that stage's colour sources (bit 0:
-    // rgb from the stage constant in directedPacked instead of the vertex
-    // colour, bit 1: alpha likewise) - rgbGen/alphaGen identity, const and
-    // wave are evaluated CPU-side into that constant. 0 for every other
-    // draw (models only use the low three bytes, as a direction).
-    uint stageFlags = pc.lightDirPacked >> 24;
+    // Stage colour sources (bits 0/1 above): rgbGen/alphaGen identity,
+    // const, wave and entity are evaluated CPU-side into that constant.
     if ( stageFlags != 0u )
     {
         vec4 stageColor = unpackUnorm4x8( pc.directedPacked );
@@ -108,6 +104,21 @@ void main() {
         if ( ( stageFlags & 2u ) != 0u )
         {
             fragColor.a = stageColor.a;
+        }
+        if ( ( stageFlags & 16u ) != 0u )
+        {
+            // rd-vanilla's RB_CalcSpecularAlpha: reflect the light
+            // direction about the normal, alpha = (R . V)^4 clamped, 0 when
+            // facing away. Models use the entity light direction; world
+            // geometry the fixed light origin (-960, 1980, 96).
+            vec3 L = ( ( stageFlags & 32u ) != 0u )
+                ? unpackSnorm4x8( pc.lightDirPacked ).xyz
+                : normalize( vec3( -960.0, 1980.0, 96.0 ) - inPos );
+            vec3 R = inNormal * ( 2.0 * dot( inNormal, L ) ) - L;
+            float l = dot( R, normalize( pc.camPos.xyz - inPos ) );
+            l = max( l, 0.0 );
+            l = l * l;
+            fragColor.a = min( l * l, 1.0 );
         }
     }
     vec4 ambient = unpackUnorm4x8( pc.ambientPacked );

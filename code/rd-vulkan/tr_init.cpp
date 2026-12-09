@@ -1363,6 +1363,14 @@ static void VK_CreatePolyPipeline( void )
 		&vk.weatherVertexBuffer, &vk.weatherVertexBufferMemory );
 	vkMapMemory( vk.device, vk.weatherVertexBufferMemory, 0, VK_WHOLE_SIZE, 0, &vk.weatherVertexBufferMapped );
 
+	// Surface sprites - WorldVertex quads for the world pipelines (see
+	// vkGlobals_t::spriteVertexBuffer).
+	VK_CreateBuffer( sizeof( WorldVertex ) * SPRITE_VERTEX_BUFFER_CAPACITY,
+		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		&vk.spriteVertexBuffer, &vk.spriteVertexBufferMemory );
+	vkMapMemory( vk.device, vk.spriteVertexBufferMemory, 0, VK_WHOLE_SIZE, 0, &vk.spriteVertexBufferMapped );
+
 	// Static-geometry flares (tr_world.cpp's VK_DrawWorldFlares) - own
 	// buffer, same reasoning as weather's above.
 	VK_CreateBuffer( sizeof( PolyVertex ) * FLARE_VERTEX_BUFFER_CAPACITY,
@@ -1437,6 +1445,8 @@ void R_Init( void )
 
 	R_ImageLoader_Init();
 	R_InitFonts();
+	// rd-common's noise table, for `rgbGen/alphaGen wave noise` (VK_EvalStageWave).
+	R_NoiseInit();
 	// Same one-time-at-startup call site as rd-vanilla's real R_Init
 	// (tr_init.cpp) - see VK_InitWorldEffects' own declaration comment
 	// (tr_local.h) for why this isn't tied to map load/unload instead.
@@ -1515,6 +1525,9 @@ void VK_Shutdown( qboolean destroyWindow )
 	if ( vk.polyVertexBuffer ) vkDestroyBuffer( vk.device, vk.polyVertexBuffer, nullptr );
 	if ( vk.polyVertexBufferMemory ) vkFreeMemory( vk.device, vk.polyVertexBufferMemory, nullptr );
 	if ( vk.weatherVertexBufferMemory ) vkUnmapMemory( vk.device, vk.weatherVertexBufferMemory );
+	if ( vk.spriteVertexBufferMemory ) vkUnmapMemory( vk.device, vk.spriteVertexBufferMemory );
+	if ( vk.spriteVertexBuffer ) vkDestroyBuffer( vk.device, vk.spriteVertexBuffer, nullptr );
+	if ( vk.spriteVertexBufferMemory ) vkFreeMemory( vk.device, vk.spriteVertexBufferMemory, nullptr );
 	if ( vk.weatherVertexBuffer ) vkDestroyBuffer( vk.device, vk.weatherVertexBuffer, nullptr );
 	if ( vk.weatherVertexBufferMemory ) vkFreeMemory( vk.device, vk.weatherVertexBufferMemory, nullptr );
 	if ( vk.flareVertexBufferMemory ) vkUnmapMemory( vk.device, vk.flareVertexBufferMemory );

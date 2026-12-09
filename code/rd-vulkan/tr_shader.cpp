@@ -413,7 +413,67 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 				}
 			}
 		}
-		else if ( !Q_stricmp( tok, "videoMap" ) || !Q_strncmp( tok, "surfaceSprites", 14 ) || !Q_stricmp( tok, "surfacesprites" ) )
+		else if ( !Q_stricmp( tok, "surfaceSprites" ) )
+		{
+			// rd-vanilla's ParseSurfaceSprites: type, width, height,
+			// density, fade distance, then the defaults its optional ss*
+			// keywords below can override.
+			const char *type = COM_ParseExt( p, qfalse );
+			vkSurfaceSprite_t &ss = stage.ss;
+			ss.type = !Q_stricmp( type, "vertical" ) ? SURFSPRITE_TYPE_VERTICAL :
+				!Q_stricmp( type, "oriented" ) ? SURFSPRITE_TYPE_ORIENTED :
+				!Q_stricmp( type, "effect" ) ? SURFSPRITE_TYPE_EFFECT :
+				!Q_stricmp( type, "flattened" ) ? SURFSPRITE_TYPE_FLATTENED : SURFSPRITE_TYPE_NONE;
+			ss.width = (float)atof( COM_ParseExt( p, qfalse ) );
+			ss.height = (float)atof( COM_ParseExt( p, qfalse ) );
+			ss.density = (float)atof( COM_ParseExt( p, qfalse ) );
+			ss.fadeDist = (float)atof( COM_ParseExt( p, qfalse ) );
+			if ( ss.width <= 0.0f || ss.height <= 0.0f || ss.density <= 0.0f || ss.fadeDist < 32.0f )
+			{
+				ss.type = SURFSPRITE_TYPE_NONE;
+				stage.unsupported = true;
+			}
+			ss.fadeMax = ss.fadeDist * 1.33f;
+			if ( VK_SkipLineTokens( p ) ) break;
+		}
+		else if ( !Q_stricmp( tok, "ssFademax" ) )
+		{
+			stage.ss.fadeMax = (float)atof( COM_ParseExt( p, qfalse ) );
+		}
+		else if ( !Q_stricmp( tok, "ssFadescale" ) )
+		{
+			stage.ss.fadeScale = (float)atof( COM_ParseExt( p, qfalse ) );
+		}
+		else if ( !Q_stricmp( tok, "ssVariance" ) )
+		{
+			stage.ss.variance[0] = (float)atof( COM_ParseExt( p, qfalse ) );
+			stage.ss.variance[1] = (float)atof( COM_ParseExt( p, qfalse ) );
+		}
+		else if ( !Q_stricmp( tok, "ssHangdown" ) )
+		{
+			stage.ss.facing = 2;
+		}
+		else if ( !Q_stricmp( tok, "ssAnyangle" ) )
+		{
+			stage.ss.facing = 3;
+		}
+		else if ( !Q_stricmp( tok, "ssFaceup" ) )
+		{
+			stage.ss.facing = 1;
+		}
+		else if ( !Q_stricmp( tok, "ssWind" ) )
+		{
+			stage.ss.wind = (float)atof( COM_ParseExt( p, qfalse ) );
+		}
+		else if ( !Q_stricmp( tok, "ssWindidle" ) )
+		{
+			stage.ss.windIdle = (float)atof( COM_ParseExt( p, qfalse ) );
+		}
+		else if ( !Q_stricmp( tok, "ssVertskew" ) )
+		{
+			stage.ss.vertSkew = (float)atof( COM_ParseExt( p, qfalse ) );
+		}
+		else if ( !Q_stricmp( tok, "videoMap" ) )
 		{
 			stage.unsupported = true;
 			if ( VK_SkipLineTokens( p ) ) break;
@@ -469,6 +529,10 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 			{
 				stage.rgbGen = STAGECOLOR_VERTEX;
 			}
+			else if ( !Q_stricmp( a, "entity" ) )
+			{
+				stage.rgbGen = STAGECOLOR_ENTITY;
+			}
 			else if ( !Q_stricmp( a, "const" ) || !Q_stricmp( a, "constant" ) )
 			{
 				COM_ParseExt( p, qfalse ); // "("
@@ -510,10 +574,18 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 			{
 				stage.alphaGen = VK_ParseStageWave( p, stage.alphaWave ) ? STAGECOLOR_WAVE : STAGECOLOR_IDENTITY;
 			}
-			else if ( !Q_stricmp( a, "lightingSpecular" ) || !Q_stricmp( a, "dot" ) || !Q_stricmp( a, "oneMinusDot" ) )
+			else if ( !Q_stricmp( a, "lightingSpecular" ) )
 			{
-				// Per-vertex view-dependent alpha this renderer can't
-				// compute - skipping beats drawing it at full alpha.
+				// Computed per vertex in world.vert (RB_CalcSpecularAlpha).
+				stage.alphaGen = STAGECOLOR_SPECULAR;
+			}
+			else if ( !Q_stricmp( a, "entity" ) )
+			{
+				stage.alphaGen = STAGECOLOR_ENTITY;
+			}
+			else if ( !Q_stricmp( a, "dot" ) || !Q_stricmp( a, "oneMinusDot" ) )
+			{
+				// Unused by this game's shaders (0 matches) - skipped.
 				stage.unsupported = true;
 			}
 			else
@@ -530,9 +602,13 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 			{
 				stage.tcGenEnvironment = true;
 			}
+			else if ( !Q_stricmp( a, "lightmap" ) )
+			{
+				stage.tcGenLightmap = true;
+			}
 			else if ( Q_stricmp( a, "base" ) && Q_stricmp( a, "texture" ) )
 			{
-				// lightmap (on an image stage), vector - not supported.
+				// vector (unused by this game's shaders) - skipped.
 				stage.unsupported = true;
 			}
 			if ( VK_SkipLineTokens( p ) ) break;
@@ -540,18 +616,55 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 		else if ( !Q_stricmp( tok, "tcMod" ) )
 		{
 			const char *a = COM_ParseExt( p, qfalse );
+			vkTexMod_t mod = {};
 			if ( !Q_stricmp( a, "scroll" ) )
 			{
 				stage.scrollS = (float)atof( COM_ParseExt( p, qfalse ) );
 				stage.scrollT = (float)atof( COM_ParseExt( p, qfalse ) );
 				haveScroll = true;
 				scaleBeforeScroll = haveScale;
+				mod.type = TEXMOD_SCROLL;
+				mod.p[0] = stage.scrollS;
+				mod.p[1] = stage.scrollT;
+				stage.texMods.push_back( mod );
 			}
 			else if ( !Q_stricmp( a, "scale" ) )
 			{
 				stage.scaleS = (float)atof( COM_ParseExt( p, qfalse ) );
 				stage.scaleT = (float)atof( COM_ParseExt( p, qfalse ) );
 				haveScale = true;
+				mod.type = TEXMOD_SCALE;
+				mod.p[0] = stage.scaleS;
+				mod.p[1] = stage.scaleT;
+				stage.texMods.push_back( mod );
+			}
+			else if ( !Q_stricmp( a, "rotate" ) )
+			{
+				mod.type = TEXMOD_ROTATE;
+				mod.p[0] = (float)atof( COM_ParseExt( p, qfalse ) );
+				stage.texMods.push_back( mod );
+			}
+			else if ( !Q_stricmp( a, "stretch" ) )
+			{
+				mod.type = TEXMOD_STRETCH;
+				if ( VK_ParseStageWave( p, mod.wave ) )
+				{
+					stage.texMods.push_back( mod );
+				}
+			}
+			else if ( !Q_stricmp( a, "transform" ) )
+			{
+				mod.type = TEXMOD_TRANSFORM;
+				for ( int k = 0; k < 6; k++ )
+				{
+					mod.p[k] = (float)atof( COM_ParseExt( p, qfalse ) );
+				}
+				stage.texMods.push_back( mod );
+			}
+			else if ( !Q_stricmp( a, "entityTranslate" ) )
+			{
+				mod.type = TEXMOD_ENTITY_TRANSLATE;
+				stage.texMods.push_back( mod );
 			}
 			else if ( !Q_stricmp( a, "turb" ) )
 			{
@@ -560,7 +673,6 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 				stage.turbPhase = (float)atof( COM_ParseExt( p, qfalse ) );
 				stage.turbFrequency = (float)atof( COM_ParseExt( p, qfalse ) );
 			}
-			// rotate, stretch, transform, entityTranslate: ignored.
 			if ( VK_SkipLineTokens( p ) ) break;
 		}
 		else
@@ -647,9 +759,82 @@ float VK_EvalStageWave( const vkStageWave_t &wave, float timeSeconds )
 	case 2: t = x < 0.25f ? x * 4.0f : ( x < 0.75f ? 2.0f - x * 4.0f : x * 4.0f - 4.0f ); break;
 	case 3: t = x; break;
 	case 4: t = 1.0f - x; break;
+	case 5:
+		// rd-vanilla's GEN_NOISE: R_NoiseGet4f( 0, 0, 0, (time + phase) * freq ).
+		return wave.base + R_NoiseGet4f( 0, 0, 0, ( timeSeconds + wave.phase ) * wave.freq ) * wave.amp;
 	default: t = sinf( x * 2.0f * (float)M_PI ); break;
 	}
 	return wave.base + t * wave.amp;
+}
+
+// Composes "apply T after the current matrix".
+static void VK_ApplyTexTransform( float m[6], float a, float b, float c, float d, float e, float f )
+{
+	const float n0 = a * m[0] + b * m[3];
+	const float n1 = a * m[1] + b * m[4];
+	const float n2 = a * m[2] + b * m[5] + c;
+	const float n3 = d * m[0] + e * m[3];
+	const float n4 = d * m[1] + e * m[4];
+	const float n5 = d * m[2] + e * m[5] + f;
+	m[0] = n0; m[1] = n1; m[2] = n2; m[3] = n3; m[4] = n4; m[5] = n5;
+}
+
+void VK_StageTexMatrix( const vkShaderStage_t &stage, float timeSeconds, const float *entityTexCoord, float m[6] )
+{
+	m[0] = 1.0f; m[1] = 0.0f; m[2] = 0.0f;
+	m[3] = 0.0f; m[4] = 1.0f; m[5] = 0.0f;
+	for ( const vkTexMod_t &mod : stage.texMods )
+	{
+		switch ( mod.type )
+		{
+		case TEXMOD_SCROLL:
+		case TEXMOD_ENTITY_TRANSLATE:
+		{
+			// RB_CalcScrollTexCoords: only the fractional offset matters,
+			// and keeping it small keeps float precision.
+			float ss, st;
+			if ( mod.type == TEXMOD_SCROLL )
+			{
+				ss = mod.p[0] * timeSeconds;
+				st = mod.p[1] * timeSeconds;
+			}
+			else
+			{
+				ss = entityTexCoord ? entityTexCoord[0] * timeSeconds : 0.0f;
+				st = entityTexCoord ? entityTexCoord[1] * timeSeconds : 0.0f;
+			}
+			ss -= floorf( ss );
+			st -= floorf( st );
+			VK_ApplyTexTransform( m, 1.0f, 0.0f, ss, 0.0f, 1.0f, st );
+			break;
+		}
+		case TEXMOD_SCALE:
+			VK_ApplyTexTransform( m, mod.p[0], 0.0f, 0.0f, 0.0f, mod.p[1], 0.0f );
+			break;
+		case TEXMOD_ROTATE:
+		{
+			// RB_CalcRotateTexCoords: rotate about (0.5, 0.5).
+			const float rad = -mod.p[0] * timeSeconds * ( (float)M_PI / 180.0f );
+			const float sv = sinf( rad ), cv = cosf( rad );
+			VK_ApplyTexTransform( m, cv, -sv, 0.5f - 0.5f * cv + 0.5f * sv,
+				sv, cv, 0.5f - 0.5f * sv - 0.5f * cv );
+			break;
+		}
+		case TEXMOD_STRETCH:
+		{
+			// RB_CalcStretchTexCoords: scale about (0.5, 0.5) by 1/wave.
+			const float w = VK_EvalStageWave( mod.wave, timeSeconds );
+			const float pp = fabsf( w ) > 1e-4f ? 1.0f / w : 1e4f;
+			VK_ApplyTexTransform( m, pp, 0.0f, 0.5f - 0.5f * pp, 0.0f, pp, 0.5f - 0.5f * pp );
+			break;
+		}
+		case TEXMOD_TRANSFORM:
+			// RB_CalcTransformTexCoords: s' = s*m00 + t*m10 + t0,
+			// t' = s*m01 + t*m11 + t1.
+			VK_ApplyTexTransform( m, mod.p[0], mod.p[2], mod.p[4], mod.p[1], mod.p[3], mod.p[5] );
+			break;
+		}
+	}
 }
 
 // Scans one already-loaded .shader file's text for "<name> { <stages...> }"

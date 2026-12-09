@@ -27,21 +27,14 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 void main() {
-    // Baked lightmap, plus real per-vertex colour for vertex-lit surfaces
-    // (fragColor, see below) - still no dynamic lights, see rd-vulkan/
-    // README.md. pc.camPos.w carries a per-draw overbright factor
-    // (see vkWorldPushConstants_t's comment, tr_local.h). Every draw passes
-    // 1.0 today: rd-vanilla with its default cvars draws a plain
-    // texture * lightmap (any r_mapOverBrightBits boost is baked into the
-    // lightmap texels at load, VK_ColorShiftLightingBytes in tr_world.cpp).
-    // An earlier 2.0 here (Quake 3's "overbright bits") made every
-    // lightmapped surface twice as bright as vanilla - see README.md.
-    // fragColor (WorldVertex::color) is real baked per-vertex colour for
-    // vertex-lit surfaces, and a hardcoded (1,1,1,1) no-op for everything
-    // else (real lightmapped world geometry, sky, Ghoul2) - see
-    // WorldVertex::color's own comment (tr_local.h) for why that hardcoded
-    // default is correct rather than a placeholder, and why no shader-side
-    // branch is needed to tell the two cases apart.
+    // texture * lightmap * colour - rd-vanilla with its default cvars
+    // draws a plain texture * lightmap (no "overbright bits" doubling; any
+    // r_mapOverBrightBits boost is baked into the lightmap texels at load,
+    // VK_ColorShiftLightingBytes in tr_world.cpp). fragColor is the vertex
+    // colour, a multi-stage pass's stage colour, or a model's light-grid
+    // lighting (world.vert). A multi-stage image pass binds a white
+    // lightmap and a $lightmap pass a white image, so one formula serves
+    // every stage. No dynamic lights - see README.md.
     vec4 diffuse = texture(diffuseTex, fragUV);
     // Like GL's fixed-function texture * colour: alpha includes the vertex/
     // stage alpha (rgbGen vertex, alphaGen const/wave/vertex), and the alpha
@@ -62,7 +55,8 @@ void main() {
     else if ( alphaFuncMode == 4 && diffuse.a < 0.75 ) discard;
 
     vec4 lightmap = texture(lightmapTex, fragLightmapUV);
-    vec3 shaded = diffuse.rgb * lightmap.rgb * fragColor.rgb * pc.camPos.w;
+    // (camPos.w is a texture-matrix term now - see world.vert.)
+    vec3 shaded = diffuse.rgb * lightmap.rgb * fragColor.rgb;
 
     // World fog (see VK_LoadWorldFog, tr_world.cpp) - a simplified linear
     // distance ramp toward this batch's own assigned fog's colour (global
