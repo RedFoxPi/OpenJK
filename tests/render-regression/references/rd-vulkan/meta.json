@@ -1,0 +1,17 @@
+{
+  "renderer": "rd-vulkan",
+  "device": "llvmpipe (LLVM 20.1.2, 256 bits)",
+  "runs": 3,
+  "commit": "0e9cef8",
+  "date": "2026-12-09",
+  "metric": {
+    "downsample": 4,
+    "pixel_threshold": 16,
+    "noise_factor": 2.5,
+    "floors": {
+      "mean": 0.5,
+      "frac16": 0.002,
+      "blob": 12
+    }
+  }
+}

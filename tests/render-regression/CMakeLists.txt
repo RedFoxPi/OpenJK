@@ -64,6 +64,8 @@ endif()
 
 set(RenderRegressionBasepath "" CACHE PATH
 	"fs_basepath for the render-regression targets below (a directory containing base/assets0-3.pk3) - overridable per-run via the RENDER_REGRESSION_BASEPATH environment variable, see run_capture.sh")
+set(RenderRegressionPython "python3" CACHE STRING
+	"Python interpreter for diff.py/reference.py - needs Pillow (e.g. a venv's python if the system one lacks a working Pillow)")
 
 set(RenderRegressionRoot   "${CMAKE_BINARY_DIR}/render-regression")
 set(RenderRegressionStage  "${RenderRegressionRoot}/JediAcademy")
@@ -149,7 +151,7 @@ if(TARGET render_regression_vulkan AND TARGET render_regression_vanilla)
 	# regression signal.
 	add_custom_target(render_regression_diff
 		COMMAND ${CMAKE_COMMAND} -E make_directory "${RenderRegressionRoot}/diff"
-		COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/diff.py"
+		COMMAND ${RenderRegressionPython} "${CMAKE_CURRENT_SOURCE_DIR}/diff.py"
 			--a "${RenderRegressionRoot}/screenshots-rdsp-vanilla"
 			--b "${RenderRegressionRoot}/screenshots-rd-vulkan"
 			--out "${RenderRegressionRoot}/diff"
@@ -160,4 +162,44 @@ if(TARGET render_regression_vulkan AND TARGET render_regression_vanilla)
 		VERBATIM
 		)
 	add_custom_target(render_regression DEPENDS render_regression_diff)
+endif()
+
+# Reference-screenshot regression check for rd-vulkan (reference.py): the
+# committed references/rd-vulkan/*.png are rd-vulkan's own output from a
+# known-good build, with per-scene limits calibrated from run-to-run noise.
+#   render_regression_vulkan_check  capture the SP scenes, compare against
+#                                   the references (fails on a regression;
+#                                   diff images in render-regression/reference-diff)
+#   render_regression_vulkan_bless  capture the SP scenes 3x and replace
+#                                   the references and limits - only after a
+#                                   reviewed, intended rendering change
+if(TARGET render_regression_vulkan)
+	set(RenderRegressionReferences "${CMAKE_CURRENT_SOURCE_DIR}/references/rd-vulkan")
+	add_custom_target(render_regression_vulkan_check
+		COMMAND ${RenderRegressionPython} "${CMAKE_CURRENT_SOURCE_DIR}/reference.py" check
+			--refs "${RenderRegressionReferences}"
+			--shots "${RenderRegressionRoot}/screenshots-rd-vulkan"
+			--out "${RenderRegressionRoot}/reference-diff"
+		DEPENDS render_regression_vulkan
+		WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+		COMMENT "render-regression: comparing rd-vulkan screenshots against the committed references"
+		USES_TERMINAL
+		VERBATIM
+		)
+	add_custom_target(render_regression_vulkan_bless
+		COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/run_capture.sh" "rd-vulkan" "${RenderRegressionStage}"
+			"${RenderRegressionBasepath}" "${RenderRegressionRoot}/home-bless" "${RenderRegressionRoot}/bless-run1" "sp_"
+		COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/run_capture.sh" "rd-vulkan" "${RenderRegressionStage}"
+			"${RenderRegressionBasepath}" "${RenderRegressionRoot}/home-bless" "${RenderRegressionRoot}/bless-run2" "sp_"
+		COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/run_capture.sh" "rd-vulkan" "${RenderRegressionStage}"
+			"${RenderRegressionBasepath}" "${RenderRegressionRoot}/home-bless" "${RenderRegressionRoot}/bless-run3" "sp_"
+		COMMAND ${RenderRegressionPython} "${CMAKE_CURRENT_SOURCE_DIR}/reference.py" bless
+			--refs "${RenderRegressionReferences}"
+			--runs "${RenderRegressionRoot}/bless-run1" "${RenderRegressionRoot}/bless-run2" "${RenderRegressionRoot}/bless-run3"
+		DEPENDS stage_render_regression_sp
+		WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+		COMMENT "render-regression: capturing rd-vulkan three times and blessing new references"
+		USES_TERMINAL
+		VERBATIM
+		)
 endif()

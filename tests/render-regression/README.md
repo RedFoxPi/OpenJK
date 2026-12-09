@@ -68,6 +68,92 @@ baseline at this stage of `rd-vulkan`'s development (see
 prints, and the `.diff.png` images it writes, rather than treating a bare
 "FAILED" as a regression signal by itself.
 
+## Reference screenshots for rd-vulkan (regression check)
+
+`references/rd-vulkan/` holds committed screenshots of every SP scene as
+rendered by a known-good rd-vulkan build, plus the limits each scene is
+checked against (`thresholds.json`) and where they came from (`meta.json`:
+device, commit, date). They are rd-vulkan's *own* output, not rd-vanilla's:
+the point is to prove that a change meant to be invisible (performance
+work, refactoring) really didn't change what's drawn. Comparing against
+vanilla stays `render_regression_diff`'s job.
+
+```sh
+ninja -C build render_regression_vulkan_check   # capture + compare, fails on a regression
+ninja -C build render_regression_vulkan_bless   # capture 3x + replace references/limits
+```
+
+`check` prints one line per scene - each metric next to its limit - and
+writes `reference | current | heat map` images for every failing scene to
+`<build dir>/render-regression/reference-diff/` (the heat map is the
+difference x4, red where a pixel differs by more than 16). Pass
+`--all-images` to `reference.py check` to get them for passing scenes too.
+
+**Why not pixel-exact.** Two captures of the same build differ slightly
+even with `fixedtime`: the client's time syncs to server snapshots with a
+few milliseconds of jitter, so animation poses, weather particles and fog
+puffs move a little (measured: up to 0.5% of pixels on vjun1/hoth2; the
+menu and academy1 come out identical). capture.py removes what it can for
+every scene: `sv_randomSeed 1` fixes the game's `rand()` seed (otherwise
+taken from the clock, `server/sv_game.cpp`), and
+`cg_thirdPersonCameraDamp`/`cg_thirdPersonTargetDamp 1` turn off the
+third-person camera lag, which otherwise settles differently and shifted
+the whole of t3_rift's view between runs. So each scene is compared on a 4x4 box-downsampled
+image, per-pixel maximum channel difference, using three metrics:
+
+| metric   | what it is                                            | catches |
+|----------|-------------------------------------------------------|---------|
+| `mean`   | mean difference over the frame                        | global shifts: brightness, fog, lighting |
+| `frac16` | share of pixels differing by more than 16             | widespread smaller changes |
+| `blob`   | largest 4-connected area of such pixels (downsampled pixels, 16 full-resolution pixels each) | something missing, moved or drawn wrong in one place - jitter is thin and scattered, regressions are contiguous |
+
+`bless` sets each scene's limits from the largest noise between any two
+of its three capture runs: 2.5x that noise, with floors of 0.5 (`mean`), 0.2%
+(`frac16`) and 12 (`blob`). Scenes that capture identically get exactly
+the floors. A scene with fine detail that is inherently time-varying can
+ask for coarser comparison with `"reference_downsample"` in scenes.json:
+`sp_t2_rancor_protect` uses 16, because the shell's caustics rotate at
+600 degrees per second. That still catches the shell going missing or
+changing colour or shape, but not the pattern's phase.
+
+**What it catches (measured).** With three regressions injected into
+rd-vulkan at once (brush models not drawn, global fog density 2.354 ->
+2.0, entity custom shaders drawing nothing), `check` failed 6 of 11
+scenes:
+
+| injected regression | caught by | missed by |
+|---|---|---|
+| brush models gone | `sp_t3_rift_*` (blob 2354/12), `sp_kor1_intro` (blob 52/12) | `sp_t2_rancor_spawn`: the fan's rotation phase is that scene's noise, so its limit is about the fan's size |
+| fog slightly thinner | `sp_hoth2_cave` (mean 5.92/0.63) | `sp_hoth2_spawn`: falling snow loosens its limits |
+| force-protect shell gone | `sp_t2_rancor_protect` (mean 5.12/2.97, blob 120/55) | |
+
+The same build without the injections passes all 11 scenes. A small
+failure in a single scene can still be a capture flake (a view that
+hadn't fully settled once). Re-run `check` before investigating; a real
+regression fails again, in the same place.
+
+**When to bless.** Only after a rendering change that is meant to be
+visible, and has been reviewed as correct (for example against vanilla
+with `render_regression_diff`). Commit the new PNGs together with the
+change that caused them, so the history shows why references moved. Never
+bless to make a performance change pass.
+
+**Device dependence.** The committed references come from Mesa's lavapipe
+(software Vulkan, deterministic, available headless and in CI); see
+`meta.json`. A real GPU filters and rounds differently, so `check` warns
+when the capturing device differs from the blessed one. On a GPU, bless
+into a local copy of `references/` first and check against that.
+
+**Scenes.** Besides the five original SP scenes, `scenes.json` has scenes
+for features with a history of breaking: `sp_t2_rancor_spawn` (heavy BSP,
+rotating inline model), `sp_t2_rancor_protect` (force-protect shell:
+entity custom shader with vertex deforms), `sp_t3_rift_spawn` (world
+deforms, inline models), `sp_t3_rift_forcesight` (forcesight surfaces,
+polygonOffset), `sp_hoth2_cave` (EXP2 fog over MD3 props with
+`rgbGen const`, item pickups) and `sp_kor1_intro` (NPCs with attached
+saber hilts). A scene's optional `commands` list runs console commands
+after its settle wait and before the screenshot.
+
 ## Manual usage (what the targets above do under the hood)
 
 Useful directly for a one-off invocation, a scene subset, or a renderer/

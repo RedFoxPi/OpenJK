@@ -72,6 +72,14 @@ def build_args(scene: dict, basepath: Path, homepath: Path, renderer: str | None
         "+set", "in_nograb", "1",
         "+set", "com_maxfps", "0",
         "+set", "cg_draw2D", "0" if scene.get("map") else "1",
+        # Same game rand() seed every run (server/sv_game.cpp) - AI, idle
+        # animations and weather would otherwise differ between captures.
+        "+set", "sv_randomSeed", "1",
+        # No third-person camera lag (cgame/cg_view.cpp): the damped camera
+        # settles differently with a few ms of client-time jitter and moves
+        # the whole view between captures.
+        "+set", "cg_thirdPersonCameraDamp", "1",
+        "+set", "cg_thirdPersonTargetDamp", "1",
     ]
     if renderer:
         # cl_renderer is CVAR_ARCHIVE: once set, it persists in the
@@ -109,6 +117,11 @@ def build_args(scene: dict, basepath: Path, homepath: Path, renderer: str | None
         args += ["+waittime", str(scene["wait_ms"])]
     else:
         args += ["+wait", str(scene.get("wait_frames", 120))]
+    # Optional console commands after the settle wait, in order, e.g.
+    # "setviewpos x y z yaw", "force_protect", "waittime 800".
+    for command in scene.get("commands", []):
+        tokens = command.split()
+        args += ["+" + tokens[0], *tokens[1:]]
     args += ["+screenshot_png", scene["id"]]
     args += ["+quit"]
     return args

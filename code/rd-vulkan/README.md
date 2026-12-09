@@ -5645,6 +5645,13 @@ generator in place - delete it and re-run `cmake -G Ninja` with the same
 
 ## Testing headlessly
 
+**Before and after any change meant to be invisible (performance work in
+particular), run `ninja render_regression_vulkan_check`.** It compares
+every SP scene against committed reference screenshots of this renderer
+(`tests/render-regression/references/rd-vulkan/`) with noise-calibrated
+limits; see `tests/render-regression/README.md`'s "Reference screenshots
+for rd-vulkan" section, including when (and when not) to re-bless.
+
 **Prefer the CMake targets** (`ninja render_regression_vulkan` et al.) - see
 `tests/render-regression/README.md`'s "Recommended: CMake targets" section.
 They wrap exactly the manual invocation below, but name every binary they

@@ -88,7 +88,9 @@ for gamelib in "$BINDIR"/jagame*.so; do
 	cp "$gamelib" "$HOMEPATH/base/"
 done
 
-CAPTURE_ARGS=(--bindir "$BINDIR" --basepath "$BASEPATH" --homepath "$HOMEPATH" --out "$OUTDIR" --renderer "$RENDERER")
+# Generous per-scene timeout: heavy maps (t2_rancor) take a while to load
+# and render on a software rasterizer (llvmpipe/lavapipe).
+CAPTURE_ARGS=(--bindir "$BINDIR" --basepath "$BASEPATH" --homepath "$HOMEPATH" --out "$OUTDIR" --renderer "$RENDERER" --timeout 300)
 if [ -n "$FILTER" ]; then
 	CAPTURE_ARGS+=(--filter "$FILTER")
 fi

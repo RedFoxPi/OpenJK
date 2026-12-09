@@ -42,6 +42,59 @@
       "notes": "Dark atmospheric Imperial facility. Exercises dynamic/colored lighting, fog, and any rain/atmospheric particle effects distinct from the daylight outdoor levels."
     },
     {
+      "id": "sp_t2_rancor_spawn",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16},
+      "notes": "Heavy BSP (20k draw batches): rotating fan (BSP inline model, func_rotating), multi-stage shaders, light shafts, Ghoul2 player."
+    },
+    {
+      "id": "sp_t2_rancor_protect",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 6000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1},
+      "commands": ["helpusobi 1", "setForceAll 3", "force_protect", "waittime 700"],
+      "reference_downsample": 16,
+      "notes": "Force protect shell: entity customShader with deformVertexes wave, additive stages, rgbGen entity tint, tcGen environment."
+    },
+    {
+      "id": "sp_t3_rift_spawn",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16},
+      "commands": ["helpusobi 1", "setviewpos 2261 6820 2900 270", "waittime 1500"],
+      "notes": "Deformed cobwebs (world deformVertexes), BSP inline model rock, additive env-mapped crystals, forcesight surfaces hidden."
+    },
+    {
+      "id": "sp_t3_rift_forcesight",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16},
+      "commands": ["setviewpos 2261 6820 2900 270", "helpusobi 1", "setForceAll 3", "force_sight", "waittime 2000"],
+      "notes": "Force sight on: surfaceparm forcesight symbols drawn, with polygonOffset on an inline model in front of the wall."
+    },
+    {
+      "id": "sp_hoth2_cave",
+      "binary": "sp",
+      "map": "hoth2",
+      "wait_ms": 5000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0},
+      "commands": ["helpusobi 1", "setviewpos -5310 10330 1110 90", "waittime 2000"],
+      "notes": "Global fog (EXP2 curve) over misc_model_static MD3 props with rgbGen const, item pickups (MD3 hModel), NPCs in fog."
+    },
+    {
+      "id": "sp_kor1_intro",
+      "binary": "sp",
+      "map": "kor1",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16},
+      "notes": "Opening cutscene: NPCs with attached saber hilts (Ghoul2 bolt-ons on the *default skeleton), light grid lighting indoors."
+    },
+    {
       "id": "mp_ctf1_spawn",
       "binary": "mp",
       "map": "ctf1",

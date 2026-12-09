@@ -1,0 +1,145 @@
+{
+  "sp_academy1_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0018
+    }
+  },
+  "sp_hoth2_cave": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 4,
+      "frac16": 0.0002,
+      "mean": 0.13266666666666665
+    }
+  },
+  "sp_hoth2_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 52,
+      "frac16": 0.006750000000000001,
+      "mean": 5.901
+    },
+    "noise": {
+      "blob": 21,
+      "frac16": 0.0027,
+      "mean": 2.3604
+    }
+  },
+  "sp_kor1_intro": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 2.455916666666667
+    },
+    "noise": {
+      "blob": 5,
+      "frac16": 0.0007333333333333333,
+      "mean": 0.9823666666666667
+    }
+  },
+  "sp_menu": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0065
+    }
+  },
+  "sp_t2_rancor_protect": {
+    "downsample": 16,
+    "limits": {
+      "blob": 55,
+      "frac16": 0.06973684210526315,
+      "mean": 2.9736842105263155
+    },
+    "noise": {
+      "blob": 22,
+      "frac16": 0.027894736842105264,
+      "mean": 1.1894736842105262
+    }
+  },
+  "sp_t2_rancor_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 58,
+      "frac16": 0.002916666666666667,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 23,
+      "frac16": 0.0011666666666666668,
+      "mean": 0.05316666666666667
+    }
+  },
+  "sp_t3_rift_forcesight": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.011366666666666667
+    }
+  },
+  "sp_t3_rift_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.004166666666666667
+    }
+  },
+  "sp_vjun1_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 208,
+      "frac16": 0.00975,
+      "mean": 0.7682500000000001
+    },
+    "noise": {
+      "blob": 83,
+      "frac16": 0.0039,
+      "mean": 0.3073
+    }
+  },
+  "sp_yavin1_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.0020833333333333333,
+      "mean": 0.69975
+    },
+    "noise": {
+      "blob": 5,
+      "frac16": 0.0008333333333333334,
+      "mean": 0.2799
+    }
+  }
+}
