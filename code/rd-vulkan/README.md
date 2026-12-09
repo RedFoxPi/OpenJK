@@ -4810,6 +4810,15 @@ screenshot timing, not projection or camera input.
 - `r_overBrightBits` (the hardware-gamma half of overbright) isn't
   implemented, so this renderer never brightens beyond vanilla's default
   look.
+- After `vid_restart` the player's Ghoul2 model disappears (see "Entity
+  shells" below).
+- BSP inline models (`*1`, `*2`, ...: doors, movers, fans, func_static,
+  breakables) aren't separate entities. `RE_RegisterModel` doesn't return
+  a real handle for them, and their surfaces are drawn as part of the
+  static world at their compile-time coordinates. Movers therefore never
+  move, and brushes compiled around an origin brush (rotating fans) end
+  up elsewhere or out of view. Missing as a result: t3_rift's central
+  rock and t2_rancor's fan blades.
 - `VK_LoadGhoul2Model` still logs "no drawable surfaces" for some
   `model.glm` loads with skin 0 (kyle, luke, ...), and failing loads
   aren't negatively cached.
@@ -5014,8 +5023,9 @@ deformations" below).
 53 shaders use `deformVertexes`. On shipped SP maps that means water waves
 (`textures/common/water_1` on t2_rancor/vjun2), cobwebs (t3_rift),
 autosprite2 chains (kor1/kor2) and autosprite flare quads. The shells
-(force protect, shields, electric: bulge/wave) apply to entities instead,
-and fog volumes/projection shadows aren't drawn as surfaces here.
+(force protect, shields, electric: bulge/wave) apply to entities instead;
+see "Entity shells" below. Fog volumes/projection shadows aren't drawn as
+surfaces here.
 
 Like rd-vanilla (RB_DeformTessGeometry), deforms run on the CPU each frame.
 At map load each deformed surface becomes a `WorldDeformGroup`: its vertex
@@ -5045,6 +5055,53 @@ unloads a deform map runs clean, and the five suite scenes are unchanged.
 The small water quads and the chains weren't caught in a test shot (kor1
 opens on a cutscene camera), so those two are verified by code review
 against vanilla only.
+
+### Entity shells (`customShader` on models)
+
+cgame draws force protect, force absorb, the personal shield and electric
+shock as a second copy of the character with `refEntity_t::customShader`
+set (`gfx/misc/forceprotect`: `deformVertexes wave 100 sin 1 1 0 1` plus
+two additive stages with `rgbGen entity`, tinted green/blue/cyan through
+`shaderRGBA`). rd-vanilla then draws every surface of the model with that
+shader instead of the skin. This renderer used to ignore `customShader`,
+so the copy was drawn with its normal skin on top of the original.
+
+- `VK_GetCustomShaderDraw` resolves the handle once, cached per handle:
+  the shader's stages become model stage passes (the same path as skins'
+  multi-stage shaders, minimum one pass), plus its shader-level deforms.
+  A plain texture with no script draws as one lit opaque pass.
+- Ghoul2: the deforms run on the CPU, like the world's
+  (`VK_ApplyVertexDeforms`, now shared by world and models), on this
+  instance's own freshly skinned vertex slot, in model space, as
+  vanilla's `RB_DeformTessGeometry` does on `tess.xyz` for Ghoul2
+  surfaces. For autosprite the view axes are moved into the entity's
+  frame first.
+- Static (MD3) models draw the custom stages but no deforms, because
+  their instances share one vertex buffer. No shipped shell targets an
+  MD3.
+- Shaders that exist only as script, with no image of the same name
+  (`gfx/misc/forceprotect` has none), used to make
+  `RE_RegisterShader(NoMip)` return 0, which cgame treats as "no
+  shader". They now get an alias handle: a copy of the transparent
+  image's `image_t` flagged `alias`, so shutdown doesn't free its GPU
+  objects twice. Its stages come from the script.
+- Both caches (stage descriptor sets and custom draws) are cleared in
+  `VK_ShutdownGhoul2Models`, because their descriptor sets come from
+  the Ghoul2 pool that vid_restart recreates.
+
+**Verified** with `force_protect` (after `helpusobi 1` and `setForceAll
+3`) in third person on t2_rancor and hoth2, side by side with vanilla:
+the green shell, its outward wave offset (visible as a halo around
+arms and head-tails), the caustic layer's scale and the additive blend
+match. The remaining differences come from the time-varying `tcMod
+stretch` phase and slightly different animation frames. The five suite
+scenes are unchanged (medians 1.01/1.005/1.11/1.00/1.08). Multi-map
+sessions with vid_restart on t2_rancor and academy1 run clean.
+
+Found while testing, not caused by this change (the build before it
+behaves the same): after `vid_restart` the player's Ghoul2 model is no
+longer drawn. Vanilla can't be compared headlessly here, because it
+segfaults on vid_restart under the SDL offscreen driver.
 
 ## What's actually implemented
 

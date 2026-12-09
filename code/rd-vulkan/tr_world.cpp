@@ -1866,15 +1866,12 @@ static void VK_AddWorldDeformGroup( const std::vector<vkDeform_t> &deforms, int 
 	s_deformGroups.push_back( std::move( group ) );
 }
 
-// rd-vanilla's RB_DeformTessGeometry for one group: its deforms in order on
-// a copy of the base vertices, written to s_deformVertexBuffer.
-static void VK_DeformWorldGroup( const WorldDeformGroup &group, const refdef_t *fd )
+// rd-vanilla's RB_DeformTessGeometry: deforms in order on n vertices.
+void VK_ApplyVertexDeforms( const std::vector<vkDeform_t> &deforms, WorldVertex *out, size_t n,
+	const uint32_t *indexes, size_t numIndexes, const float viewAxis[3][3], int timeMs )
 {
-	WorldVertex *out = s_deformVertexBufferMapped + group.bufferBase;
-	const size_t n = group.base.size();
-	memcpy( out, group.base.data(), n * sizeof( WorldVertex ) );
-	const float timeSeconds = (float)fd->time / 1000.0f;
-	for ( const vkDeform_t &d : *group.deforms )
+	const float timeSeconds = (float)timeMs / 1000.0f;
+	for ( const vkDeform_t &d : deforms )
 	{
 		switch ( d.type )
 		{
@@ -1899,7 +1896,7 @@ static void VK_DeformWorldGroup( const WorldDeformGroup &group, const refdef_t *
 		case DEFORMV_BULGE:
 		{
 			// RB_CalcBulgeVertexes: sin( s * width + time * speed ) * height.
-			const float now = (float)fd->time * d.bulgeSpeed * 0.001f;
+			const float now = (float)timeMs * d.bulgeSpeed * 0.001f;
 			for ( size_t i = 0; i < n; i++ )
 			{
 				const float scale = ( d.bulgeSpeed == 0.0f && d.bulgeWidth == 0.0f )
@@ -1938,7 +1935,7 @@ static void VK_DeformWorldGroup( const WorldDeformGroup &group, const refdef_t *
 			// AutospriteDeform + RB_AddQuadStamp: each quad becomes a
 			// camera-facing square of the same size around its centre,
 			// UVs 0..1 (also used as lightmap UVs), first vertex's colour.
-			const float *leftDir = fd->viewaxis[1], *upDir = fd->viewaxis[2];
+			const float *leftDir = viewAxis[1], *upDir = viewAxis[2];
 			for ( size_t q = 0; q + 3 < n; q += 4 )
 			{
 				float mid[3], delta[3];
@@ -1959,7 +1956,7 @@ static void VK_DeformWorldGroup( const WorldDeformGroup &group, const refdef_t *
 					for ( int c = 0; c < 3; c++ )
 					{
 						v.pos[c] = mid[c] + sl[k] * leftDir[c] * radius + su[k] * upDir[c] * radius;
-						v.normal[c] = -fd->viewaxis[0][c];
+						v.normal[c] = -viewAxis[0][c];
 					}
 					v.uv[0] = v.lightmapUV[0] = uvs[k][0];
 					v.uv[1] = v.lightmapUV[1] = uvs[k][1];
@@ -1973,7 +1970,11 @@ static void VK_DeformWorldGroup( const WorldDeformGroup &group, const refdef_t *
 			// Autosprite2Deform: pivot each quad about the centre line of
 			// its long axis so its face turns toward the viewer.
 			static const int edgeVerts[6][2] = { { 0, 1 }, { 0, 2 }, { 0, 3 }, { 1, 2 }, { 1, 3 }, { 2, 3 } };
-			const float *forward = fd->viewaxis[0];
+			if ( !indexes )
+			{
+				break;
+			}
+			const float *forward = viewAxis[0];
 			for ( size_t q = 0, idx = 0; q + 3 < n; q += 4, idx += 6 )
 			{
 				float lengths[2] = { 1e30f, 1e30f };
@@ -2018,7 +2019,7 @@ static void VK_DeformWorldGroup( const WorldDeformGroup &group, const refdef_t *
 					int k = 0;
 					for ( ; k < 5; k++ )
 					{
-						if ( idx + k + 1 < group.indexes.size() && group.indexes[idx + k] == a && group.indexes[idx + k + 1] == b )
+						if ( idx + k + 1 < numIndexes && indexes[idx + k] == a && indexes[idx + k + 1] == b )
 						{
 							break;
 						}
@@ -2034,6 +2035,16 @@ static void VK_DeformWorldGroup( const WorldDeformGroup &group, const refdef_t *
 		}
 		}
 	}
+}
+
+// One deformed world surface for this frame: its base vertices, deformed,
+// into its place in s_deformVertexBuffer.
+static void VK_DeformWorldGroup( const WorldDeformGroup &group, const refdef_t *fd )
+{
+	WorldVertex *out = s_deformVertexBufferMapped + group.bufferBase;
+	memcpy( out, group.base.data(), group.base.size() * sizeof( WorldVertex ) );
+	VK_ApplyVertexDeforms( *group.deforms, out, group.base.size(), group.indexes.data(), group.indexes.size(),
+		fd->viewaxis, fd->time );
 }
 
 // Appends one WorldSurfaceBatch per pass of a multi-stage surface - see

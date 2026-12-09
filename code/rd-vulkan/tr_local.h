@@ -154,6 +154,12 @@ struct image_t
 	VkImageView view = VK_NULL_HANDLE;
 	VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
 	vkBlendMode_t blendMode = BLEND_ALPHA;
+	// A handle for a script-only shader (no image of its own, e.g. the
+	// force-protect shell gfx/misc/forceprotect): shares another image's
+	// GPU objects (drawn transparent in 2D, as before) and only exists so
+	// the handle keeps the shader's name - see RE_RegisterShaderNoMip.
+	// Its GPU objects aren't its own to destroy.
+	bool alias = false;
 };
 
 struct vkFrame_t
@@ -911,6 +917,11 @@ struct vkDeform_t
 };
 // A shader's deformVertexes list, or nullptr if it has none.
 const std::vector<vkDeform_t> *VK_GetShaderDeforms( const char *name );
+// Applies a shader's deforms in order to n vertices (tr_world.cpp). viewAxis
+// is the view's axes in the vertices' space (for autosprite); indexes (the
+// vertices' triangles, may be null) are only needed by autosprite2.
+void VK_ApplyVertexDeforms( const std::vector<vkDeform_t> &deforms, WorldVertex *verts, size_t n,
+	const uint32_t *indexes, size_t numIndexes, const float viewAxis[3][3], int timeMs );
 
 // Every stage of a shader's script definition, or nullptr if the shader has
 // no script (an implicit default shader).

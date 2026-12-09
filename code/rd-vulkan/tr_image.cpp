@@ -372,6 +372,11 @@ void VK_ShutdownImages( void )
 	for ( image_t *img : vk.images )
 	{
 		if ( !img ) continue;
+		if ( img->alias )
+		{
+			delete img;
+			continue;
+		}
 		if ( img->view ) vkDestroyImageView( vk.device, img->view, nullptr );
 		if ( img->image ) vkDestroyImage( vk.device, img->image, nullptr );
 		if ( img->memory ) vkFreeMemory( vk.device, img->memory, nullptr );
@@ -409,6 +414,25 @@ qhandle_t RE_RegisterShaderNoMip( const char *name )
 					break;
 				}
 			}
+		}
+		// A script-only shader (entity shells like gfx/misc/forceprotect,
+		// which are models' customShader): its own handle, drawn
+		// transparent in 2D as before, but carrying the shader's name so
+		// model drawing can use its stages (tr_model.cpp).
+		if ( VK_GetShaderStages( name ) && vk.transparentImage )
+		{
+			auto existing = vk.imagesByName.find( name );
+			if ( existing != vk.imagesByName.end() )
+			{
+				return existing->second;
+			}
+			image_t *alias = new image_t( *vk.transparentImage );
+			alias->name = name;
+			alias->alias = true;
+			const qhandle_t h = (qhandle_t)vk.images.size();
+			vk.images.push_back( alias );
+			vk.imagesByName[name] = h;
+			return h;
 		}
 		// Not "0" (draws opaque white) - a failed lookup (e.g. a videoMap or
 		// other .shader-script-only reference, see tr_local.h) should be

@@ -785,6 +785,14 @@ static bool VK_ShaderUsesEntityColor( const char *shaderName )
 // so do these.
 static std::map<std::pair<image_t *, bool>, VkDescriptorSet> s_modelStageDescriptorSets;
 
+// See VK_GetCustomShaderDraw.
+struct CustomShaderDraw
+{
+	std::vector<ModelStagePass> passes;
+	const std::vector<vkDeform_t> *deforms = nullptr;
+};
+static std::unordered_map<qhandle_t, CustomShaderDraw> s_customShaderDraws;
+
 static VkDescriptorSet VK_GetModelStageDescriptorSet( image_t *image, bool clamp )
 {
 	auto key = std::make_pair( image, clamp );
@@ -806,7 +814,7 @@ static VkDescriptorSet VK_GetModelStageDescriptorSet( image_t *image, bool clamp
 // rd-vanilla's LIGHTMAP_NONE does), no vertex colours (rgbGen vertex is
 // white), `rgbGen lightingDiffuse` means the entity's light-grid lighting,
 // and nothing is face-culled (like this renderer's other model draws).
-static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelStagePass> &passes )
+static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelStagePass> &passes, size_t minPasses = 2 )
 {
 	passes.clear();
 	const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( shaderName );
@@ -916,7 +924,7 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 		}
 		passes.push_back( pass );
 	}
-	if ( passes.size() < 2 )
+	if ( passes.size() < minPasses )
 	{
 		passes.clear();
 	}
@@ -2689,6 +2697,10 @@ static void VK_SkinGhoul2Model( VulkanGhoul2Model &model, const std::vector<mdxa
 
 void VK_ShutdownGhoul2Models( void )
 {
+	// Both hold descriptor sets from vk.ghoul2DescriptorPool, which goes
+	// away with the renderer (vid_restart recreates it).
+	s_modelStageDescriptorSets.clear();
+	s_customShaderDraws.clear();
 	for ( VulkanGhoul2Model &model : s_ghoul2Models )
 	{
 		if ( model.vertexBuffer ) vkDestroyBuffer( vk.device, model.vertexBuffer, nullptr );
@@ -4130,6 +4142,39 @@ int g_vkGhoul2LastRenderTime = 0;
 // what was last pushed - most models use one state on every surface, so
 // this rarely pushes more than the one push each draw already does.
 // pushed.ambientPacked/uvScale[3] hold the state last pushed.
+// An entity's customShader (refEntity_t::customShader) resolved for model
+// drawing: rd-vanilla draws every surface of a model with that shader
+// instead of its skin when it's set - cgame's shells (force protect, the
+// personal shield, electric shock) are extra copies of a character drawn
+// this way. Script shaders use their stages and deforms; a plain texture
+// draws as one lit pass, like an implicit shader. Empty passes = draw
+// nothing (unknown shader, which rd-vanilla would show as its default).
+
+static const CustomShaderDraw *VK_GetCustomShaderDraw( qhandle_t hShader )
+{
+	auto it = s_customShaderDraws.find( hShader );
+	if ( it != s_customShaderDraws.end() )
+	{
+		return &it->second;
+	}
+	CustomShaderDraw draw;
+	if ( hShader > 0 && (size_t)hShader < vk.images.size() && vk.images[hShader] && vk.images[hShader] != vk.transparentImage )
+	{
+		image_t *img = vk.images[hShader];
+		VK_BuildModelStagePasses( img->name.c_str(), draw.passes, 1 );
+		draw.deforms = VK_GetShaderDeforms( img->name.c_str() );
+		if ( draw.passes.empty() && !img->alias )
+		{
+			ModelStagePass pass;
+			pass.descriptorSet = VK_GetModelStageDescriptorSet( img, false );
+			pass.pipeline = VK_GetWorldStagePipeline( false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, true, false );
+			pass.entityLit = true;
+			draw.passes.push_back( pass );
+		}
+	}
+	return &( s_customShaderDraws[hShader] = std::move( draw ) );
+}
+
 // One entity's packed light-grid lighting (VK_SetEntityLightingPush), plain
 // and tinted by its shaderRGBA for `rgbGen lightingDiffuseEntity` surfaces.
 struct ModelLight
@@ -4197,12 +4242,13 @@ static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t
 // state and vk.worldPipeline are restored, so the single-pass surfaces that
 // follow (VK_SetModelSurfaceState) see exactly the state they expect.
 static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConstants_t &push, const ModelLight &light,
-	const GhoulSurfaceDraw &surface, float timeSeconds )
+	const std::vector<ModelStagePass> &passes, uint32_t indexCount, uint32_t firstIndex, float timeSeconds )
 {
-	for ( const ModelStagePass &pass : surface.stagePasses )
+	static const vkShaderStage_t s_identityStage;
+	for ( const ModelStagePass &pass : passes )
 	{
 		vkWorldPushConstants_t p = push;
-		const vkShaderStage_t &st = *pass.stage;
+		const vkShaderStage_t &st = pass.stage ? *pass.stage : s_identityStage;
 		// Texture matrix and flags exactly as for world passes (see
 		// world.vert); tcMod entityTranslate scrolls by the entity's
 		// shaderTexCoord.
@@ -4295,7 +4341,7 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 			set = &pass.animFrames[frame];
 		}
 		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout, 0, 1, set, 0, nullptr );
-		vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
+		vkCmdDrawIndexed( cmd, indexCount, 1, firstIndex, 0, 0 );
 	}
 	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		0, sizeof( push ), &push );
@@ -4399,11 +4445,21 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			VkDeviceSize vertexOffset = 0;
 			vkCmdBindVertexBuffers( cmd, 0, 1, &model.vertexBuffer, &vertexOffset );
 			vkCmdBindIndexBuffer( cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
+			// customShader: its stages on every surface (deforms aren't
+			// applied - static models share one vertex buffer).
+			const CustomShaderDraw *staticCustom = ent.customShader ? VK_GetCustomShaderDraw( ent.customShader ) : nullptr;
 			for ( const GhoulSurfaceDraw &surface : model.surfaces )
 			{
+				if ( staticCustom )
+				{
+					VK_DrawModelStagePasses( cmd, staticPush, staticLight, staticCustom->passes, surface.indexCount, surface.firstIndex,
+						(float)currentTime / 1000.0f );
+					continue;
+				}
 				if ( !surface.stagePasses.empty() )
 				{
-					VK_DrawModelStagePasses( cmd, staticPush, staticLight, surface, (float)currentTime / 1000.0f );
+					VK_DrawModelStagePasses( cmd, staticPush, staticLight, surface.stagePasses, surface.indexCount, surface.firstIndex,
+						(float)currentTime / 1000.0f );
 					continue;
 				}
 				VK_SetModelSurfaceState( cmd, staticPush, staticLight, surface );
@@ -4541,6 +4597,23 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			std::vector<mdxaBone_t> pose;
 			VK_ComputeGhoul2Pose( poseSkeletonIndex, &g2Instance, currentTime, pose, hasAttachBase ? &attachBase : nullptr );
 			VK_SkinGhoul2Model( model, pose, skinSlot );
+			const CustomShaderDraw *custom = ent.customShader ? VK_GetCustomShaderDraw( ent.customShader ) : nullptr;
+			if ( custom && custom->deforms )
+			{
+				// The shell's deforms (bulge/wave) on this instance's own
+				// freshly skinned vertex slot, in model space - so the view
+				// axes go into the entity's frame for autosprite.
+				float localAxis[3][3];
+				for ( int a = 0; a < 3; a++ )
+				{
+					for ( int c = 0; c < 3; c++ )
+					{
+						localAxis[a][c] = DotProduct( fd->viewaxis[a], ent.axis[c] );
+					}
+				}
+				WorldVertex *slotVerts = (WorldVertex *)model.vertexBufferMapped + (size_t)skinSlot * model.skinSource.size();
+				VK_ApplyVertexDeforms( *custom->deforms, slotVerts, model.skinSource.size(), nullptr, 0, localAxis, currentTime );
+			}
 			VK_DebugLogGhoul2Anim( ent, &g2Instance,
 				( poseSkeletonIndex > 0 && (size_t)poseSkeletonIndex < s_skeletons.size() ) ? &s_skeletons[poseSkeletonIndex] : nullptr,
 				currentTime );
@@ -4603,9 +4676,16 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				{
 					continue;
 				}
+				if ( custom )
+				{
+					VK_DrawModelStagePasses( cmd, entityPush, entityLight, custom->passes, surface.indexCount, surface.firstIndex,
+						(float)currentTime / 1000.0f );
+					continue;
+				}
 				if ( !surface.stagePasses.empty() )
 				{
-					VK_DrawModelStagePasses( cmd, entityPush, entityLight, surface, (float)currentTime / 1000.0f );
+					VK_DrawModelStagePasses( cmd, entityPush, entityLight, surface.stagePasses, surface.indexCount, surface.firstIndex,
+						(float)currentTime / 1000.0f );
 					continue;
 				}
 				VK_SetModelSurfaceState( cmd, entityPush, entityLight, surface );
