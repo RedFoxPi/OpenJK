@@ -4800,8 +4800,8 @@ screenshot timing, not projection or camera input.
 
 ### Still different (known, not fixed here)
 
-- Menu: the animated star field inside the main menu's circle and the
-  mouse cursor are not drawn.
+- Menu: the mouse cursor is not drawn. (The animated star field inside
+  the circle is drawn now - see "Cinematics and `videoMap`".)
 - Dynamic lights don't affect anything, models included.
 - (Multi-stage shaders are drawn now - see "Multi-stage shaders for world
   geometry" below.)
@@ -4962,9 +4962,51 @@ medians unchanged apart from hoth2's random-weather shift. yavin1b's grass
 sprites match vanilla's placement, and a spawned C-3PO shows specular
 highlights.
 
-**Still missing**: `videoMap` (13 uses, RoQ video on a surface),
-`oriented`/`effect` surface sprites, `alphaGen portal` (21, drawn
-opaque), and `deformVertexes` (wave 17, bulge 12, move 8, autosprite 16 -
+### Cinematics and `videoMap`
+
+`RE_DrawStretchRaw` and `RE_UploadCinematic` were empty stubs, so
+full-screen RoQ cinematics (the intro logos, cutscene videos) drew nothing,
+and so did every `videoMap` shader. That included the main menu's
+`gfx/menus/videologo` (`videoMap video/ja01`), the animated star field
+inside the menu circle listed as missing above. Now:
+
+- 16 scratch images, like vanilla's `tr.scratchImage`, at a fixed
+  512x512, registered as ordinary image handles. Each cinematic frame is
+  resampled into its slot (`VK_UpdateScratchImage`, one-shot upload), so
+  the image, its view and every descriptor set that uses it stay valid
+  whatever size a video is.
+- `RE_UploadCinematic` uploads a frame when it's dirty, or the first time.
+  `RE_DrawStretchRaw` uploads it and draws it as an opaque, untinted 2D
+  quad, like `RE_StretchRaw`.
+- `videoMap` stages start a looping silent cinematic
+  (`CIN_PlayCinematic(..., CIN_loop | CIN_silent | CIN_shader)`, as in
+  vanilla's ParseStage). They advance at most once per frame
+  (`VK_RunShaderVideo`: `CIN_RunCinematic` + `CIN_UploadCinematic`), both
+  for 2D shaders (`RE_RegisterShaderNoMip` -> the scratch image's handle,
+  run from `VK_DrawQuad`) and for world surfaces (started once per video
+  per map, advanced before the world draws, stopped at map unload).
+
+**Verified**: the main menu's star field now plays inside the circle, and
+`cinematic openinglogos` plays full screen. Video frames run on real time,
+so exact frames can't be compared with vanilla. No shipped SP map or
+script references the `textures/video/*` shaders, so the world-surface
+path has no in-game case to compare. Video stages on models aren't drawn.
+
+### Oriented surface sprites
+
+`surfaceSprites oriented` uses the same machinery with
+`RB_DrawOrientedSurfaceSprites`' differences: upward-facing triangles
+(normal z ≥ 0.5, ≥ 0.99 with `ssFaceup`), its slightly different random
+index stepping, and a camera-facing billboard (or, with `ssFaceup`, a flat
+square 1 unit above the ground). No shipped SP map uses an oriented or
+`effect` sprite shader, so this isn't compared against vanilla, and
+`effect` sprites (rain splashes and ripples, `ssFXWeather`) aren't
+implemented.
+
+**Still missing**: `effect` surface sprites (unused by SP maps),
+`alphaGen portal` outside flares (it belongs to portal and mirror
+surfaces, which need portal views rendered rather than a texture effect),
+and `deformVertexes` (wave 17, bulge 12, move 8, autosprite 16 -
 geometry rather than texture effects).
 
 ## What's actually implemented

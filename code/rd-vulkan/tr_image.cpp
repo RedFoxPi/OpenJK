@@ -54,6 +54,15 @@ static void VK_TransitionImageLayout( VkCommandBuffer cmd, VkImage image, VkImag
 		srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
 		dstStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
 	}
+	else if ( oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL )
+	{
+		// Re-uploading an image already in use (cinematic frames,
+		// VK_UpdateScratchImage).
+		barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		srcStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		dstStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+	}
 	else if ( oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL )
 	{
 		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -206,6 +215,138 @@ image_t *VK_FindImage( const char *name )
 	return img;
 }
 
+// ---- Cinematic scratch images and videoMap shaders -------------------------
+// rd-vanilla's tr.scratchImage[NUM_SCRATCH_IMAGES]: one image per cinematic
+// handle, rewritten with each new frame (RE_UploadCinematic /
+// RE_DrawStretchRaw). Here every slot is a fixed 512x512 image that frames
+// are resampled into, so its view and every descriptor set that references
+// it stay valid whatever size a video is.
+static const int VK_NUM_SCRATCH_IMAGES = 16;
+static const int VK_SCRATCH_SIZE = 512;
+static image_t *s_scratchImages[VK_NUM_SCRATCH_IMAGES];
+static qhandle_t s_scratchHandles[VK_NUM_SCRATCH_IMAGES];
+static VkBuffer s_scratchStaging = VK_NULL_HANDLE;
+static VkDeviceMemory s_scratchStagingMemory = VK_NULL_HANDLE;
+static byte *s_scratchStagingMapped = nullptr;
+
+image_t *VK_GetScratchImage( int client )
+{
+	if ( client < 0 || client >= VK_NUM_SCRATCH_IMAGES )
+	{
+		return nullptr;
+	}
+	if ( !s_scratchImages[client] )
+	{
+		std::vector<byte> black( (size_t)VK_SCRATCH_SIZE * VK_SCRATCH_SIZE * 4, 0 );
+		for ( size_t i = 3; i < black.size(); i += 4 )
+		{
+			black[i] = 255;
+		}
+		image_t *img = new image_t();
+		img->name = va( "*scratch%d", client );
+		img->blendMode = BLEND_OPAQUE;	// RE_StretchRaw draws without blending
+		VK_UploadImage( img, black.data(), VK_SCRATCH_SIZE, VK_SCRATCH_SIZE );
+		s_scratchHandles[client] = (qhandle_t)vk.images.size();
+		vk.images.push_back( img );
+		vk.imagesByName[img->name] = s_scratchHandles[client];
+		s_scratchImages[client] = img;
+	}
+	return s_scratchImages[client];
+}
+
+qhandle_t VK_GetScratchHandle( int client )
+{
+	return VK_GetScratchImage( client ) ? s_scratchHandles[client] : 0;
+}
+
+// Writes one cinematic frame (cols x rows RGBA, rd-vanilla's format) into a
+// scratch slot, resampled (nearest) to the slot's fixed size. Uses a
+// one-shot submit like VK_UploadImage, which waits for the queue - so a frame
+// still in flight is done with the old contents first.
+void VK_UpdateScratchImage( int client, int cols, int rows, const byte *data )
+{
+	image_t *img = VK_GetScratchImage( client );
+	if ( !img || !data || cols <= 0 || rows <= 0 )
+	{
+		return;
+	}
+	const VkDeviceSize size = (VkDeviceSize)VK_SCRATCH_SIZE * VK_SCRATCH_SIZE * 4;
+	if ( !s_scratchStaging )
+	{
+		VK_CreateBuffer( size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			&s_scratchStaging, &s_scratchStagingMemory );
+		vkMapMemory( vk.device, s_scratchStagingMemory, 0, size, 0, (void **)&s_scratchStagingMapped );
+	}
+	for ( int y = 0; y < VK_SCRATCH_SIZE; y++ )
+	{
+		const byte *srcRow = data + (size_t)( y * rows / VK_SCRATCH_SIZE ) * cols * 4;
+		uint32_t *dst = (uint32_t *)( s_scratchStagingMapped + (size_t)y * VK_SCRATCH_SIZE * 4 );
+		for ( int x = 0; x < VK_SCRATCH_SIZE; x++ )
+		{
+			uint32_t px;
+			memcpy( &px, srcRow + (size_t)( x * cols / VK_SCRATCH_SIZE ) * 4, 4 );
+			dst[x] = px | 0xff000000u;	// GL_RGB8 in vanilla: no alpha
+		}
+	}
+	VkCommandBuffer cmd = VK_BeginOneShotCommands();
+	VK_TransitionImageLayout( cmd, img->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL );
+	VkBufferImageCopy region = {};
+	region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	region.imageExtent = { (uint32_t)VK_SCRATCH_SIZE, (uint32_t)VK_SCRATCH_SIZE, 1 };
+	vkCmdCopyBufferToImage( cmd, s_scratchStaging, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region );
+	VK_TransitionImageLayout( cmd, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL );
+	VK_EndOneShotCommands( cmd );
+}
+
+// Starts (or finds) the looping, silent cinematic for a `videoMap` stage,
+// like rd-vanilla's ParseStage: CIN_PlayCinematic( name, 0, 0, 256, 256,
+// CIN_loop | CIN_silent | CIN_shader ). Returns the handle (its scratch
+// image slot) or -1.
+int VK_StartShaderVideo( const char *videoName )
+{
+	if ( !videoName || !videoName[0] )
+	{
+		return -1;
+	}
+	const int handle = ri.CIN_PlayCinematic( videoName, 0, 0, 256, 256, ( CIN_loop | CIN_silent | CIN_shader ), nullptr );
+	if ( handle < 0 || handle >= VK_NUM_SCRATCH_IMAGES )
+	{
+		return -1;
+	}
+	VK_GetScratchImage( handle );
+	return handle;
+}
+
+// Advances a shader video and uploads its current frame, at most once per
+// rendered frame however many surfaces show it - rd-vanilla does this when
+// it binds the stage (R_BindAnimatedImage: CIN_RunCinematic +
+// CIN_UploadCinematic, which calls back into RE_UploadCinematic).
+void VK_RunShaderVideo( int handle )
+{
+	static uint32_t s_lastRunFrame[VK_NUM_SCRATCH_IMAGES];
+	if ( handle < 0 || handle >= VK_NUM_SCRATCH_IMAGES || s_lastRunFrame[handle] == vk.frameSequence )
+	{
+		return;
+	}
+	s_lastRunFrame[handle] = vk.frameSequence;
+	ri.CIN_RunCinematic( handle );
+	ri.CIN_UploadCinematic( handle );
+}
+
+// 2D shaders whose image is a video (`gfx/menus/videologo`'s
+// `videoMap video/ja01` on the main menu): their handle -> cinematic handle.
+static std::unordered_map<qhandle_t, int> s_videoShaderHandles;
+
+void VK_RunVideoForShaderHandle( qhandle_t hShader )
+{
+	auto it = s_videoShaderHandles.find( hShader );
+	if ( it != s_videoShaderHandles.end() )
+	{
+		VK_RunShaderVideo( it->second );
+	}
+}
+
 image_t *VK_GetImageByHandle( qhandle_t hShader )
 {
 	return ( hShader > 0 && (size_t)hShader < vk.images.size() ) ? vk.images[hShader] : vk.whiteImage;
@@ -213,6 +354,21 @@ image_t *VK_GetImageByHandle( qhandle_t hShader )
 
 void VK_ShutdownImages( void )
 {
+	if ( s_scratchStagingMemory )
+	{
+		vkUnmapMemory( vk.device, s_scratchStagingMemory );
+		vkDestroyBuffer( vk.device, s_scratchStaging, nullptr );
+		vkFreeMemory( vk.device, s_scratchStagingMemory, nullptr );
+	}
+	s_scratchStaging = VK_NULL_HANDLE;
+	s_scratchStagingMemory = VK_NULL_HANDLE;
+	s_scratchStagingMapped = nullptr;
+	for ( int i = 0; i < VK_NUM_SCRATCH_IMAGES; i++ )
+	{
+		s_scratchImages[i] = nullptr;	// owned by vk.images, freed below
+		s_scratchHandles[i] = 0;
+	}
+	s_videoShaderHandles.clear();
 	for ( image_t *img : vk.images )
 	{
 		if ( !img ) continue;
@@ -230,6 +386,30 @@ qhandle_t RE_RegisterShaderNoMip( const char *name )
 	image_t *img = VK_FindImage( name );
 	if ( !img )
 	{
+		// A shader whose first drawable stage is a `videoMap` (the main
+		// menu's gfx/menus/videologo): draw its cinematic's scratch image,
+		// advanced each time it's drawn (VK_RunVideoForShaderHandle).
+		if ( const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( name ) )
+		{
+			for ( const vkShaderStage_t &st : *stages )
+			{
+				if ( st.mapType == STAGEMAP_VIDEO )
+				{
+					const int video = VK_StartShaderVideo( st.images.empty() ? nullptr : st.images[0].c_str() );
+					if ( video >= 0 )
+					{
+						const qhandle_t h = VK_GetScratchHandle( video );
+						s_videoShaderHandles[h] = video;
+						return h;
+					}
+					break;
+				}
+				if ( !st.unsupported )
+				{
+					break;
+				}
+			}
+		}
 		// Not "0" (draws opaque white) - a failed lookup (e.g. a videoMap or
 		// other .shader-script-only reference, see tr_local.h) should be
 		// invisible, not paint a solid white rectangle over the menu.

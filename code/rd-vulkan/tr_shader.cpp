@@ -475,8 +475,17 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 		}
 		else if ( !Q_stricmp( tok, "videoMap" ) )
 		{
-			stage.unsupported = true;
-			if ( VK_SkipLineTokens( p ) ) break;
+			// A RoQ cinematic as the stage image (VK_StartShaderVideo).
+			const char *video = COM_ParseExt( p, qfalse );
+			if ( video[0] )
+			{
+				stage.mapType = STAGEMAP_VIDEO;
+				stage.images.assign( 1, video );
+			}
+			else
+			{
+				stage.unsupported = true;
+			}
 		}
 		else if ( !Q_stricmp( tok, "alphaFunc" ) )
 		{

@@ -376,6 +376,9 @@ typedef struct
 	// world.vert/world.frag modules, kept alive (unlike the other pipelines'
 	// modules) so VK_GetWorldStagePipeline can create per-stage blend
 	// variants on demand when a map loads.
+	// Incremented by every RE_BeginFrame - lets per-frame work (advancing a
+	// shader video, VK_RunShaderVideo) run once per frame.
+	uint32_t frameSequence = 0;
 	VkShaderModule worldVertModule = VK_NULL_HANDLE;
 	VkShaderModule worldFragModule = VK_NULL_HANDLE;
 	VkSampler worldSampler = VK_NULL_HANDLE;
@@ -785,7 +788,8 @@ enum vkStageMap_t
 {
 	STAGEMAP_IMAGE,		// `map`/`clampmap`/`animMap` image file(s)
 	STAGEMAP_LIGHTMAP,	// `map $lightmap`
-	STAGEMAP_WHITE		// `map $whiteimage` / `*white`
+	STAGEMAP_WHITE,		// `map $whiteimage` / `*white`
+	STAGEMAP_VIDEO		// `videoMap` (images[0] = the video name)
 };
 enum vkStageColorGen_t
 {
@@ -898,6 +902,13 @@ void VK_StageTexMatrix( const vkShaderStage_t &stage, float timeSeconds, const f
 // A world pipeline for one shader stage's blend/depth/cull state, created
 // on first use and cached (tr_init.cpp).
 VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled );
+// Cinematics (tr_image.cpp): scratch images, videoMap shaders.
+image_t *VK_GetScratchImage( int client );
+qhandle_t VK_GetScratchHandle( int client );
+void VK_UpdateScratchImage( int client, int cols, int rows, const byte *data );
+int VK_StartShaderVideo( const char *videoName );
+void VK_RunShaderVideo( int handle );
+void VK_RunVideoForShaderHandle( qhandle_t hShader );
 // First stage's `alphaGen portal <range>` numeric argument, or rd-vanilla's
 // own RB_SurfaceFlare default (30) if absent - see this function's own
 // comment (tr_shader.cpp) and RE_LoadWorldMap's MST_FLARE handling

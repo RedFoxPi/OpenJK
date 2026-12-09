@@ -70,6 +70,9 @@ void VK_DrawQuad( float x0, float y0, float u0, float v0,
 		return;
 	}
 
+	// A videoMap shader (the main menu's videologo) shows its cinematic's
+	// current frame - advance and upload it first.
+	VK_RunVideoForShaderHandle( hShader );
 	image_t *img = VK_GetImageByHandle( hShader );
 	if ( !img )
 	{
@@ -151,6 +154,7 @@ void RE_BeginFrame( stereoFrame_t stereoFrame )
 	{
 		RE_EndFrame( nullptr, nullptr );
 	}
+	vk.frameSequence++;
 
 	vkFrame_t &frame = vk.frames[vk.currentFrame];
 	vkWaitForFences( vk.device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX );

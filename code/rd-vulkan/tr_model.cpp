@@ -816,7 +816,9 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 	}
 	for ( const vkShaderStage_t &st : *stages )
 	{
-		if ( st.unsupported || st.ss.type != SURFSPRITE_TYPE_NONE )
+		// Video stages on models aren't drawn (none in this game's model
+		// shaders); their cinematic lifetime is tied to the world.
+		if ( st.unsupported || st.ss.type != SURFSPRITE_TYPE_NONE || st.mapType == STAGEMAP_VIDEO )
 		{
 			continue;
 		}

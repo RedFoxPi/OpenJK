@@ -1759,13 +1759,39 @@ void RE_DrawRotatePic2( float x, float y, float w, float h, float s1, float t1, 
 }
 void RE_LAGoggles( void ) {}
 void RE_Scissor( float x, float y, float w, float h ) { (void)x; (void)y; (void)w; (void)h; }
-void RE_DrawStretchRaw( int x, int y, int w, int h, int cols, int rows, const byte *data, int client, qboolean dirty )
-{
-	(void)x; (void)y; (void)w; (void)h; (void)cols; (void)rows; (void)data; (void)client; (void)dirty;
-}
+// rd-vanilla's RE_UploadCinematic (tr_draw.cpp): a cinematic's new frame
+// into its scratch image - only when it changed, except for the first frame.
 void RE_UploadCinematic( int cols, int rows, const byte *data, int client, qboolean dirty )
 {
-	(void)cols; (void)rows; (void)data; (void)client; (void)dirty;
+	static bool s_uploaded[16];
+	if ( client < 0 || client >= 16 )
+	{
+		return;
+	}
+	if ( dirty || !s_uploaded[client] )
+	{
+		VK_UpdateScratchImage( client, cols, rows, data );
+		s_uploaded[client] = true;
+	}
+}
+
+// rd-vanilla's RE_StretchRaw (tr_draw.cpp): full-screen cinematics (intro
+// logos, cutscene videos) - upload the frame, then draw it as an opaque 2D
+// quad in the 640x480 virtual screen, untinted.
+void RE_DrawStretchRaw( int x, int y, int w, int h, int cols, int rows, const byte *data, int client, qboolean dirty )
+{
+	if ( client < 0 || client >= 16 )
+	{
+		return;
+	}
+	RE_UploadCinematic( cols, rows, data, client, dirty );
+	const qhandle_t handle = VK_GetScratchHandle( client );
+	float savedColor[4];
+	memcpy( savedColor, vk.drawColor, sizeof( savedColor ) );
+	vk.drawColor[0] = vk.drawColor[1] = vk.drawColor[2] = vk.drawColor[3] = 1.0f;
+	VK_DrawQuad( (float)x, (float)y, 0.0f, 0.0f, (float)( x + w ), (float)y, 1.0f, 0.0f,
+		(float)( x + w ), (float)( y + h ), 1.0f, 1.0f, (float)x, (float)( y + h ), 0.0f, 1.0f, handle );
+	memcpy( vk.drawColor, savedColor, sizeof( savedColor ) );
 }
 qboolean RE_ProcessDissolve( void ) { return qfalse; }
 qboolean RE_InitDissolve( qboolean bForceCircularExtroWipe ) { (void)bForceCircularExtroWipe; return qfalse; }

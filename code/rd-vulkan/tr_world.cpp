@@ -221,6 +221,11 @@ struct WorldSurfaceBatch
 
 static std::vector<WorldSurfaceBatch> s_worldSurfaces;
 
+// `videoMap` cinematics started for this map's surfaces (video name ->
+// cinematic handle), advanced every frame before the world draws and
+// stopped when the map unloads (VK_ShutdownWorld).
+static std::unordered_map<std::string, int> s_worldVideos;
+
 // Surface sprite placements (see VK_BuildWorldSurfaceSprites).
 struct WorldSprite
 {
@@ -444,6 +449,11 @@ void VK_ShutdownWorld( void )
 	if ( vk.worldDescriptorPool ) vkResetDescriptorPool( vk.device, vk.worldDescriptorPool, 0 );
 	s_stageDescriptorSets.clear();
 	s_spriteGroups.clear();
+	for ( const auto &video : s_worldVideos )
+	{
+		ri.CIN_StopCinematic( video.second );
+	}
+	s_worldVideos.clear();
 	s_worldSurfaces.clear();
 	s_worldLoaded = false;
 }
@@ -1175,6 +1185,19 @@ static void VK_BuildWorldStagePasses( const std::vector<vkShaderStage_t> &stages
 				continue;
 			}
 		}
+		else if ( stage.mapType == STAGEMAP_VIDEO )
+		{
+			// One cinematic per video name for the whole map; the pass
+			// samples its scratch image like any other texture.
+			auto it = s_worldVideos.find( stage.images[0] );
+			int video = ( it != s_worldVideos.end() ) ? it->second : VK_StartShaderVideo( stage.images[0].c_str() );
+			if ( video < 0 )
+			{
+				continue;
+			}
+			s_worldVideos[stage.images[0]] = video;
+			pass.frames.push_back( VK_GetScratchImage( video ) );
+		}
 		passes.push_back( pass );
 	}
 }
@@ -1281,10 +1304,12 @@ static void VK_BuildWorldSurfaceSprites( const std::vector<vkShaderStage_t> &sta
 	for ( const vkShaderStage_t &stage : stages )
 	{
 		const vkSurfaceSprite_t &ss = stage.ss;
-		if ( ss.type != SURFSPRITE_TYPE_VERTICAL && ss.type != SURFSPRITE_TYPE_FLATTENED )
+		if ( ss.type != SURFSPRITE_TYPE_VERTICAL && ss.type != SURFSPRITE_TYPE_FLATTENED &&
+			ss.type != SURFSPRITE_TYPE_ORIENTED )
 		{
 			continue;
 		}
+		const bool oriented = ( ss.type == SURFSPRITE_TYPE_ORIENTED );
 		image_t *img = stage.images.empty() ? nullptr : VK_FindImage( stage.images[0].c_str() );
 		if ( !img )
 		{
@@ -1319,10 +1344,19 @@ static void VK_BuildWorldSurfaceSprites( const std::vector<vkShaderStage_t> &sta
 			bool facingOk = true;
 			for ( int k = 0; k < 3; k++ )
 			{
-				// Any non-normal facing is "hang down" for this type, like
-				// rd-vanilla's `if (stage->ss->facing)`.
 				const float nz = verts[vi[k]].normal[2];
-				if ( ss.facing ? ( nz > -0.5f ) : ( nz < 0.5f ) )
+				if ( oriented )
+				{
+					// RB_DrawOrientedSurfaceSprites: upward-facing only,
+					// near-flat with ssFaceup.
+					if ( nz < ( ss.facing ? 0.99f : 0.5f ) )
+					{
+						facingOk = false;
+					}
+				}
+				// Vertical: any non-normal facing is "hang down", like
+				// rd-vanilla's `if (stage->ss->facing)`.
+				else if ( ss.facing ? ( nz > -0.5f ) : ( nz < 0.5f ) )
 				{
 					facingOk = false;
 				}
@@ -1348,11 +1382,20 @@ static void VK_BuildWorldSurfaceSprites( const std::vector<vkShaderStage_t> &sta
 			{
 				for ( float posj = 0.0f; posj < ( 1.0f - posi ); posj += step )
 				{
+					// Same draws as rd-vanilla's two loops, which step the
+					// random index slightly differently.
 					const float fa = posi + s_ssRandomChart[randomindex] * step;
 					randomindex += randominterval;
+					if ( oriented && fa > 1.0f )
+					{
+						continue;
+					}
 					const float fb = posj + s_ssRandomChart[randomindex] * step;
 					randomindex += randominterval;
-					rightvectorcount = ( rightvectorcount + 1 ) & 3;
+					if ( !oriented )
+					{
+						rightvectorcount = ( rightvectorcount + 1 ) & 3;
+					}
 					if ( fa > 1.0f || fb > ( 1.0f - fa ) )
 					{
 						continue;
@@ -1361,6 +1404,10 @@ static void VK_BuildWorldSurfaceSprites( const std::vector<vkShaderStage_t> &sta
 					WorldSprite sp;
 					sp.fadeRand = s_ssRandomChart[randomindex];
 					randomindex += randominterval;
+					if ( oriented )
+					{
+						randomindex += randominterval;
+					}
 					for ( int c = 0; c < 3; c++ )
 					{
 						sp.pos[c] = v1[c] * fa + v2[c] * fb + v3[c] * fc;
@@ -1374,7 +1421,7 @@ static void VK_BuildWorldSurfaceSprites( const std::vector<vkShaderStage_t> &sta
 						sp.width = -sp.width;
 					}
 					sp.skew[0] = sp.skew[1] = 0.0f;
-					if ( ss.vertSkew != 0.0f )
+					if ( !oriented && ss.vertSkew != 0.0f )
 					{
 						sp.skew[0] = sp.height * ( ( ss.vertSkew * 2.0f * s_ssRandomChart[randomindex2++] ) - ss.vertSkew );
 						sp.skew[1] = sp.height * ( ( ss.vertSkew * 2.0f * s_ssRandomChart[randomindex2++] ) - ss.vertSkew );
@@ -1524,8 +1571,42 @@ static void VK_DrawWorldSurfaceSprites( VkCommandBuffer cmd, const refdef_t *fd,
 			}
 			const float height = sp.height;
 
-			// RB_VerticalSurfaceSprite.
 			const float *loc = sp.pos;
+			// SQuickSprite's texture coordinates per corner.
+			const float uv[4][2] = { { 1.0f, 1.0f }, { 1.0f, 0.0f }, { 0.0f, 0.0f }, { 0.0f, 1.0f } };
+			static const int order[6] = { 0, 1, 2, 0, 2, 3 };
+			float corner[4][3];
+			if ( ss.type == SURFSPRITE_TYPE_ORIENTED )
+			{
+				// RB_OrientedSurfaceSprite: a flat square just above the
+				// ground (ssFaceup), else a full billboard.
+				if ( ss.facing )
+				{
+					const float hw = width * 0.5f;
+					const float sq[4][2] = { { hw, -hw }, { hw, hw }, { -hw, hw }, { -hw, -hw } };
+					for ( int k = 0; k < 4; k++ )
+					{
+						corner[k][0] = loc[0] + sq[k][0];
+						corner[k][1] = loc[1] + sq[k][1];
+						corner[k][2] = loc[2] + 1.0f;
+					}
+				}
+				else
+				{
+					for ( int c = 0; c < 3; c++ )
+					{
+						const float r = fd->viewaxis[1][c] * width * 0.5f;
+						const float top = loc[c] + height * fd->viewaxis[2][c];
+						corner[0][c] = loc[c] + r;
+						corner[1][c] = top + r;
+						corner[2][c] = top - r;
+						corner[3][c] = loc[c] - r;
+					}
+				}
+			}
+			else
+			{
+			// RB_VerticalSurfaceSprite.
 			float loc2[3];
 			const float angle = ( loc[0] + loc[1] ) * 0.02f + timeMs * 0.0015f;
 			const float sway = ss.windIdle > 0.0f ? height * ss.windIdle * 0.075f : 0.0f;
@@ -1546,15 +1627,15 @@ static void VK_DrawWorldSurfaceSprites( VkCommandBuffer cmd, const refdef_t *fd,
 					right[c] = rightVecs[sp.rightIndex][c] * width * 0.5f;
 				}
 			}
-			const float corner[4][3] = {
-				{ loc[0] + right[0], loc[1] + right[1], loc[2] + right[2] },		// bottom right
-				{ loc2[0] + right[0], loc2[1] + right[1], loc2[2] + right[2] },	// top right
-				{ loc2[0] - right[0] + fwd[0] * width * 0.2f, loc2[1] - right[1] + fwd[1] * width * 0.2f, loc2[2] - right[2] },	// top left
-				{ loc[0] - right[0], loc[1] - right[1], loc[2] - right[2] },		// bottom left
-			};
-			// SQuickSprite's texture coordinates per corner.
-			const float uv[4][2] = { { 1.0f, 1.0f }, { 1.0f, 0.0f }, { 0.0f, 0.0f }, { 0.0f, 1.0f } };
-			static const int order[6] = { 0, 1, 2, 0, 2, 3 };
+			// Bottom right, top right, top left (nudged forward), bottom left.
+			for ( int c = 0; c < 3; c++ )
+			{
+				corner[0][c] = loc[c] + right[c];
+				corner[1][c] = loc2[c] + right[c];
+				corner[2][c] = loc2[c] - right[c] + ( c < 2 ? fwd[c] * width * 0.2f : 0.0f );
+				corner[3][c] = loc[c] - right[c];
+			}
+			}
 			for ( int k = 0; k < 6; k++ )
 			{
 				const int ci = order[k];
@@ -1727,9 +1808,12 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		}
 		else
 		{
+			// Image, animMap frames, or a video's scratch image (clamped,
+			// like rd-vanilla's GL_CLAMP scratch images).
+			const bool clamp = st.clamp || st.mapType == STAGEMAP_VIDEO;
 			for ( image_t *frame : pass.frames )
 			{
-				b.animFrames.push_back( VK_GetStageDescriptorSet( frame, s_whiteLightmap, st.clamp ) );
+				b.animFrames.push_back( VK_GetStageDescriptorSet( frame, s_whiteLightmap, clamp ) );
 			}
 			b.descriptorSet = b.animFrames[0];
 			if ( b.animFrames.size() > 1 )
@@ -2921,6 +3005,12 @@ void RE_RenderScene( const refdef_t *fd )
 	int culledCount = 0;
 
 	float timeSeconds = (float)fd->time / 1000.0f;
+	// Advance this map's surface videos and upload their frames first (an
+	// upload waits for the queue, so do it before this frame's draws).
+	for ( const auto &video : s_worldVideos )
+	{
+		VK_RunShaderVideo( video.second );
+	}
 	// Surface sprites draw once the opaque world batches are done, before
 	// the first translucent one (VK_DrawWorldSurfaceSprites).
 	bool spritesDrawn = false;
