@@ -42,6 +42,8 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 #include "tr_local.h"
 #include <algorithm>
+#include <map>
+#include <tuple>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -182,9 +184,45 @@ struct WorldSurfaceBatch
 	// means front-sided like rd-vanilla's default, drawn with the culled
 	// pipelines (vk.worldPipelineCulled and friends).
 	bool twoSided = false;
+
+	// --- Multi-stage shader passes (README.md's "Multi-stage shaders for
+	// world geometry"). A surface whose shader has a script definition is
+	// drawn as one batch per stage, in order; the fields above then hold
+	// that stage's own tcMod/tcGen/alphaFunc, while blendMode/depthWrite/
+	// twoSided hold the *shader's* sort keys (from its first stage) so every
+	// pass of one surface sorts together.
+	// Non-null: draw with exactly this pipeline (VK_GetWorldStagePipeline,
+	// the stage's own blendFunc/depth write/cull) instead of picking one
+	// from blendMode.
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	// Sort keys keeping a surface's passes together and in stage order -
+	// groupId is the BSP surface index (unique per surface).
+	int groupId = 0;
+	int stageIndex = 0;
+	// world.vert's stage colour bits (see the shader): bit 0 rgb from
+	// stageColor, bit 1 alpha from stageColor. 0 = vertex colour and alpha.
+	uint32_t stageFlags = 0;
+	float stageColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	// rgbGen/alphaGen wave, evaluated per frame into stageColor's rgb/a.
+	bool rgbWave = false, alphaWave = false;
+	vkStageWave_t rgbWaveParams, alphaWaveParams;
+	// Colour this pass fogs toward: 0 the fog's own, 1 black, 2 white -
+	// rd-vanilla's per-stage mGLFogColorOverride for its default hardware
+	// fog (r_drawfog 2), see VK_StageFogOverride.
+	int fogOverride = 0;
+	// animMap frames (descriptorSet is frame 0); empty for a single image.
+	std::vector<VkDescriptorSet> animFrames;
+	float animFreq = 0.0f;
 };
 
 static std::vector<WorldSurfaceBatch> s_worldSurfaces;
+// Descriptor sets for stage passes, shared by every pass using the same
+// (image, lightmap, clamp) - most surfaces of a map share a handful of
+// combinations, and one set per pass would multiply vk.worldDescriptorPool
+// usage by each shader's stage count. Cleared with the pool
+// (VK_ShutdownWorld).
+static std::map<std::tuple<image_t *, image_t *, bool>, VkDescriptorSet> s_stageDescriptorSets;
+
 static VkBuffer s_worldVertexBuffer = VK_NULL_HANDLE;
 static VkDeviceMemory s_worldVertexBufferMemory = VK_NULL_HANDLE;
 static VkBuffer s_worldIndexBuffer = VK_NULL_HANDLE;
@@ -375,6 +413,7 @@ void VK_ShutdownWorld( void )
 	// VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, so individual
 	// vkFreeDescriptorSets calls aren't valid on it anyway).
 	if ( vk.worldDescriptorPool ) vkResetDescriptorPool( vk.device, vk.worldDescriptorPool, 0 );
+	s_stageDescriptorSets.clear();
 	s_worldSurfaces.clear();
 	s_worldLoaded = false;
 }
@@ -1035,6 +1074,249 @@ static void VK_TessellatePatchQuad( const WorldVertex ctrl[3][3], int level,
 	}
 }
 
+// One drawable pass of a multi-stage world shader, resolved for one
+// surface (VK_BuildWorldStagePasses).
+struct WorldStagePass
+{
+	const vkShaderStage_t *stage;
+	std::vector<image_t *> frames;	// empty for $lightmap/$whiteimage
+	bool blend;			// stage blend, after the by-vertex collapse
+	bool exactVertex;	// rgb+alpha from the vertex colour (by-vertex collapse)
+};
+
+// Resolves a shader's parsed stages into drawable passes for one surface,
+// including rd-vanilla's FinishShader handling of `$lightmap` on a surface
+// lit by vertex colours (lightmapNum == LIGHTMAP_BY_VERTEX, -3): a lightmap
+// first stage is dropped and the next stage becomes opaque with
+// `rgbGen exactVertex`; a later lightmap stage keeps its blend but takes the
+// vertex colour. Any other surface without a lightmap gets a white image for
+// `$lightmap`. Stages this renderer can't draw, or whose images are all
+// missing, are left out.
+static void VK_BuildWorldStagePasses( const std::vector<vkShaderStage_t> &stages, int lightmapNum,
+	std::vector<WorldStagePass> &passes )
+{
+	passes.clear();
+	int lmStage = -1;
+	for ( size_t i = 0; i < stages.size(); i++ )
+	{
+		if ( stages[i].mapType == STAGEMAP_LIGHTMAP )
+		{
+			lmStage = (int)i;
+			break;
+		}
+	}
+	const bool byVertex = ( lightmapNum == -3 );
+	for ( size_t i = 0; i < stages.size(); i++ )
+	{
+		const vkShaderStage_t &stage = stages[i];
+		WorldStagePass pass = { &stage, {}, stage.blend, false };
+		if ( byVertex && lmStage == 0 )
+		{
+			if ( i == 0 )
+			{
+				continue;
+			}
+			if ( i == 1 )
+			{
+				pass.blend = false;
+				pass.exactVertex = true;
+			}
+		}
+		else if ( byVertex && (int)i == lmStage )
+		{
+			pass.exactVertex = true;
+		}
+		if ( stage.unsupported )
+		{
+			continue;
+		}
+		if ( stage.mapType == STAGEMAP_IMAGE )
+		{
+			for ( const std::string &path : stage.images )
+			{
+				image_t *img = VK_FindImage( path.c_str() );
+				if ( img )
+				{
+					pass.frames.push_back( img );
+				}
+			}
+			if ( pass.frames.empty() )
+			{
+				continue;
+			}
+		}
+		passes.push_back( pass );
+	}
+}
+
+// rd-vanilla's per-stage hardware-fog colour choice (FinishShader's "hw fog"
+// block, tr_shader.cpp; used by RB_IterateStagesGeneric whenever the global
+// fog is drawn as GL fog, the default r_drawfog 2). Returns 0 to fog toward
+// the fog's own colour, 1 toward black, 2 toward white.
+static int VK_StageFogOverride( const WorldStagePass &pass, int index, bool nextIsLightmap )
+{
+	const vkShaderStage_t &stage = *pass.stage;
+	const bool isLightmap = stage.mapType == STAGEMAP_LIGHTMAP;
+	const VkBlendFactor src = pass.blend ? stage.srcBlend : VK_BLEND_FACTOR_ONE;
+	const VkBlendFactor dst = pass.blend ? stage.dstBlend : VK_BLEND_FACTOR_ZERO;
+	if ( !pass.blend )
+	{
+		if ( index > 0 )
+		{
+			return 2;
+		}
+		return ( isLightmap && nextIsLightmap ) ? 2 : 0;
+	}
+	if ( src == VK_BLEND_FACTOR_ONE && dst == VK_BLEND_FACTOR_ONE )
+	{
+		return 1;
+	}
+	if ( src == VK_BLEND_FACTOR_ZERO && dst == VK_BLEND_FACTOR_ZERO )
+	{
+		return 2;
+	}
+	if ( src == VK_BLEND_FACTOR_DST_COLOR && dst == VK_BLEND_FACTOR_ZERO )
+	{
+		return isLightmap ? 2 : 1;
+	}
+	if ( src == VK_BLEND_FACTOR_ONE && dst == VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR )
+	{
+		return 1;
+	}
+	return 0;
+}
+
+static VkDescriptorSet VK_GetStageDescriptorSet( image_t *diffuse, image_t *lightmap, bool clamp )
+{
+	auto key = std::make_tuple( diffuse, lightmap, clamp );
+	auto it = s_stageDescriptorSets.find( key );
+	if ( it != s_stageDescriptorSets.end() )
+	{
+		return it->second;
+	}
+	VkDescriptorSet set = VK_BuildWorldDescriptorSet( vk.worldDescriptorPool, diffuse, lightmap, clamp );
+	s_stageDescriptorSets[key] = set;
+	return set;
+}
+
+// Appends one WorldSurfaceBatch per pass of a multi-stage surface - see
+// WorldSurfaceBatch's multi-stage fields. lightmap is the surface's own
+// lightmap image (s_whiteLightmap without one).
+static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, const char *shaderName, int groupId,
+	uint32_t firstIndex, uint32_t indexCount, const float mins[3], const float maxs[3], int fogIndex, image_t *lightmap )
+{
+	const bool twoSided = VK_GetShaderTwoSided( shaderName );
+	// Shader-level sort keys from the first pass, like rd-vanilla's sort
+	// coming from stages[0]: unblended = opaque.
+	const WorldStagePass &first = passes[0];
+	const vkBlendMode_t groupBlend = !first.blend ? BLEND_OPAQUE :
+		( first.stage->srcBlend == VK_BLEND_FACTOR_ONE && first.stage->dstBlend == VK_BLEND_FACTOR_ONE ) ? BLEND_ADDITIVE : BLEND_ALPHA;
+	const bool groupDepthWrite = first.blend && first.stage->depthWrite;
+
+	for ( size_t k = 0; k < passes.size(); k++ )
+	{
+		const WorldStagePass &pass = passes[k];
+		const vkShaderStage_t &st = *pass.stage;
+		WorldSurfaceBatch b = {};
+		b.firstIndex = firstIndex;
+		b.indexCount = indexCount;
+		for ( int c = 0; c < 3; c++ )
+		{
+			b.mins[c] = mins[c];
+			b.maxs[c] = maxs[c];
+		}
+		b.vertexLit = false;
+		b.fogIndex = fogIndex;
+		b.scrollS = st.scrollS;
+		b.scrollT = st.scrollT;
+		b.blendMode = groupBlend;
+		b.scaleS = st.scaleS;
+		b.scaleT = st.scaleT;
+		b.envMap = st.tcGenEnvironment;
+		b.alphaFunc = st.alphaFunc;
+		b.turbAmplitude = st.turbAmplitude;
+		b.turbPhase = st.turbPhase;
+		b.turbFrequency = st.turbFrequency;
+		b.depthWrite = groupDepthWrite;
+		b.twoSided = twoSided;
+		// Depth is written by unblended stages, and by blended ones only
+		// with `depthWrite` - rd-vanilla's GLS_DEPTHMASK_TRUE rule.
+		b.pipeline = VK_GetWorldStagePipeline( pass.blend, st.srcBlend, st.dstBlend, !pass.blend || st.depthWrite, !twoSided );
+		b.groupId = groupId;
+		b.stageIndex = (int)k;
+
+		// Colour sources. rd-vanilla: rgbGen vertex/exactVertex take the
+		// vertex colour *including its alpha* unless an alphaGen says
+		// otherwise; every other rgbGen gives alpha 1 by default.
+		b.stageFlags = 0;
+		if ( !pass.exactVertex )
+		{
+			if ( st.rgbGen != STAGECOLOR_VERTEX )
+			{
+				b.stageFlags |= 1u;
+				if ( st.rgbGen == STAGECOLOR_CONST )
+				{
+					b.stageColor[0] = st.rgbConst[0];
+					b.stageColor[1] = st.rgbConst[1];
+					b.stageColor[2] = st.rgbConst[2];
+				}
+				else if ( st.rgbGen == STAGECOLOR_WAVE )
+				{
+					b.rgbWave = true;
+					b.rgbWaveParams = st.rgbWave;
+				}
+			}
+			const bool alphaFromVertex = st.alphaGenExplicit ? ( st.alphaGen == STAGECOLOR_VERTEX ) : ( st.rgbGen == STAGECOLOR_VERTEX );
+			if ( !alphaFromVertex )
+			{
+				b.stageFlags |= 2u;
+				if ( st.alphaGen == STAGECOLOR_CONST )
+				{
+					b.stageColor[3] = st.alphaConst;
+				}
+				else if ( st.alphaGen == STAGECOLOR_WAVE )
+				{
+					b.alphaWave = true;
+					b.alphaWaveParams = st.alphaWave;
+				}
+			}
+		}
+
+		const bool nextIsLightmap = k + 1 < passes.size() && passes[k + 1].stage->mapType == STAGEMAP_LIGHTMAP;
+		b.fogOverride = VK_StageFogOverride( pass, (int)k, nextIsLightmap );
+
+		// The shared world.frag computes texture * lightmap * colour, so an
+		// image stage pairs its image with a white lightmap, a $lightmap
+		// stage pairs a white image with the surface's lightmap (sampled
+		// with the lightmap UVs), and $whiteimage is white * white.
+		if ( st.mapType == STAGEMAP_LIGHTMAP )
+		{
+			b.descriptorSet = VK_GetStageDescriptorSet( s_whiteLightmap, lightmap, false );
+		}
+		else if ( st.mapType == STAGEMAP_WHITE )
+		{
+			b.descriptorSet = VK_GetStageDescriptorSet( s_whiteLightmap, s_whiteLightmap, false );
+		}
+		else
+		{
+			for ( image_t *frame : pass.frames )
+			{
+				b.animFrames.push_back( VK_GetStageDescriptorSet( frame, s_whiteLightmap, st.clamp ) );
+			}
+			b.descriptorSet = b.animFrames[0];
+			if ( b.animFrames.size() > 1 )
+			{
+				b.animFreq = st.animFreq;
+			}
+			else
+			{
+				b.animFrames.clear();
+			}
+		}
+		s_worldSurfaces.push_back( b );
+	}
+}
+
 void RE_LoadWorldMap( const char *name )
 {
 	VK_ShutdownWorld();
@@ -1263,7 +1545,20 @@ void RE_LoadWorldMap( const char *name )
 			continue;
 		}
 
-		image_t *img = VK_FindImage( shaders[surf.shaderNum].shader );
+		int lightmapNum = surf.lightmapNum[0];
+		// A shader with a script definition is drawn stage by stage
+		// (README.md's "Multi-stage shaders for world geometry"); one with
+		// none, or whose stages can't be drawn at all, keeps the
+		// single-pass texture * lightmap path below - rd-vanilla's implicit
+		// default shader.
+		const std::vector<vkShaderStage_t> *scriptStages = VK_GetShaderStages( shaders[surf.shaderNum].shader );
+		std::vector<WorldStagePass> stagePasses;
+		if ( scriptStages )
+		{
+			VK_BuildWorldStagePasses( *scriptStages, lightmapNum, stagePasses );
+		}
+		const bool multiStage = !stagePasses.empty();
+		image_t *img = multiStage ? nullptr : VK_FindImage( shaders[surf.shaderNum].shader );
 		// See WorldSurfaceBatch::envMap's own comment - only ever set true
 		// below, and only for the specific fallback case where the resolved
 		// image genuinely came from a `tcGen environment` first stage (the
@@ -1274,7 +1569,7 @@ void RE_LoadWorldMap( const char *name )
 		// UVs already; forcing reflection UVs onto that image would be
 		// wrong, not an improvement).
 		bool envMap = false;
-		if ( !img )
+		if ( !multiStage && !img )
 		{
 			// A shader's own name is not reliably the same path as its real
 			// base texture - see VK_GetShaderMapImage's comment (tr_shader.cpp)
@@ -1365,13 +1660,12 @@ void RE_LoadWorldMap( const char *name )
 				}
 			}
 		}
-		if ( !img )
+		if ( !multiStage && !img )
 		{
 			continue;
 		}
 
 		image_t *lightmap = s_whiteLightmap;
-		int lightmapNum = surf.lightmapNum[0];
 		if ( lightmapNum >= 0 && (size_t)lightmapNum < s_lightmapImages.size() )
 		{
 			lightmap = s_lightmapImages[lightmapNum];
@@ -1384,7 +1678,9 @@ void RE_LoadWorldMap( const char *name )
 		// reads cpuVerts (directly for triangle-soup/planar surfaces, via
 		// captured control points for patches) - both cases pick up the
 		// real colour automatically as long as it's written here first.
-		if ( lightmapNum < 0 )
+		// Multi-stage surfaces always get their real vertex colour: each
+		// stage picks vertex colour or its own constant (stageFlags).
+		if ( lightmapNum < 0 || multiStage )
 		{
 			for ( int v = 0; v < surf.numVerts; v++ )
 			{
@@ -1411,7 +1707,7 @@ void RE_LoadWorldMap( const char *name )
 		// `rgbGen const` only ever sets RGB) - the white-init default's 1.0
 		// stays correct for these opaque-alpha, additive-blended shaders.
 		float rgbConst[3];
-		if ( VK_GetShaderRgbGenConst( shaders[surf.shaderNum].shader, rgbConst ) )
+		if ( !multiStage && VK_GetShaderRgbGenConst( shaders[surf.shaderNum].shader, rgbConst ) )
 		{
 			for ( int v = 0; v < surf.numVerts; v++ )
 			{
@@ -1533,20 +1829,29 @@ void RE_LoadWorldMap( const char *name )
 			}
 		}
 
-		VkDescriptorSet descriptorSet = VK_BuildWorldDescriptorSet( vk.worldDescriptorPool, img, lightmap,
-			VK_GetShaderClampMap( shaders[surf.shaderNum].shader ) );
-		// See WorldSurfaceBatch::turbAmplitude's own comment - 0,0,0 (no
-		// lookup hit) is exactly correct for the vast majority of shaders
-		// that never declare a tcMod turb at all.
-		float turbAmplitude = 0.0f, turbPhase = 0.0f, turbFrequency = 0.0f;
-		VK_GetShaderTcModTurb( shaders[surf.shaderNum].shader, &turbAmplitude, &turbPhase, &turbFrequency );
-		s_worldSurfaces.push_back( { descriptorSet, firstIndex, (uint32_t)( cpuIndexes.size() - firstIndex ),
-			{ mins[0], mins[1], mins[2] }, { maxs[0], maxs[1], maxs[2] }, lightmapNum < 0, fogIndex,
-			scrollS, scrollT, blendMode, scaleS, scaleT, envMap,
-			VK_GetShaderAlphaFunc( shaders[surf.shaderNum].shader ),
-			turbAmplitude, turbPhase, turbFrequency,
-			VK_GetShaderDepthWrite( shaders[surf.shaderNum].shader ),
-			VK_GetShaderTwoSided( shaders[surf.shaderNum].shader ) } );
+		if ( multiStage )
+		{
+			VK_AddWorldStageBatches( stagePasses, shaders[surf.shaderNum].shader, i, firstIndex,
+				(uint32_t)( cpuIndexes.size() - firstIndex ), mins, maxs, fogIndex, lightmap );
+		}
+		else
+		{
+			VkDescriptorSet descriptorSet = VK_BuildWorldDescriptorSet( vk.worldDescriptorPool, img, lightmap,
+				VK_GetShaderClampMap( shaders[surf.shaderNum].shader ) );
+			// See WorldSurfaceBatch::turbAmplitude's own comment - 0,0,0 (no
+			// lookup hit) is exactly correct for the vast majority of shaders
+			// that never declare a tcMod turb at all.
+			float turbAmplitude = 0.0f, turbPhase = 0.0f, turbFrequency = 0.0f;
+			VK_GetShaderTcModTurb( shaders[surf.shaderNum].shader, &turbAmplitude, &turbPhase, &turbFrequency );
+			s_worldSurfaces.push_back( { descriptorSet, firstIndex, (uint32_t)( cpuIndexes.size() - firstIndex ),
+				{ mins[0], mins[1], mins[2] }, { maxs[0], maxs[1], maxs[2] }, lightmapNum < 0, fogIndex,
+				scrollS, scrollT, blendMode, scaleS, scaleT, envMap,
+				VK_GetShaderAlphaFunc( shaders[surf.shaderNum].shader ),
+				turbAmplitude, turbPhase, turbFrequency,
+				VK_GetShaderDepthWrite( shaders[surf.shaderNum].shader ),
+				VK_GetShaderTwoSided( shaders[surf.shaderNum].shader ) } );
+			s_worldSurfaces.back().groupId = i;
+		}
 	}
 
 	ri.FS_FreeFile( buffer );
@@ -1587,7 +1892,18 @@ void RE_LoadWorldMap( const char *name )
 				return a.depthWrite < b.depthWrite;
 			}
 			// Tertiary key: culled vs two-sided pipeline (twoSided).
-			return a.twoSided < b.twoSided;
+			if ( a.twoSided != b.twoSided )
+			{
+				return a.twoSided < b.twoSided;
+			}
+			// Then surface order, and a multi-stage surface's passes in
+			// stage order (WorldSurfaceBatch::groupId/stageIndex) - its
+			// passes share every key above, so they stay together.
+			if ( a.groupId != b.groupId )
+			{
+				return a.groupId < b.groupId;
+			}
+			return a.stageIndex < b.stageIndex;
 		} );
 
 	VK_UploadDeviceLocalBuffer( cpuVerts.data(), cpuVerts.size() * sizeof( WorldVertex ),
@@ -2182,6 +2498,8 @@ void RE_RenderScene( const refdef_t *fd )
 	bool currentEnvMap = false;
 	int currentAlphaFunc = 0;
 	float currentTurbAmplitude = 0.0f, currentTurbPhase = 0.0f, currentTurbFrequency = 0.0f;
+	uint32_t currentStageFlags = 0, currentStageColor = 0;
+	int currentFogOverride = 0;
 	float timeSeconds = (float)fd->time / 1000.0f;
 	for ( const WorldSurfaceBatch &batch : s_worldSurfaces )
 	{
@@ -2201,7 +2519,11 @@ void RE_RenderScene( const refdef_t *fd )
 		// an accepted, minor cost for how rare real usage is, not worth a
 		// second sort key over.
 		VkPipeline pipeline;
-		if ( batch.twoSided )
+		if ( batch.pipeline )
+		{
+			pipeline = batch.pipeline;
+		}
+		else if ( batch.twoSided )
 		{
 			pipeline = ( batch.blendMode == BLEND_ALPHA )
 				? ( batch.depthWrite ? vk.worldPipelineAlphaDepthWrite : vk.worldPipelineAlpha )
@@ -2218,13 +2540,45 @@ void RE_RenderScene( const refdef_t *fd )
 			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
 			vk.lastBoundPipeline = pipeline;
 		}
-		if ( batch.vertexLit != currentPushIsVertexLit || batch.fogIndex != currentFogIndex ||
+		// Multi-stage pass colour (WorldSurfaceBatch::stageFlags): constants,
+		// with rgbGen/alphaGen waves evaluated now and clamped to 0..1 like
+		// rd-vanilla's RB_CalcWaveColor/RB_CalcWaveAlpha.
+		uint32_t stageColorPacked = 0;
+		if ( batch.stageFlags )
+		{
+			float color[4] = { batch.stageColor[0], batch.stageColor[1], batch.stageColor[2], batch.stageColor[3] };
+			if ( batch.rgbWave )
+			{
+				const float glow = VK_EvalStageWave( batch.rgbWaveParams, timeSeconds );
+				color[0] = color[1] = color[2] = glow;
+			}
+			if ( batch.alphaWave )
+			{
+				color[3] = VK_EvalStageWave( batch.alphaWaveParams, timeSeconds );
+			}
+			for ( int c = 0; c < 4; c++ )
+			{
+				const float v = color[c] < 0.0f ? 0.0f : ( color[c] > 1.0f ? 1.0f : color[c] );
+				stageColorPacked |= (uint32_t)( v * 255.0f + 0.5f ) << ( c * 8 );
+			}
+		}
+		if ( batch.stageFlags != currentStageFlags || stageColorPacked != currentStageColor ||
+			batch.fogOverride != currentFogOverride ||
+			batch.vertexLit != currentPushIsVertexLit || batch.fogIndex != currentFogIndex ||
 			batch.scrollS != currentScrollS || batch.scrollT != currentScrollT ||
 			batch.scaleS != currentScaleS || batch.scaleT != currentScaleT ||
 			batch.envMap != currentEnvMap || batch.alphaFunc != currentAlphaFunc ||
 			batch.turbAmplitude != currentTurbAmplitude || batch.turbPhase != currentTurbPhase ||
 			batch.turbFrequency != currentTurbFrequency )
 		{
+			currentStageFlags = batch.stageFlags;
+			currentStageColor = stageColorPacked;
+			currentFogOverride = batch.fogOverride;
+			// See world.vert: top byte of lightDirPacked = stage colour
+			// bits, directedPacked = the stage colour (both unused by
+			// world geometry otherwise).
+			worldPush.lightDirPacked = currentStageFlags << 24;
+			worldPush.directedPacked = currentStageColor;
 			currentPushIsVertexLit = batch.vertexLit;
 			currentFogIndex = batch.fogIndex;
 			currentScrollS = batch.scrollS;
@@ -2260,6 +2614,13 @@ void RE_RenderScene( const refdef_t *fd )
 				worldPush.fogColor[0] = fog.color[0];
 				worldPush.fogColor[1] = fog.color[1];
 				worldPush.fogColor[2] = fog.color[2];
+				// A multi-stage pass may fog toward black or white instead
+				// (WorldSurfaceBatch::fogOverride).
+				if ( currentFogOverride != 0 )
+				{
+					const float v = currentFogOverride == 2 ? 1.0f : 0.0f;
+					worldPush.fogColor[0] = worldPush.fogColor[1] = worldPush.fogColor[2] = v;
+				}
 				worldPush.fogColor[3] = fog.opaqueDist;
 				worldPush.fogStart[0] = VK_ComputeRangedFogStart( currentFogIndex, fog.opaqueDist );
 			}
@@ -2273,8 +2634,21 @@ void RE_RenderScene( const refdef_t *fd )
 			vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 				0, sizeof( worldPush ), &worldPush );
 		}
+		// animMap: frame = floor(time * freq) mod frame count, like
+		// rd-vanilla's R_BindAnimatedImage.
+		const VkDescriptorSet *set = &batch.descriptorSet;
+		if ( !batch.animFrames.empty() )
+		{
+			const int numFrames = (int)batch.animFrames.size();
+			int frame = (int)floorf( timeSeconds * batch.animFreq ) % numFrames;
+			if ( frame < 0 )
+			{
+				frame += numFrames;
+			}
+			set = &batch.animFrames[frame];
+		}
 		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
-			0, 1, &batch.descriptorSet, 0, nullptr );
+			0, 1, set, 0, nullptr );
 		vkCmdDrawIndexed( cmd, batch.indexCount, 1, batch.firstIndex, 0, 0 );
 	}
 

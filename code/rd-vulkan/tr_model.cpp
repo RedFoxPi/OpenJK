@@ -50,9 +50,31 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <vector>
 #include <unordered_map>
 #include <string>
+
+// One stage of a multi-stage model shader (README.md's "Multi-stage
+// shaders"), resolved at model load - see VK_BuildModelStagePasses.
+struct ModelStagePass
+{
+	VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+	std::vector<VkDescriptorSet> animFrames;	// animMap frames, else empty
+	float animFreq = 0.0f;
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	bool entityLit = false;		// rgbGen lightingDiffuse(Entity)
+	bool entityColor = false;	// rgbGen lightingDiffuseEntity
+	int alphaFunc = 0;
+	bool envMap = false;
+	float scaleS = 1.0f, scaleT = 1.0f, scrollS = 0.0f, scrollT = 0.0f;
+	float turbAmplitude = 0.0f, turbPhase = 0.0f, turbFrequency = 0.0f;
+	uint32_t stageFlags = 0;	// world.vert stage colour bits
+	float stageColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	bool rgbWave = false, alphaWave = false;
+	vkStageWave_t rgbWaveParams, alphaWaveParams;
+	int fogOverride = 0;		// 0 fog colour, 1 black, 2 white
+};
 
 struct GhoulSurfaceDraw
 {
@@ -75,6 +97,13 @@ struct GhoulSurfaceDraw
 	// none), pushed as uvScale.w so world.frag discards like it does for
 	// world geometry - e.g. yavin's alpha-tested tree canopies and grass.
 	int alphaFunc;
+	// rgbGen lightingDiffuseEntity on the (first) stage: the lighting is
+	// tinted by the entity's shaderRGBA (VK_TintEntityLight).
+	bool entityColor;
+	// Non-empty when this surface's shader script has more than one
+	// drawable stage: then these passes are drawn, in order, instead of the
+	// single descriptorSet/entityLit/alphaFunc pass above.
+	std::vector<ModelStagePass> stagePasses;
 };
 
 // One vertex's CPU-side skinning inputs, parallel (same index) to the
@@ -729,6 +758,164 @@ static const size_t MAX_SCENE_POLYS = 2048;
 
 static const VulkanSkin s_emptySkin;
 
+// Whether a model surface's shader tints its lighting by the entity colour:
+// its first drawable stage says `rgbGen lightingDiffuseEntity`.
+static bool VK_ShaderUsesEntityColor( const char *shaderName )
+{
+	const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( shaderName );
+	if ( !stages )
+	{
+		return false;
+	}
+	for ( const vkShaderStage_t &st : *stages )
+	{
+		if ( !st.unsupported )
+		{
+			return st.rgbEntityColor;
+		}
+	}
+	return false;
+}
+
+// Descriptor sets for model stage passes, shared by every pass with the same
+// (image, clamp). vk.ghoul2DescriptorPool lives as long as the renderer, and
+// so do these.
+static std::map<std::pair<image_t *, bool>, VkDescriptorSet> s_modelStageDescriptorSets;
+
+static VkDescriptorSet VK_GetModelStageDescriptorSet( image_t *image, bool clamp )
+{
+	auto key = std::make_pair( image, clamp );
+	auto it = s_modelStageDescriptorSets.find( key );
+	if ( it != s_modelStageDescriptorSets.end() )
+	{
+		return it->second;
+	}
+	VkDescriptorSet set = VK_BuildWorldDescriptorSet( vk.ghoul2DescriptorPool, image, vk.whiteImage, clamp );
+	s_modelStageDescriptorSets[key] = set;
+	return set;
+}
+
+// Resolves a model surface shader's script stages into draw passes, but only
+// when the script has more than one drawable stage - a single-stage shader
+// keeps the existing single-pass path (VK_LoadGhoul2Model/VK_LoadMD3Model).
+// Same per-stage rules as world geometry (VK_AddWorldStageBatches,
+// tr_world.cpp), except: models have no lightmap ($lightmap draws white, as
+// rd-vanilla's LIGHTMAP_NONE does), no vertex colours (rgbGen vertex is
+// white), `rgbGen lightingDiffuse` means the entity's light-grid lighting,
+// and nothing is face-culled (like this renderer's other model draws).
+static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelStagePass> &passes )
+{
+	passes.clear();
+	const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( shaderName );
+	if ( !stages )
+	{
+		return;
+	}
+	for ( const vkShaderStage_t &st : *stages )
+	{
+		if ( st.unsupported )
+		{
+			continue;
+		}
+		std::vector<image_t *> frames;
+		if ( st.mapType == STAGEMAP_IMAGE )
+		{
+			for ( const std::string &path : st.images )
+			{
+				if ( image_t *img = VK_FindImage( path.c_str() ) )
+				{
+					frames.push_back( img );
+				}
+			}
+			if ( frames.empty() )
+			{
+				continue;
+			}
+		}
+		else
+		{
+			frames.push_back( vk.whiteImage );
+		}
+
+		ModelStagePass pass;
+		for ( image_t *frame : frames )
+		{
+			pass.animFrames.push_back( VK_GetModelStageDescriptorSet( frame, st.clamp ) );
+		}
+		pass.descriptorSet = pass.animFrames[0];
+		if ( pass.animFrames.size() > 1 )
+		{
+			pass.animFreq = st.animFreq;
+		}
+		else
+		{
+			pass.animFrames.clear();
+		}
+		pass.pipeline = VK_GetWorldStagePipeline( st.blend, st.srcBlend, st.dstBlend, !st.blend || st.depthWrite, false );
+		pass.entityLit = st.rgbLightingDiffuse;
+		pass.entityColor = st.rgbEntityColor;
+		pass.alphaFunc = st.alphaFunc;
+		pass.envMap = st.tcGenEnvironment;
+		pass.scaleS = st.scaleS;
+		pass.scaleT = st.scaleT;
+		pass.scrollS = st.scrollS;
+		pass.scrollT = st.scrollT;
+		pass.turbAmplitude = st.turbAmplitude;
+		pass.turbPhase = st.turbPhase;
+		pass.turbFrequency = st.turbFrequency;
+		if ( !pass.entityLit )
+		{
+			// Model vertices are white, so "vertex" sources and identity
+			// agree; only const/wave need the stage constant.
+			pass.stageFlags = 1u | 2u;
+			if ( st.rgbGen == STAGECOLOR_CONST )
+			{
+				pass.stageColor[0] = st.rgbConst[0];
+				pass.stageColor[1] = st.rgbConst[1];
+				pass.stageColor[2] = st.rgbConst[2];
+			}
+			else if ( st.rgbGen == STAGECOLOR_WAVE )
+			{
+				pass.rgbWave = true;
+				pass.rgbWaveParams = st.rgbWave;
+			}
+			if ( st.alphaGen == STAGECOLOR_CONST )
+			{
+				pass.stageColor[3] = st.alphaConst;
+			}
+			else if ( st.alphaGen == STAGECOLOR_WAVE )
+			{
+				pass.alphaWave = true;
+				pass.alphaWaveParams = st.alphaWave;
+			}
+		}
+		// rd-vanilla's per-stage hardware fog colour, same rules as
+		// VK_StageFogOverride (tr_world.cpp).
+		const int index = (int)passes.size();
+		if ( !st.blend )
+		{
+			pass.fogOverride = index > 0 ? 2 : 0;
+		}
+		else if ( st.srcBlend == VK_BLEND_FACTOR_ONE && ( st.dstBlend == VK_BLEND_FACTOR_ONE || st.dstBlend == VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR ) )
+		{
+			pass.fogOverride = 1;
+		}
+		else if ( st.srcBlend == VK_BLEND_FACTOR_ZERO && st.dstBlend == VK_BLEND_FACTOR_ZERO )
+		{
+			pass.fogOverride = 2;
+		}
+		else if ( st.srcBlend == VK_BLEND_FACTOR_DST_COLOR && st.dstBlend == VK_BLEND_FACTOR_ZERO )
+		{
+			pass.fogOverride = st.mapType == STAGEMAP_LIGHTMAP ? 2 : 1;
+		}
+		passes.push_back( pass );
+	}
+	if ( passes.size() < 2 )
+	{
+		passes.clear();
+	}
+}
+
 int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 {
 	std::string cacheKey = std::string( fileName ) + "#" + std::to_string( skinHandle );
@@ -896,7 +1083,12 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 					}
 				}
 			}
-			if ( img )
+			// A multi-stage shader script draws every stage instead
+			// (GhoulSurfaceDraw::stagePasses) - and makes the surface
+			// drawable even when no single image resolved above.
+			std::vector<ModelStagePass> stagePasses;
+			VK_BuildModelStagePasses( shaderName->c_str(), stagePasses );
+			if ( img || !stagePasses.empty() )
 			{
 				const mdxmVertex_t *verts = (const mdxmVertex_t *)( (const byte *)surf + surf->ofsVerts );
 				// Texture coords are a separate array immediately following
@@ -968,9 +1160,10 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 				// exactly the lifetime this needs - created once at renderer
 				// init, destroyed once at renderer shutdown, unaffected by
 				// world reloads (see tr_init.cpp).
-				VkDescriptorSet descriptorSet = VK_BuildWorldDescriptorSet( vk.ghoul2DescriptorPool, img, vk.whiteImage );
+				VkDescriptorSet descriptorSet = img ? VK_BuildWorldDescriptorSet( vk.ghoul2DescriptorPool, img, vk.whiteImage ) : VK_NULL_HANDLE;
 				drawSurfaces.push_back( { descriptorSet, firstIndex, (uint32_t)surf->numTriangles * 3, surfIndex,
-					VK_ShaderUsesEntityLighting( shaderName->c_str() ), VK_GetShaderAlphaFunc( shaderName->c_str() ) } );
+					VK_ShaderUsesEntityLighting( shaderName->c_str() ), VK_GetShaderAlphaFunc( shaderName->c_str() ),
+					VK_ShaderUsesEntityColor( shaderName->c_str() ), std::move( stagePasses ) } );
 			}
 			// No image resolved - same "skip rather than draw an opaque
 			// white quad" call as tr_world.cpp's RE_LoadWorldMap, and for
@@ -1159,7 +1352,9 @@ int VK_LoadMD3Model( const char *fileName )
 					img = VK_FindImage( mapImage );
 				}
 			}
-			if ( img )
+			std::vector<ModelStagePass> stagePasses;
+			VK_BuildModelStagePasses( shaders[0].name, stagePasses );
+			if ( img || !stagePasses.empty() )
 			{
 				const md3St_t *st = (const md3St_t *)( (const byte *)surf + surf->ofsSt );
 				// Frame 0 only - see this cache's own comment. XyzNormals is
@@ -1202,11 +1397,12 @@ int VK_LoadMD3Model( const char *fileName )
 				// (see vkGlobals_t::ghoul2DescriptorPool's comment) - a static
 				// model is cached by filename and expected to survive a world
 				// reload exactly like a Ghoul2 model does.
-				VkDescriptorSet descriptorSet = VK_BuildWorldDescriptorSet( vk.ghoul2DescriptorPool, img, vk.whiteImage );
+				VkDescriptorSet descriptorSet = img ? VK_BuildWorldDescriptorSet( vk.ghoul2DescriptorPool, img, vk.whiteImage ) : VK_NULL_HANDLE;
 				// -1: plain .md3 statics have no Ghoul2 surface hierarchy to
 				// index into - see GhoulSurfaceDraw::surfIndex's own comment.
 				drawSurfaces.push_back( { descriptorSet, firstIndex, (uint32_t)surf->numTriangles * 3, -1,
-					VK_ShaderUsesEntityLighting( shaders[0].name ), VK_GetShaderAlphaFunc( shaders[0].name ) } );
+					VK_ShaderUsesEntityLighting( shaders[0].name ), VK_GetShaderAlphaFunc( shaders[0].name ),
+					VK_ShaderUsesEntityColor( shaders[0].name ), std::move( stagePasses ) } );
 			}
 			// No image resolved - skip rather than draw an opaque white quad,
 			// same call as tr_world.cpp's RE_LoadWorldMap and VK_LoadGhoul2Model
@@ -3928,19 +4124,142 @@ int g_vkGhoul2LastRenderTime = 0;
 // what was last pushed - most models use one state on every surface, so
 // this rarely pushes more than the one push each draw already does.
 // pushed.ambientPacked/uvScale[3] hold the state last pushed.
-static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t &push, uint32_t litAmbientPacked,
+// One entity's packed light-grid lighting (VK_SetEntityLightingPush), plain
+// and tinted by its shaderRGBA for `rgbGen lightingDiffuseEntity` surfaces.
+struct ModelLight
+{
+	uint32_t ambient, directed;
+	uint32_t tintAmbient, tintDirected;
+};
+
+// rd-vanilla's RB_CalcDiffuseEntityColor scales the lit colour by the
+// entity's shaderRGBA and takes its alpha. Here ambient and directed light
+// are scaled before world.vert adds and clamps them - the same result except
+// where the lighting saturates - and the entity alpha rides in directed's
+// alpha byte, which world.vert uses as the lit alpha.
+static ModelLight VK_MakeModelLight( const vkWorldPushConstants_t &push, const refEntity_t &ent )
+{
+	ModelLight light;
+	light.ambient = push.ambientPacked;
+	light.directed = push.directedPacked;
+	auto tint = [&ent]( uint32_t packed, bool isAmbient ) -> uint32_t {
+		uint32_t out = 0;
+		for ( int c = 0; c < 3; c++ )
+		{
+			const uint32_t v = ( packed >> ( c * 8 ) ) & 0xffu;
+			out |= ( ( v * ent.shaderRGBA[c] + 127u ) / 255u ) << ( c * 8 );
+		}
+		// Ambient keeps its 255 "lit" flag; directed carries the alpha.
+		out |= ( isAmbient ? 0xffu : (uint32_t)ent.shaderRGBA[3] ) << 24;
+		return out;
+	};
+	light.tintAmbient = tint( light.ambient, true );
+	light.tintDirected = tint( light.directed, false );
+	return light;
+}
+
+// Re-pushes a model draw's push constants for the next single-pass surface's
+// own state (GhoulSurfaceDraw::entityLit/entityColor/alphaFunc), only when
+// that changes from what was last pushed - push mirrors the GPU state.
+static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t &push, const ModelLight &light,
 	const GhoulSurfaceDraw &surface )
 {
-	const uint32_t ambient = surface.entityLit ? litAmbientPacked : 0;
+	const uint32_t ambient = surface.entityLit ? ( surface.entityColor ? light.tintAmbient : light.ambient ) : 0;
+	const uint32_t directed = surface.entityColor ? light.tintDirected : light.directed;
 	const float alphaFunc = (float)surface.alphaFunc;
-	if ( ambient == push.ambientPacked && alphaFunc == push.uvScale[3] )
+	if ( ambient == push.ambientPacked && directed == push.directedPacked && alphaFunc == push.uvScale[3] )
 	{
 		return;
 	}
 	push.ambientPacked = ambient;
+	push.directedPacked = directed;
 	push.uvScale[3] = alphaFunc;
 	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		0, sizeof( push ), &push );
+}
+
+// Draws one model surface's multi-stage passes (GhoulSurfaceDraw::
+// stagePasses), each with its own pipeline, image and push state built on a
+// copy of the entity's push constants. Afterwards the entity's own push
+// state and vk.worldPipeline are restored, so the single-pass surfaces that
+// follow (VK_SetModelSurfaceState) see exactly the state they expect.
+static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConstants_t &push, const ModelLight &light,
+	const GhoulSurfaceDraw &surface, float timeSeconds )
+{
+	for ( const ModelStagePass &pass : surface.stagePasses )
+	{
+		vkWorldPushConstants_t p = push;
+		p.uvScale[0] = pass.scaleS;
+		p.uvScale[1] = pass.scaleT;
+		p.uvScale[2] = pass.envMap ? 1.0f : 0.0f;
+		p.uvScale[3] = (float)pass.alphaFunc;
+		p.fogStart[1] = pass.scrollS * timeSeconds;
+		p.fogStart[2] = pass.scrollT * timeSeconds;
+		p.turb[0] = pass.turbAmplitude;
+		p.turb[1] = pass.turbPhase + pass.turbFrequency * timeSeconds;
+		if ( pass.entityLit )
+		{
+			p.ambientPacked = pass.entityColor ? light.tintAmbient : light.ambient;
+			p.directedPacked = pass.entityColor ? light.tintDirected : light.directed;
+			p.lightDirPacked = push.lightDirPacked & 0x00ffffffu;
+		}
+		else
+		{
+			// See world.vert: stage colour bits in lightDirPacked's top
+			// byte, the colour itself in directedPacked.
+			float color[4] = { pass.stageColor[0], pass.stageColor[1], pass.stageColor[2], pass.stageColor[3] };
+			if ( pass.rgbWave )
+			{
+				color[0] = color[1] = color[2] = VK_EvalStageWave( pass.rgbWaveParams, timeSeconds );
+			}
+			if ( pass.alphaWave )
+			{
+				color[3] = VK_EvalStageWave( pass.alphaWaveParams, timeSeconds );
+			}
+			uint32_t packed = 0;
+			for ( int c = 0; c < 4; c++ )
+			{
+				const float v = color[c] < 0.0f ? 0.0f : ( color[c] > 1.0f ? 1.0f : color[c] );
+				packed |= (uint32_t)( v * 255.0f + 0.5f ) << ( c * 8 );
+			}
+			p.ambientPacked = 0;
+			p.directedPacked = packed;
+			p.lightDirPacked = ( push.lightDirPacked & 0x00ffffffu ) | ( pass.stageFlags << 24 );
+		}
+		if ( pass.fogOverride != 0 && p.fogColor[3] > 0.0f )
+		{
+			const float v = pass.fogOverride == 2 ? 1.0f : 0.0f;
+			p.fogColor[0] = p.fogColor[1] = p.fogColor[2] = v;
+		}
+
+		if ( pass.pipeline != vk.lastBoundPipeline )
+		{
+			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pass.pipeline );
+			vk.lastBoundPipeline = pass.pipeline;
+		}
+		vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+			0, sizeof( p ), &p );
+		const VkDescriptorSet *set = &pass.descriptorSet;
+		if ( !pass.animFrames.empty() )
+		{
+			const int numFrames = (int)pass.animFrames.size();
+			int frame = (int)floorf( timeSeconds * pass.animFreq ) % numFrames;
+			if ( frame < 0 )
+			{
+				frame += numFrames;
+			}
+			set = &pass.animFrames[frame];
+		}
+		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout, 0, 1, set, 0, nullptr );
+		vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
+	}
+	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+		0, sizeof( push ), &push );
+	if ( vk.worldPipeline != vk.lastBoundPipeline )
+	{
+		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipeline );
+		vk.lastBoundPipeline = vk.worldPipeline;
+	}
 }
 
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
@@ -4024,7 +4343,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			staticPush.camPos[3] = 1.0f;
 			VK_SetEntityFogPush( fd, ent, staticPush );
 			VK_SetEntityLightingPush( fd, ent, staticPush );
-			const uint32_t staticLitAmbient = staticPush.ambientPacked;
+			const ModelLight staticLight = VK_MakeModelLight( staticPush, ent );
 			// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's
 			// own comment (tr_local.h). tcMod scale isn't wired up for
 			// static (.md3) models, same scope as tcMod scroll.
@@ -4038,7 +4357,12 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			vkCmdBindIndexBuffer( cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
 			for ( const GhoulSurfaceDraw &surface : model.surfaces )
 			{
-				VK_SetModelSurfaceState( cmd, staticPush, staticLitAmbient, surface );
+				if ( !surface.stagePasses.empty() )
+				{
+					VK_DrawModelStagePasses( cmd, staticPush, staticLight, surface, (float)currentTime / 1000.0f );
+					continue;
+				}
+				VK_SetModelSurfaceState( cmd, staticPush, staticLight, surface );
 				vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
 					0, 1, &surface.descriptorSet, 0, nullptr );
 				vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
@@ -4198,7 +4522,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			entityPush.camPos[3] = 1.0f;
 			VK_SetEntityFogPush( fd, ent, entityPush );
 			VK_SetEntityLightingPush( fd, ent, entityPush );
-			const uint32_t entityLitAmbient = entityPush.ambientPacked;
+			const ModelLight entityLight = VK_MakeModelLight( entityPush, ent );
 			// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's
 			// own comment (tr_local.h). tcMod scale isn't wired up for
 			// Ghoul2 models, same scope as tcMod scroll.
@@ -4235,7 +4559,12 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				{
 					continue;
 				}
-				VK_SetModelSurfaceState( cmd, entityPush, entityLitAmbient, surface );
+				if ( !surface.stagePasses.empty() )
+				{
+					VK_DrawModelStagePasses( cmd, entityPush, entityLight, surface, (float)currentTime / 1000.0f );
+					continue;
+				}
+				VK_SetModelSurfaceState( cmd, entityPush, entityLight, surface );
 				vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
 					0, 1, &surface.descriptorSet, 0, nullptr );
 				vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );

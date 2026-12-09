@@ -4803,14 +4803,103 @@ screenshot timing, not projection or camera input.
 - Menu: the animated star field inside the main menu's circle and the
   mouse cursor are not drawn.
 - Dynamic lights don't affect anything, models included.
-- Multi-stage shaders still draw only their first stage (yavin1b's water,
-  for example).
+- (Multi-stage shaders are drawn now - see "Multi-stage shaders for world
+  geometry" below.)
+- The player's saber hilt (an attached weapon model) isn't drawn in her
+  hand on hoth2/vjun1, where vanilla shows it.
 - `r_overBrightBits` (the hardware-gamma half of overbright) isn't
   implemented, so this renderer never brightens beyond vanilla's default
   look.
 - `VK_LoadGhoul2Model` still logs "no drawable surfaces" for some
   `model.glm` loads with skin 0 (kyle, luke, ...), and failing loads
   aren't negatively cached.
+
+## Multi-stage shaders for world geometry
+
+Until this pass every shader drew only its first stage, a single texture
+(multiplied by the surface's lightmap). Anything layered was missing or
+wrong: yavin1b's stream and waterfall (`textures/h_evil/lakewater`/`wfall`:
+three scrolling alpha-blended water layers, then a `$lightmap` filter) drew
+as one pale layer; glow, env-map and detail layers never appeared.
+
+**Parsing**: `ParseShaderFileStages` (tr_shader.cpp) parses every stage of
+every script into `vkShaderStage_t` (tr_local.h): `map`/`clampmap`/
+`animMap` (or `$lightmap`/`$whiteimage`), `blendFunc` (GL names and the
+`add`/`filter`/`blend` shorthands, mapped 1:1 to Vulkan factors; `GL_ONE
+GL_ZERO` = no blend, like vanilla), `alphaFunc`, `depthWrite`, `rgbGen`
+(identity/identityLighting, vertex/exactVertex, const, wave),
+`alphaGen` (identity, vertex, const, wave), `tcGen environment`, and
+`tcMod scale/scroll/turb`. It reads only what it needs and skips the rest
+of each line with a brace-aware helper, so `rgbGen identity }` on one line
+can't desynchronize the file. The older first-stage tables are untouched.
+
+**World geometry**: every surface whose shader has a script definition is
+drawn as one batch per stage, in order (`VK_AddWorldStageBatches`,
+tr_world.cpp). A shader without a script keeps the single-pass
+texture × lightmap path, which is vanilla's implicit default shader. Per
+pass:
+
+- Pipeline: `VK_GetWorldStagePipeline` (tr_init.cpp) creates and caches a
+  world pipeline per (blend factors, depth write, cull). Depth is written
+  by unblended stages, and by blended ones only with `depthWrite`, which
+  is vanilla's `GLS_DEPTHMASK_TRUE` rule. All world pipelines now use
+  `LESS_OR_EQUAL` (vanilla's `GL_LEQUAL`), so a shader's later passes land
+  on the depth its first pass wrote.
+- Image: an image stage pairs its image with a white lightmap, a
+  `$lightmap` stage pairs a white image with the surface's lightmap, so
+  the shared `world.frag` (texture × lightmap × colour) serves every stage.
+  Descriptor sets are cached per (image, lightmap, clamp), so the larger
+  batch count doesn't multiply pool use. `animMap` frames advance as
+  floor(time × freq) mod count, like `R_BindAnimatedImage`.
+- Colour: multi-stage surfaces store their real BSP vertex colour, and
+  each pass chooses vertex colour or its own constant for rgb and alpha.
+  The constant comes from identity, const, or a wave evaluated each frame
+  (`VK_EvalStageWave`, vanilla's `EvalWaveForm`). Vanilla's rule is kept:
+  `rgbGen vertex` brings the vertex alpha along unless an `alphaGen` says
+  otherwise. The selection bits and the colour travel in the top byte of
+  `lightDirPacked` and in `directedPacked`, which world geometry doesn't
+  otherwise use, so the push block stays 144 bytes. `world.frag`'s alpha
+  (and the alpha test) is now texture alpha × colour alpha, as in GL.
+- `$lightmap` on a vertex-lit surface (`LIGHTMAP_BY_VERTEX`) follows
+  vanilla's `FinishShader`: a lightmap first stage is dropped and the next
+  stage becomes opaque with `rgbGen exactVertex`. A later lightmap stage
+  keeps its blend but takes the vertex colour.
+- Fog: JA's default `r_drawfog 2` draws the global fog as GL fog per
+  stage, with a per-stage fog colour (`mGLFogColorOverride`): black for
+  additive stages, white for later opaque stages and lightmap filters,
+  otherwise the fog's own. `VK_StageFogOverride` ports that choice, and
+  each pass fogs toward its colour. Local fog volumes use the same rule
+  here, where vanilla uses a separate fog pass.
+- Sorting: a surface's passes share its first stage's sort keys and are
+  ordered by (surface, stage), so they stay together and in order.
+
+**Models**: a Ghoul2 or MD3 surface whose script has two or more drawable
+stages draws them all the same way (`VK_BuildModelStagePasses` /
+`VK_DrawModelStagePasses`, tr_model.cpp). There, `rgbGen lightingDiffuse`
+means the entity's light-grid lighting, `$lightmap` is white (models are
+`LIGHTMAP_NONE`), and nothing is culled. Examples from the test maps:
+C-3PO's env-mapped chrome (`gfx/effects/chr_inv`, `blendFunc GL_DST_COLOR
+GL_SRC_COLOR`), saber hilt glow layers, the AT-AT's frost layer, and
+two-layer outfits like `jedi_tf/hips_01`. Also new for all model surfaces,
+single-pass ones included: `rgbGen lightingDiffuseEntity` tints the
+lighting by the entity's `shaderRGBA` and uses its alpha, like
+`RB_CalcDiffuseEntityColor`. The ambient and directed light are scaled
+before world.vert adds them, which is identical except where lighting
+saturates.
+
+**Verified**: yavin1b's water now matches vanilla (layered and darkened by
+its lightmap; it was a single pale layer before). All five suite scenes
+stay `MINOR_DIFF` with unchanged brightness medians, and yavin1's changed
+pixels dropped from 3.58% to 2.57%. A three-map session runs clean. A
+spawned C-3PO shows the gold chrome layer close to vanilla's.
+
+**Not handled**: stages with `alphaGen lightingSpecular`/`dot` (shiny
+specular layers on characters and weapons - skipped, so those read a bit
+duller than vanilla), `videoMap`, `surfaceSprites`, `tcGen vector`, and
+`tcMod rotate/stretch/transform` (the stage draws without them). Extra
+lightmap-style stages vanilla adds for light styles aren't generated.
+`rgbGen lightingDiffuse` on world geometry is still drawn as identity (see
+"`rgbGen lightingDiffuse` investigated and declined").
 
 ## What's actually implemented
 

@@ -273,6 +273,385 @@ static vkBlendMode_t BlendFactorsToMode( const char *src, const char *dst )
 	return BLEND_ALPHA;
 }
 
+// Full per-stage parse of every shader script (see vkShaderStage_t,
+// tr_local.h), keyed by lower-case name. Kept separate from ParseShaderFile's
+// first-stage tables below, which models, flares and the 2D path still use.
+static std::unordered_map<std::string, std::vector<vkShaderStage_t>> s_shaderStages;
+
+static std::string VK_LowerShaderKey( const char *name )
+{
+	char stripped[MAX_QPATH];
+	COM_StripExtension( name, stripped, sizeof( stripped ) );
+	std::string key = stripped;
+	for ( char &c : key )
+	{
+		c = (char)tolower( (unsigned char)c );
+	}
+	return key;
+}
+
+static VkBlendFactor VK_ParseGLBlendFactor( const char *name, bool *ok )
+{
+	static const struct { const char *gl; VkBlendFactor vk; } table[] = {
+		{ "GL_ONE", VK_BLEND_FACTOR_ONE },
+		{ "GL_ZERO", VK_BLEND_FACTOR_ZERO },
+		{ "GL_DST_COLOR", VK_BLEND_FACTOR_DST_COLOR },
+		{ "GL_ONE_MINUS_DST_COLOR", VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR },
+		{ "GL_SRC_COLOR", VK_BLEND_FACTOR_SRC_COLOR },
+		{ "GL_ONE_MINUS_SRC_COLOR", VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR },
+		{ "GL_SRC_ALPHA", VK_BLEND_FACTOR_SRC_ALPHA },
+		{ "GL_ONE_MINUS_SRC_ALPHA", VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA },
+		{ "GL_DST_ALPHA", VK_BLEND_FACTOR_DST_ALPHA },
+		{ "GL_ONE_MINUS_DST_ALPHA", VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA },
+		{ "GL_SRC_ALPHA_SATURATE", VK_BLEND_FACTOR_SRC_ALPHA_SATURATE },
+	};
+	for ( const auto &e : table )
+	{
+		if ( !Q_stricmp( name, e.gl ) )
+		{
+			return e.vk;
+		}
+	}
+	*ok = false;
+	return VK_BLEND_FACTOR_ONE;
+}
+
+static int VK_ParseWaveFunc( const char *name )
+{
+	if ( !Q_stricmp( name, "sin" ) ) return 0;
+	if ( !Q_stricmp( name, "square" ) ) return 1;
+	if ( !Q_stricmp( name, "triangle" ) ) return 2;
+	if ( !Q_stricmp( name, "sawtooth" ) ) return 3;
+	if ( !Q_stricmp( name, "inversesawtooth" ) ) return 4;
+	if ( !Q_stricmp( name, "noise" ) ) return 5;
+	return -1;
+}
+
+static bool VK_ParseStageWave( const char **p, vkStageWave_t &wave )
+{
+	wave.func = VK_ParseWaveFunc( COM_ParseExt( p, qfalse ) );
+	wave.base = (float)atof( COM_ParseExt( p, qfalse ) );
+	wave.amp = (float)atof( COM_ParseExt( p, qfalse ) );
+	wave.phase = (float)atof( COM_ParseExt( p, qfalse ) );
+	wave.freq = (float)atof( COM_ParseExt( p, qfalse ) );
+	return wave.func >= 0;
+}
+
+// Parses one stage's body; *p is just past its opening brace and is left
+// just past its closing brace. Mirrors the keywords rd-vanilla's ParseStage
+// (tr_shader.cpp) understands; anything it doesn't know is skipped.
+// Skips the rest of the current line's tokens. Returns true if one of them
+// was a closing brace (e.g. `rgbGen identity }` on one line), which then
+// ends the block the caller is reading - plain SkipRestOfLine would swallow
+// it and desynchronize the rest of the file.
+static bool VK_SkipLineTokens( const char **p )
+{
+	for ( ;; )
+	{
+		const char *tok = COM_ParseExt( p, qfalse );
+		if ( !tok[0] )
+		{
+			return false;
+		}
+		if ( !strcmp( tok, "}" ) )
+		{
+			return true;
+		}
+	}
+}
+
+static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
+{
+	bool haveScale = false, scaleBeforeScroll = false, haveScroll = false;
+	for ( ;; )
+	{
+		const char *tok = COM_ParseExt( p, qtrue );
+		if ( !tok[0] )
+		{
+			return;
+		}
+		if ( !strcmp( tok, "}" ) )
+		{
+			break;
+		}
+		if ( !Q_stricmp( tok, "map" ) || !Q_stricmp( tok, "clampmap" ) )
+		{
+			stage.clamp = !Q_stricmp( tok, "clampmap" );
+			const char *path = COM_ParseExt( p, qfalse );
+			if ( !Q_stricmp( path, "$lightmap" ) )
+			{
+				stage.mapType = STAGEMAP_LIGHTMAP;
+			}
+			else if ( !Q_stricmp( path, "$whiteimage" ) || !Q_stricmp( path, "$white" ) || !Q_stricmp( path, "*white" ) )
+			{
+				stage.mapType = STAGEMAP_WHITE;
+			}
+			else if ( path[0] == '$' || path[0] == '*' || !path[0] )
+			{
+				stage.unsupported = true;
+			}
+			else
+			{
+				stage.images.assign( 1, path );
+			}
+		}
+		else if ( !Q_stricmp( tok, "animMap" ) || !Q_stricmp( tok, "clampanimMap" ) || !Q_stricmp( tok, "oneshotanimMap" ) )
+		{
+			stage.clamp = Q_stricmp( tok, "animMap" ) != 0;
+			stage.animFreq = (float)atof( COM_ParseExt( p, qfalse ) );
+			stage.images.clear();
+			for ( ;; )
+			{
+				const char *frame = COM_ParseExt( p, qfalse );
+				if ( !frame[0] )
+				{
+					break;
+				}
+				if ( stage.images.size() < 8 )
+				{
+					stage.images.push_back( frame );
+				}
+			}
+		}
+		else if ( !Q_stricmp( tok, "videoMap" ) || !Q_strncmp( tok, "surfaceSprites", 14 ) || !Q_stricmp( tok, "surfacesprites" ) )
+		{
+			stage.unsupported = true;
+			if ( VK_SkipLineTokens( p ) ) break;
+		}
+		else if ( !Q_stricmp( tok, "alphaFunc" ) )
+		{
+			const char *func = COM_ParseExt( p, qfalse );
+			stage.alphaFunc = !Q_stricmp( func, "GT0" ) ? 1 : !Q_stricmp( func, "LT128" ) ? 2 :
+				!Q_stricmp( func, "GE128" ) ? 3 : !Q_stricmp( func, "GE192" ) ? 4 : 0;
+		}
+		else if ( !Q_stricmp( tok, "depthWrite" ) )
+		{
+			stage.depthWrite = true;
+		}
+		else if ( !Q_stricmp( tok, "blendFunc" ) )
+		{
+			const char *a = COM_ParseExt( p, qfalse );
+			if ( !Q_stricmp( a, "add" ) || !Q_stricmp( a, "GL_add" ) )
+			{
+				stage.srcBlend = VK_BLEND_FACTOR_ONE;
+				stage.dstBlend = VK_BLEND_FACTOR_ONE;
+			}
+			else if ( !Q_stricmp( a, "filter" ) )
+			{
+				stage.srcBlend = VK_BLEND_FACTOR_DST_COLOR;
+				stage.dstBlend = VK_BLEND_FACTOR_ZERO;
+			}
+			else if ( !Q_stricmp( a, "blend" ) )
+			{
+				stage.srcBlend = VK_BLEND_FACTOR_SRC_ALPHA;
+				stage.dstBlend = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+			}
+			else
+			{
+				std::string src = a;
+				const char *b = COM_ParseExt( p, qfalse );
+				bool ok = true;
+				stage.srcBlend = VK_ParseGLBlendFactor( src.c_str(), &ok );
+				stage.dstBlend = VK_ParseGLBlendFactor( b, &ok );
+				if ( !ok )
+				{
+					stage.srcBlend = VK_BLEND_FACTOR_ONE;
+					stage.dstBlend = VK_BLEND_FACTOR_ZERO;
+				}
+			}
+			// rd-vanilla treats GL_ONE GL_ZERO as "no blending".
+			stage.blend = !( stage.srcBlend == VK_BLEND_FACTOR_ONE && stage.dstBlend == VK_BLEND_FACTOR_ZERO );
+		}
+		else if ( !Q_stricmp( tok, "rgbGen" ) )
+		{
+			const char *a = COM_ParseExt( p, qfalse );
+			if ( !Q_stricmp( a, "vertex" ) || !Q_stricmp( a, "exactVertex" ) )
+			{
+				stage.rgbGen = STAGECOLOR_VERTEX;
+			}
+			else if ( !Q_stricmp( a, "const" ) || !Q_stricmp( a, "constant" ) )
+			{
+				COM_ParseExt( p, qfalse ); // "("
+				stage.rgbConst[0] = (float)atof( COM_ParseExt( p, qfalse ) );
+				stage.rgbConst[1] = (float)atof( COM_ParseExt( p, qfalse ) );
+				stage.rgbConst[2] = (float)atof( COM_ParseExt( p, qfalse ) );
+				COM_ParseExt( p, qfalse ); // ")"
+				stage.rgbGen = STAGECOLOR_CONST;
+			}
+			else if ( !Q_stricmp( a, "wave" ) )
+			{
+				stage.rgbGen = VK_ParseStageWave( p, stage.rgbWave ) ? STAGECOLOR_WAVE : STAGECOLOR_IDENTITY;
+			}
+			else
+			{
+				// identity, identityLighting, lightingDiffuse (on world
+				// geometry), entity, oneMinusVertex, ... - all drawn as
+				// identity here. See README.md for the lightingDiffuse case.
+				stage.rgbGen = STAGECOLOR_IDENTITY;
+				stage.rgbLightingDiffuse = !Q_stricmp( a, "lightingDiffuse" ) || !Q_stricmp( a, "lightingDiffuseEntity" );
+				stage.rgbEntityColor = !Q_stricmp( a, "lightingDiffuseEntity" );
+			}
+			if ( VK_SkipLineTokens( p ) ) break;
+		}
+		else if ( !Q_stricmp( tok, "alphaGen" ) )
+		{
+			const char *a = COM_ParseExt( p, qfalse );
+			stage.alphaGenExplicit = true;
+			if ( !Q_stricmp( a, "vertex" ) )
+			{
+				stage.alphaGen = STAGECOLOR_VERTEX;
+			}
+			else if ( !Q_stricmp( a, "const" ) || !Q_stricmp( a, "constant" ) )
+			{
+				stage.alphaConst = (float)atof( COM_ParseExt( p, qfalse ) );
+				stage.alphaGen = STAGECOLOR_CONST;
+			}
+			else if ( !Q_stricmp( a, "wave" ) )
+			{
+				stage.alphaGen = VK_ParseStageWave( p, stage.alphaWave ) ? STAGECOLOR_WAVE : STAGECOLOR_IDENTITY;
+			}
+			else if ( !Q_stricmp( a, "lightingSpecular" ) || !Q_stricmp( a, "dot" ) || !Q_stricmp( a, "oneMinusDot" ) )
+			{
+				// Per-vertex view-dependent alpha this renderer can't
+				// compute - skipping beats drawing it at full alpha.
+				stage.unsupported = true;
+			}
+			else
+			{
+				// identity, portal, entity, ... - alpha 1.
+				stage.alphaGen = STAGECOLOR_IDENTITY;
+			}
+			if ( VK_SkipLineTokens( p ) ) break;
+		}
+		else if ( !Q_stricmp( tok, "tcGen" ) || !Q_stricmp( tok, "texGen" ) )
+		{
+			const char *a = COM_ParseExt( p, qfalse );
+			if ( !Q_stricmp( a, "environment" ) )
+			{
+				stage.tcGenEnvironment = true;
+			}
+			else if ( Q_stricmp( a, "base" ) && Q_stricmp( a, "texture" ) )
+			{
+				// lightmap (on an image stage), vector - not supported.
+				stage.unsupported = true;
+			}
+			if ( VK_SkipLineTokens( p ) ) break;
+		}
+		else if ( !Q_stricmp( tok, "tcMod" ) )
+		{
+			const char *a = COM_ParseExt( p, qfalse );
+			if ( !Q_stricmp( a, "scroll" ) )
+			{
+				stage.scrollS = (float)atof( COM_ParseExt( p, qfalse ) );
+				stage.scrollT = (float)atof( COM_ParseExt( p, qfalse ) );
+				haveScroll = true;
+				scaleBeforeScroll = haveScale;
+			}
+			else if ( !Q_stricmp( a, "scale" ) )
+			{
+				stage.scaleS = (float)atof( COM_ParseExt( p, qfalse ) );
+				stage.scaleT = (float)atof( COM_ParseExt( p, qfalse ) );
+				haveScale = true;
+			}
+			else if ( !Q_stricmp( a, "turb" ) )
+			{
+				(void)COM_ParseExt( p, qfalse ); // base, unused by vanilla's turb
+				stage.turbAmplitude = (float)atof( COM_ParseExt( p, qfalse ) );
+				stage.turbPhase = (float)atof( COM_ParseExt( p, qfalse ) );
+				stage.turbFrequency = (float)atof( COM_ParseExt( p, qfalse ) );
+			}
+			// rotate, stretch, transform, entityTranslate: ignored.
+			if ( VK_SkipLineTokens( p ) ) break;
+		}
+		else
+		{
+			if ( VK_SkipLineTokens( p ) ) break;
+		}
+	}
+	// Same scroll/scale order baking as the first-stage table
+	// (vkShaderTcModScroll_t's comment): scroll then scale scales the
+	// scroll too.
+	if ( haveScroll && haveScale && !scaleBeforeScroll )
+	{
+		stage.scrollS *= stage.scaleS;
+		stage.scrollT *= stage.scaleT;
+	}
+	if ( stage.mapType == STAGEMAP_IMAGE && stage.images.empty() )
+	{
+		stage.unsupported = true;
+	}
+}
+
+static void ParseShaderFileStages( const char *text )
+{
+	const char *p = text;
+	COM_BeginParseSession();
+	for ( ;; )
+	{
+		const char *shaderName = COM_ParseExt( &p, qtrue );
+		if ( !shaderName[0] )
+		{
+			break;
+		}
+		std::string key = VK_LowerShaderKey( shaderName );
+		const char *tok = COM_ParseExt( &p, qtrue );
+		if ( strcmp( tok, "{" ) )
+		{
+			continue;
+		}
+		std::vector<vkShaderStage_t> stages;
+		for ( ;; )
+		{
+			tok = COM_ParseExt( &p, qtrue );
+			if ( !tok[0] || !strcmp( tok, "}" ) )
+			{
+				break;
+			}
+			if ( !strcmp( tok, "{" ) )
+			{
+				vkShaderStage_t stage;
+				VK_ParseStageBody( &p, stage );
+				stages.push_back( stage );
+				continue;
+			}
+			if ( VK_SkipLineTokens( &p ) ) break;
+		}
+		// First definition wins, like every other table in this file.
+		if ( s_shaderStages.find( key ) == s_shaderStages.end() )
+		{
+			s_shaderStages[key] = std::move( stages );
+		}
+	}
+	COM_EndParseSession();
+}
+
+const std::vector<vkShaderStage_t> *VK_GetShaderStages( const char *name )
+{
+	VK_LoadShaderScripts();
+
+	auto it = s_shaderStages.find( VK_LowerShaderKey( name ) );
+	return it == s_shaderStages.end() ? nullptr : &it->second;
+}
+
+// rd-vanilla's EvalWaveForm (tr_shade_calc.cpp): base + table(phase +
+// time * freq) * amp, with its sin/square/triangle/sawtooth tables. noise
+// is approximated by sin (no random table here).
+float VK_EvalStageWave( const vkStageWave_t &wave, float timeSeconds )
+{
+	float x = wave.phase + timeSeconds * wave.freq;
+	x -= floorf( x );
+	float t;
+	switch ( wave.func )
+	{
+	case 1: t = x < 0.5f ? 1.0f : -1.0f; break;
+	case 2: t = x < 0.25f ? x * 4.0f : ( x < 0.75f ? 2.0f - x * 4.0f : x * 4.0f - 4.0f ); break;
+	case 3: t = x; break;
+	case 4: t = 1.0f - x; break;
+	default: t = sinf( x * 2.0f * (float)M_PI ); break;
+	}
+	return wave.base + t * wave.amp;
+}
+
 // Scans one already-loaded .shader file's text for "<name> { <stages...> }"
 // blocks and records each name's first stage's blendFunc. Everything else
 // (tcMod, rgbGen, sky/fog params, later stages...) is skipped over via
@@ -764,6 +1143,7 @@ void VK_LoadShaderScripts( void )
 		ri.FS_FreeFile( buffer );
 
 		ParseShaderFile( text.c_str() );
+		ParseShaderFileStages( text.c_str() );
 	}
 
 	ri.FS_FreeFileList( shaderFiles );

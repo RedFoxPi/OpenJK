@@ -43,6 +43,10 @@ void main() {
     // default is correct rather than a placeholder, and why no shader-side
     // branch is needed to tell the two cases apart.
     vec4 diffuse = texture(diffuseTex, fragUV);
+    // Like GL's fixed-function texture * colour: alpha includes the vertex/
+    // stage alpha (rgbGen vertex, alphaGen const/wave/vertex), and the alpha
+    // test below sees that combined value.
+    diffuse.a *= fragColor.a;
 
     // Real per-pixel alpha testing (rd-vanilla's qglAlphaFunc, not
     // blending) - a hard discard, applied before any lightmap/fog work so a

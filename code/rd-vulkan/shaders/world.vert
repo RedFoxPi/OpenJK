@@ -91,6 +91,25 @@ void main() {
     fragUV.y += sin( 6.283185307 * ( inPos.y * ( 1.0 / 128.0 ) * 0.125 + turbNow ) ) * pc.turb.x;
     fragLightmapUV = inLightmapUV;
     fragColor = inColor;
+    // Multi-stage world shaders (one draw per stage, RE_RenderScene): the
+    // top byte of lightDirPacked holds that stage's colour sources (bit 0:
+    // rgb from the stage constant in directedPacked instead of the vertex
+    // colour, bit 1: alpha likewise) - rgbGen/alphaGen identity, const and
+    // wave are evaluated CPU-side into that constant. 0 for every other
+    // draw (models only use the low three bytes, as a direction).
+    uint stageFlags = pc.lightDirPacked >> 24;
+    if ( stageFlags != 0u )
+    {
+        vec4 stageColor = unpackUnorm4x8( pc.directedPacked );
+        if ( ( stageFlags & 1u ) != 0u )
+        {
+            fragColor.rgb = stageColor.rgb;
+        }
+        if ( ( stageFlags & 2u ) != 0u )
+        {
+            fragColor.a = stageColor.a;
+        }
+    }
     vec4 ambient = unpackUnorm4x8( pc.ambientPacked );
     if ( ambient.a > 0.5 )
     {
@@ -104,7 +123,10 @@ void main() {
         {
             lit = min( ambient.rgb + incoming * unpackUnorm4x8( pc.directedPacked ).rgb, vec3( 1.0 ) );
         }
-        fragColor = vec4( lit, 1.0 );
+        // Alpha: 1, or the entity's own alpha for rgbGen
+        // lightingDiffuseEntity (VK_TintEntityLight, tr_model.cpp), carried
+        // in directedPacked's otherwise unused alpha byte.
+        fragColor = vec4( lit, unpackUnorm4x8( pc.directedPacked ).a );
     }
     // World-space Euclidean camera distance - a simplified stand-in for
     // rd-vanilla's real fog (tr_shade_calc.cpp RB_CalcFogTexCoords, a

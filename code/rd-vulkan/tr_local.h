@@ -422,6 +422,11 @@ typedef struct
 	VkPipeline worldPipelineAlphaCulled = VK_NULL_HANDLE;
 	VkPipeline worldPipelineAdditiveCulled = VK_NULL_HANDLE;
 	VkPipeline worldPipelineAlphaDepthWriteCulled = VK_NULL_HANDLE;
+	// world.vert/world.frag modules, kept alive (unlike the other pipelines'
+	// modules) so VK_GetWorldStagePipeline can create per-stage blend
+	// variants on demand when a map loads.
+	VkShaderModule worldVertModule = VK_NULL_HANDLE;
+	VkShaderModule worldFragModule = VK_NULL_HANDLE;
 	VkSampler worldSampler = VK_NULL_HANDLE;
 	// Real `clampmap` addressing - see VK_GetShaderClampMap's own comment
 	// (tr_shader.cpp) and VK_BuildWorldDescriptorSet (tr_world.cpp), the
@@ -813,6 +818,73 @@ int VK_GetShaderAlphaFunc( const char *name );
 bool VK_GetShaderDepthWrite( const char *name );
 // Shader-level `cull none`/`twosided`/`disable` (tr_shader.cpp).
 bool VK_GetShaderTwoSided( const char *name );
+
+// One stage of a shader script, parsed in full (VK_GetShaderStages,
+// tr_shader.cpp) for multi-stage world rendering - see README.md's
+// "Multi-stage shaders for world geometry". The older per-keyword lookups
+// above only ever describe a shader's first stage.
+enum vkStageMap_t
+{
+	STAGEMAP_IMAGE,		// `map`/`clampmap`/`animMap` image file(s)
+	STAGEMAP_LIGHTMAP,	// `map $lightmap`
+	STAGEMAP_WHITE		// `map $whiteimage` / `*white`
+};
+enum vkStageColorGen_t
+{
+	STAGECOLOR_IDENTITY,	// white / alpha 1 (also identityLighting: overbright bits are 0)
+	STAGECOLOR_VERTEX,		// vertex / exactVertex
+	STAGECOLOR_CONST,
+	STAGECOLOR_WAVE
+};
+struct vkStageWave_t
+{
+	int func = 0;	// 0 sin, 1 square, 2 triangle, 3 sawtooth, 4 inverseSawtooth, 5 noise
+	float base = 0.0f, amp = 0.0f, phase = 0.0f, freq = 0.0f;
+};
+struct vkShaderStage_t
+{
+	vkStageMap_t mapType = STAGEMAP_IMAGE;
+	std::vector<std::string> images;	// one, or animMap's frames
+	float animFreq = 0.0f;
+	bool clamp = false;
+	// blendFunc as Vulkan factors (GL names map 1:1); blend false for no
+	// blendFunc or `GL_ONE GL_ZERO`, like rd-vanilla.
+	bool blend = false;
+	VkBlendFactor srcBlend = VK_BLEND_FACTOR_ONE;
+	VkBlendFactor dstBlend = VK_BLEND_FACTOR_ZERO;
+	int alphaFunc = 0;		// same modes as VK_GetShaderAlphaFunc
+	bool depthWrite = false;	// explicit `depthWrite` keyword
+	vkStageColorGen_t rgbGen = STAGECOLOR_IDENTITY;
+	float rgbConst[3] = { 1.0f, 1.0f, 1.0f };
+	vkStageWave_t rgbWave;
+	// `rgbGen lightingDiffuse(Entity)` - entity light-grid lighting on a
+	// model; drawn as identity on world geometry (rgbGen above stays
+	// IDENTITY for it).
+	bool rgbLightingDiffuse = false;
+	// `rgbGen lightingDiffuseEntity`: that lighting times the entity's
+	// shaderRGBA (outfit tints), with the entity's alpha.
+	bool rgbEntityColor = false;
+	vkStageColorGen_t alphaGen = STAGECOLOR_IDENTITY;
+	bool alphaGenExplicit = false;	// an alphaGen keyword was given
+	float alphaConst = 1.0f;
+	vkStageWave_t alphaWave;
+	bool tcGenEnvironment = false;
+	// tcMod scale/scroll (scroll speed pre-multiplied by a later scale, like
+	// the first-stage table) and turb; other tcMods are ignored.
+	float scaleS = 1.0f, scaleT = 1.0f, scrollS = 0.0f, scrollT = 0.0f;
+	float turbAmplitude = 0.0f, turbPhase = 0.0f, turbFrequency = 0.0f;
+	// Stage can't be drawn here (videoMap, surfaceSprites, tcGen vector/
+	// lightmap on an image, alphaGen lightingSpecular/dot, ...) - skipped.
+	bool unsupported = false;
+};
+// Every stage of a shader's script definition, or nullptr if the shader has
+// no script (an implicit default shader).
+const std::vector<vkShaderStage_t> *VK_GetShaderStages( const char *name );
+// Evaluates a shader wave (rd-vanilla's EvalWaveForm, tr_shade_calc.cpp).
+float VK_EvalStageWave( const vkStageWave_t &wave, float timeSeconds );
+// A world pipeline for one shader stage's blend/depth/cull state, created
+// on first use and cached (tr_init.cpp).
+VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled );
 // First stage's `alphaGen portal <range>` numeric argument, or rd-vanilla's
 // own RB_SurfaceFlare default (30) if absent - see this function's own
 // comment (tr_shader.cpp) and RE_LoadWorldMap's MST_FLARE handling

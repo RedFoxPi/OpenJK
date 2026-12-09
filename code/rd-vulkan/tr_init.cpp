@@ -964,7 +964,10 @@ static void VK_CreateWorldPipeline( void )
 	VkPipelineDepthStencilStateCreateInfo depthStencil = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	depthStencil.depthTestEnable = VK_TRUE;
 	depthStencil.depthWriteEnable = VK_TRUE;
-	depthStencil.depthCompareOp = VK_COMPARE_OP_LESS;
+	// LEQUAL, rd-vanilla's depth function (GL_LEQUAL) - also what lets a
+	// multi-stage shader's later passes (VK_GetWorldStagePipeline) land on
+	// the depth its first pass wrote.
+	depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 
 	// Sky variant: test/write both off (see vk.skyPipeline's comment in
 	// tr_local.h) - otherwise identical, same layout/shaders/vertex format.
@@ -1084,8 +1087,120 @@ static void VK_CreateWorldPipeline( void )
 	vk.worldPipelineAdditiveCulled = pipelines[7];
 	vk.worldPipelineAlphaDepthWriteCulled = pipelines[8];
 
-	vkDestroyShaderModule( vk.device, vertModule, nullptr );
-	vkDestroyShaderModule( vk.device, fragModule, nullptr );
+	// Kept for VK_GetWorldStagePipeline; destroyed in the shutdown path.
+	vk.worldVertModule = vertModule;
+	vk.worldFragModule = fragModule;
+}
+
+// Per-stage world pipelines (multi-stage shaders, RE_LoadWorldMap), keyed by
+// blend factors / blend on / depth write / culled. Same fixed state as
+// VK_CreateWorldPipeline's pipelines above; created on first use (at map
+// load) and kept until shutdown, since the set of combinations real shaders
+// use is small.
+static std::unordered_map<uint32_t, VkPipeline> s_worldStagePipelines;
+
+VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled )
+{
+	if ( !blend )
+	{
+		src = VK_BLEND_FACTOR_ONE;
+		dst = VK_BLEND_FACTOR_ZERO;
+	}
+	const uint32_t key = ( blend ? 1u : 0u ) | ( depthWrite ? 2u : 0u ) | ( culled ? 4u : 0u ) |
+		( (uint32_t)src << 8 ) | ( (uint32_t)dst << 16 );
+	auto it = s_worldStagePipelines.find( key );
+	if ( it != s_worldStagePipelines.end() )
+	{
+		return it->second;
+	}
+
+	VkPipelineShaderStageCreateInfo stages[2] = {};
+	stages[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = vk.worldVertModule;
+	stages[0].pName = "main";
+	stages[1] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = vk.worldFragModule;
+	stages[1].pName = "main";
+
+	VkVertexInputBindingDescription binding = { 0, sizeof( WorldVertex ), VK_VERTEX_INPUT_RATE_VERTEX };
+	VkVertexInputAttributeDescription attrs[5] = {
+		{ 0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof( WorldVertex, pos ) },
+		{ 1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof( WorldVertex, uv ) },
+		{ 2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof( WorldVertex, lightmapUV ) },
+		{ 3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof( WorldVertex, color ) },
+		{ 4, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof( WorldVertex, normal ) },
+	};
+	VkPipelineVertexInputStateCreateInfo vertexInput = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+	vertexInput.vertexBindingDescriptionCount = 1;
+	vertexInput.pVertexBindingDescriptions = &binding;
+	vertexInput.vertexAttributeDescriptionCount = 5;
+	vertexInput.pVertexAttributeDescriptions = attrs;
+
+	VkPipelineInputAssemblyStateCreateInfo inputAssembly = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+	inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+	VkPipelineViewportStateCreateInfo viewportState = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+	viewportState.viewportCount = 1;
+	viewportState.scissorCount = 1;
+
+	VkPipelineRasterizationStateCreateInfo raster = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+	raster.polygonMode = VK_POLYGON_MODE_FILL;
+	// Same direction as vk.worldPipelineCulled - see its comment.
+	raster.cullMode = culled ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE;
+	raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	raster.lineWidth = 1.0f;
+
+	VkPipelineMultisampleStateCreateInfo multisample = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+	multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	VkPipelineDepthStencilStateCreateInfo depthStencil = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+	depthStencil.depthTestEnable = VK_TRUE;
+	depthStencil.depthWriteEnable = depthWrite ? VK_TRUE : VK_FALSE;
+	// LEQUAL like rd-vanilla: a shader's later stages redraw the same
+	// triangles and must pass against the depth the first stage wrote.
+	depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+
+	// glBlendFunc's factors apply to colour and alpha alike.
+	VkPipelineColorBlendAttachmentState blendAttachment = {};
+	blendAttachment.blendEnable = blend ? VK_TRUE : VK_FALSE;
+	blendAttachment.srcColorBlendFactor = src;
+	blendAttachment.dstColorBlendFactor = dst;
+	blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+	blendAttachment.srcAlphaBlendFactor = src;
+	blendAttachment.dstAlphaBlendFactor = dst;
+	blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+	blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	VkPipelineColorBlendStateCreateInfo colorBlend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+	colorBlend.attachmentCount = 1;
+	colorBlend.pAttachments = &blendAttachment;
+
+	VkDynamicState dynStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo dynState = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+	dynState.dynamicStateCount = 2;
+	dynState.pDynamicStates = dynStates;
+
+	VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+	info.stageCount = 2;
+	info.pStages = stages;
+	info.pVertexInputState = &vertexInput;
+	info.pInputAssemblyState = &inputAssembly;
+	info.pViewportState = &viewportState;
+	info.pRasterizationState = &raster;
+	info.pMultisampleState = &multisample;
+	info.pDepthStencilState = &depthStencil;
+	info.pColorBlendState = &colorBlend;
+	info.pDynamicState = &dynState;
+	info.layout = vk.worldPipelineLayout;
+	info.renderPass = vk.renderPass;
+	info.subpass = 0;
+
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	VK_Check( vkCreateGraphicsPipelines( vk.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline ), "vkCreateGraphicsPipelines (world stage)" );
+	s_worldStagePipelines[key] = pipeline;
+	return pipeline;
 }
 
 // Embedded SPIR-V for runtime polys (RE_AddPolyToScene) - see
@@ -1373,6 +1488,15 @@ void VK_Shutdown( qboolean destroyWindow )
 	if ( vk.worldPipelineAdditive ) vkDestroyPipeline( vk.device, vk.worldPipelineAdditive, nullptr );
 	if ( vk.worldPipelineAlphaDepthWrite ) vkDestroyPipeline( vk.device, vk.worldPipelineAlphaDepthWrite, nullptr );
 	if ( vk.worldPipelineCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineCulled, nullptr );
+	for ( auto &entry : s_worldStagePipelines )
+	{
+		vkDestroyPipeline( vk.device, entry.second, nullptr );
+	}
+	s_worldStagePipelines.clear();
+	if ( vk.worldVertModule ) vkDestroyShaderModule( vk.device, vk.worldVertModule, nullptr );
+	if ( vk.worldFragModule ) vkDestroyShaderModule( vk.device, vk.worldFragModule, nullptr );
+	vk.worldVertModule = VK_NULL_HANDLE;
+	vk.worldFragModule = VK_NULL_HANDLE;
 	if ( vk.worldPipelineAlphaCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAlphaCulled, nullptr );
 	if ( vk.worldPipelineAdditiveCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAdditiveCulled, nullptr );
 	if ( vk.worldPipelineAlphaDepthWriteCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAlphaDepthWriteCulled, nullptr );
