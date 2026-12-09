@@ -864,7 +864,8 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 		{
 			pass.animFrames.clear();
 		}
-		pass.pipeline = VK_GetWorldStagePipeline( st.blend, st.srcBlend, st.dstBlend, !st.blend || st.depthWrite, false );
+		pass.pipeline = VK_GetWorldStagePipeline( st.blend, st.srcBlend, st.dstBlend, !st.blend || st.depthWrite, false,
+			VK_GetShaderPolygonOffset( shaderName ) );
 		pass.stage = &st;
 		pass.entityLit = st.rgbLightingDiffuse;
 		pass.entityColor = st.rgbEntityColor;
@@ -4349,6 +4350,20 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 	{
 		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipeline );
 		vk.lastBoundPipeline = vk.worldPipeline;
+	}
+}
+
+void VK_GetBrushEntities( std::vector<const refEntity_t *> &out )
+{
+	out.clear();
+	for ( const refEntity_t &ent : s_sceneEntities )
+	{
+		// rd-vanilla's R_AddEntitySurfaces draws a Ghoul2 instance in
+		// preference to hModel when an entity has one.
+		if ( ent.reType == RT_MODEL && ent.hModel > VK_BRUSH_MODEL_HANDLE_BASE && !( ent.ghoul2 && ent.ghoul2->size() > 0 ) )
+		{
+			out.push_back( &ent );
+		}
 	}
 }
 

@@ -257,6 +257,10 @@ static std::unordered_map<std::string, bool> s_shaderDepthWrite;
 // (`cull none`/`twosided`/`disable`) - see VK_GetShaderTwoSided.
 static std::unordered_map<std::string, bool> s_shaderTwoSided;
 
+// Shaders with the shader-level `polygonOffset` keyword (decals, wall
+// symbols) - see VK_GetShaderPolygonOffset.
+static std::unordered_map<std::string, bool> s_shaderPolygonOffset;
+
 static vkBlendMode_t BlendFactorsToMode( const char *src, const char *dst )
 {
 	if ( !Q_stricmp( src, "GL_ONE" ) && !Q_stricmp( dst, "GL_ONE" ) )
@@ -975,6 +979,7 @@ static void ParseShaderFile( const char *text )
 		int alphaFuncMode = 0;
 		bool depthWriteKeyword = false;
 		bool twoSided = false;
+		bool polygonOffset = false;
 
 		while ( depth > 0 )
 		{
@@ -1012,6 +1017,12 @@ static void ParseShaderFile( const char *text )
 			// is treated as two-sided too, since only one culled pipeline
 			// direction exists here - drawing an extra side is the safe
 			// failure, culling the visible one is not.
+			if ( depth == 1 && !Q_stricmp( tok, "polygonOffset" ) )
+			{
+				polygonOffset = true;
+				continue;
+			}
+
 			if ( depth == 1 && !Q_stricmp( tok, "cull" ) )
 			{
 				const char *mode = COM_ParseExt( &p, qfalse );
@@ -1335,6 +1346,10 @@ static void ParseShaderFile( const char *text )
 		if ( twoSided && s_shaderTwoSided.find( name ) == s_shaderTwoSided.end() )
 		{
 			s_shaderTwoSided[name] = true;
+		}
+		if ( polygonOffset && s_shaderPolygonOffset.find( name ) == s_shaderPolygonOffset.end() )
+		{
+			s_shaderPolygonOffset[name] = true;
 		}
 		if ( s_shaderRgbLighting.find( name ) == s_shaderRgbLighting.end() )
 		{
@@ -1701,6 +1716,17 @@ int VK_GetShaderAlphaFunc( const char *name )
 // false - rd-vanilla's default CT_FRONT_SIDED - for every other shader,
 // including names with no script definition at all (an implicit default
 // shader is front-sided too).
+// rd-vanilla draws these with glPolygonOffset( r_offsetfactor -1,
+// r_offsetunits -2 ), pulling them in front of the coplanar surface they
+// decorate (VK_GetWorldStagePipeline's polygonOffset variant).
+bool VK_GetShaderPolygonOffset( const char *name )
+{
+	VK_LoadShaderScripts();
+
+	auto it = s_shaderPolygonOffset.find( VK_StripShaderNameExtension( name ) );
+	return it != s_shaderPolygonOffset.end() && it->second;
+}
+
 bool VK_GetShaderTwoSided( const char *name )
 {
 	VK_LoadShaderScripts();

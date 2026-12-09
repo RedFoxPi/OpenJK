@@ -607,6 +607,16 @@ bool VK_ModelBounds( qhandle_t handle, float mins[3], float maxs[3] );
 // completely unused by this renderer - Ghoul2 entities are matched via
 // ent.ghoul2, not ent.hModel - so this is the only reader of it.
 #define VK_STATIC_MODEL_HANDLE_BASE 1000000
+// BSP inline models ("*1", "*2", ...: doors, movers, func_static, ...) are
+// VK_BRUSH_MODEL_HANDLE_BASE + their index in the map's LUMP_MODELS (see
+// RE_RegisterModel, tr_init.cpp, and VK_DrawBrushEntities, tr_world.cpp).
+#define VK_BRUSH_MODEL_HANDLE_BASE 2000000
+// LUMP_MODELS index for a "*N" name, or 0 when it isn't one of the loaded
+// map's inline models (tr_world.cpp).
+int VK_BrushModelIndex( const char *name );
+bool VK_BrushModelBounds( qhandle_t handle, float mins[3], float maxs[3] );
+// Scene entities that draw an inline BSP model (tr_model.cpp).
+void VK_GetBrushEntities( std::vector<const refEntity_t *> &out );
 // Loads (or returns the cached index of, if already loaded with the same
 // skinHandle) the .glm at fileName. skinHandle (from VK_RegisterSkin, or 0
 // for "no skin") selects per-surface texture overrides for models whose own
@@ -785,6 +795,7 @@ int VK_GetShaderAlphaFunc( const char *name );
 bool VK_GetShaderDepthWrite( const char *name );
 // Shader-level `cull none`/`twosided`/`disable` (tr_shader.cpp).
 bool VK_GetShaderTwoSided( const char *name );
+bool VK_GetShaderPolygonOffset( const char *name );
 
 // One stage of a shader script, parsed in full (VK_GetShaderStages,
 // tr_shader.cpp) for multi-stage world rendering - see README.md's
@@ -935,7 +946,8 @@ float VK_EvalStageWave( const vkStageWave_t &wave, float timeSeconds );
 void VK_StageTexMatrix( const vkShaderStage_t &stage, float timeSeconds, const float *entityTexCoord, float m[6] );
 // A world pipeline for one shader stage's blend/depth/cull state, created
 // on first use and cached (tr_init.cpp).
-VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled );
+VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
+	bool polygonOffset = false );
 // Cinematics (tr_image.cpp): scratch images, videoMap shaders.
 image_t *VK_GetScratchImage( int client );
 qhandle_t VK_GetScratchHandle( int client );

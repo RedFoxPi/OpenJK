@@ -4812,13 +4812,10 @@ screenshot timing, not projection or camera input.
   look.
 - After `vid_restart` the player's Ghoul2 model disappears (see "Entity
   shells" below).
-- BSP inline models (`*1`, `*2`, ...: doors, movers, fans, func_static,
-  breakables) aren't separate entities. `RE_RegisterModel` doesn't return
-  a real handle for them, and their surfaces are drawn as part of the
-  static world at their compile-time coordinates. Movers therefore never
-  move, and brushes compiled around an origin brush (rotating fans) end
-  up elsewhere or out of view. Missing as a result: t3_rift's central
-  rock and t2_rancor's fan blades.
+- (BSP inline models - doors, movers, fans - are drawn per entity now; see
+  "BSP inline models" below.)
+- t3_rift's `textures/rift/env_crystal` crystals look purple where vanilla
+  shows them blue-white (tcGen environment, additive).
 - `VK_LoadGhoul2Model` still logs "no drawable surfaces" for some
   `model.glm` loads with skin 0 (kyle, luke, ...), and failing loads
   aren't negatively cached.
@@ -5102,6 +5099,64 @@ Found while testing, not caused by this change (the build before it
 behaves the same): after `vid_restart` the player's Ghoul2 model is no
 longer drawn. Vanilla can't be compared headlessly here, because it
 segfaults on vid_restart under the SDL offscreen driver.
+
+## BSP inline models (doors, movers, fans, func_static, breakables)
+
+Every brush entity in a map (func_door, func_plat, func_rotating,
+func_static, func_breakable, func_usable, ...) is a separate LUMP_MODELS
+entry, which cgame registers as `"*N"` and draws as an `RT_MODEL` entity
+moved by the entity's origin and axis (`CG_Mover`). rd-vanilla only draws
+model 0's surfaces with the world and draws the others per entity
+(`R_AddBrushModelSurfaces`). This renderer drew every BSP surface as
+static world geometry and returned the fake handle 1 for `"*N"`. So no
+door, lift or fan ever moved, and brushes compiled around an origin brush
+(rotating fans, t3_rift's central rock) ended up somewhere else or out of
+view. t3_rift has 135 inline models and t2_rancor 197.
+
+- At load, LUMP_MODELS assigns each surface to its model. Surfaces of
+  inline models still become ordinary world batches (same stages,
+  lightmaps, fog, deforms), but are tagged with their model index
+  (`WorldSurfaceBatch::bmodel`), and each model keeps the list of its
+  batches in sorted order (`s_brushModels`). Their surface sprites and
+  flares aren't built.
+- `RE_RegisterModel("*N")` returns `VK_BRUSH_MODEL_HANDLE_BASE + N`, or 0
+  for an index the map doesn't have (as vanilla does for an unknown
+  model). The 0 also ends cgame's misc_bsp `"*i-j"` registration loop,
+  which used to run to MAX_MODELS on the fake 1. `R_ModelBounds` returns
+  the model's bounds (cgame uses the midpoints for mover sounds).
+- The world pass skips tagged batches. The per-batch draw is now a
+  lambda shared with the brush pass. For each brush entity (no Ghoul2
+  instance, as in vanilla), the model's bounds are moved into the world
+  for frustum culling. Its batches then draw with mvp = entity matrix ×
+  view-projection and camPos in the model's frame (env maps, specular,
+  fog distance), at shader time = refdef time - `shaderTime`, the value
+  cgame sets to freeze shader animation (`EF_DISABLE_SHADER_ANIM`).
+  Opaque batches draw right after the world's opaque ones (after the
+  surface sprites), blended ones after the world's blended ones.
+- Deform groups on inline models are in model space, so they're no
+  longer culled against the world frustum.
+
+Two related fixes came out of the comparison shots:
+
+- **`surfaceparm forcesight`** surfaces (t3_rift's glowing wall symbols)
+  are only drawn while the view has `RDF_ForceSightOn`, like rd-vanilla's
+  `R_AddDrawSurf`. They used to be drawn all the time.
+- **`polygonOffset`** (shader keyword, used by decals and those symbols)
+  is implemented: a depth-bias variant of the stage pipelines with
+  vanilla's `r_offsetfactor -1` / `r_offsetunits -2`. Single-stage
+  surfaces with it use that pipeline too. Without it, the symbols (inline
+  models, now drawn through their entity transform) z-fought the wall
+  behind them.
+
+**Verified** against vanilla: t2_rancor's fan is back and rotates (two
+frames 0.5 s apart match vanilla's motion). t3_rift's central rock is
+back. t2_rancor's `*58` door raises when the player walks up to it, as in
+vanilla, where before it stayed drawn closed. With force sight off,
+t3_rift's symbols are hidden on both renderers; with it on, both draw
+them in full. The suite scenes are unchanged (medians
+1.01/1.005/1.10/1.00/1.08), and a multi-map session (t2_rancor with
+vid_restart, academy1, yavin1, yavin1b) runs clean, with the brush models
+still drawn after the restart.
 
 ## What's actually implemented
 

@@ -217,12 +217,30 @@ struct WorldSurfaceBatch
 	// Index into s_deformGroups when this surface's vertices are deformed
 	// each frame (drawn from s_deformVertexBuffer), else -1.
 	int deformGroup = -1;
+	// LUMP_MODELS index of the surface's inline model; 0 = the world.
+	// Inline model batches aren't drawn by the world pass but per entity
+	// (VK_DrawBrushEntities), in the entity's frame.
+	int bmodel = 0;
+	// The shader has `surfaceparm forcesight`: drawn only while the view
+	// has force sight on (rd-vanilla's R_AddDrawSurf check), e.g. t3_rift's
+	// glowing wall symbols.
+	bool forceSight = false;
 	// animMap frames (descriptorSet is frame 0); empty for a single image.
 	std::vector<VkDescriptorSet> animFrames;
 	float animFreq = 0.0f;
 };
 
 static std::vector<WorldSurfaceBatch> s_worldSurfaces;
+
+// One per LUMP_MODELS entry ([0] = the world, left empty): its bounds in
+// its own (compile-time) coordinates and its batches, as indices into the
+// sorted s_worldSurfaces.
+struct BrushSubmodel
+{
+	float mins[3], maxs[3];
+	std::vector<uint32_t> batches;
+};
+static std::vector<BrushSubmodel> s_brushModels;
 
 // `videoMap` cinematics started for this map's surfaces (video name ->
 // cinematic handle), advanced every frame before the world draws and
@@ -241,6 +259,7 @@ struct WorldDeformGroup
 	std::vector<uint32_t> indexes;		// its triangles, relative to firstVertex
 	uint32_t bufferBase;				// where its deformed copy goes in s_deformVertexBuffer
 	float mins[3], maxs[3];				// enlarged by the largest displacement
+	int bmodel = 0;						// inline model (its bounds are in model space)
 };
 static std::vector<WorldDeformGroup> s_deformGroups;
 static VkBuffer s_deformVertexBuffer = VK_NULL_HANDLE;
@@ -443,6 +462,7 @@ void VK_ShutdownWorld( void )
 	s_skyFaces.clear();
 	s_skyLoaded = false;
 	s_worldFlares.clear();
+	s_brushModels.clear();
 	s_worldFogs.clear();
 	s_globalFogIndex = -1;
 	// Deliberately does NOT reset the Ghoul2 anim-handle numbering - that
@@ -2054,6 +2074,7 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 	uint32_t firstIndex, uint32_t indexCount, const float mins[3], const float maxs[3], int fogIndex, image_t *lightmap )
 {
 	const bool twoSided = VK_GetShaderTwoSided( shaderName );
+	const bool polygonOffset = VK_GetShaderPolygonOffset( shaderName );
 	// Shader-level sort keys from the first pass, like rd-vanilla's sort
 	// coming from stages[0]: unblended = opaque.
 	const WorldStagePass &first = passes[0];
@@ -2089,7 +2110,8 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		b.twoSided = twoSided;
 		// Depth is written by unblended stages, and by blended ones only
 		// with `depthWrite` - rd-vanilla's GLS_DEPTHMASK_TRUE rule.
-		b.pipeline = VK_GetWorldStagePipeline( pass.blend, st.srcBlend, st.dstBlend, !pass.blend || st.depthWrite, !twoSided );
+		b.pipeline = VK_GetWorldStagePipeline( pass.blend, st.srcBlend, st.dstBlend, !pass.blend || st.depthWrite, !twoSided,
+			polygonOffset );
 		b.stage = &st;
 		b.groupId = groupId;
 		b.stageIndex = (int)k;
@@ -2262,6 +2284,30 @@ void RE_LoadWorldMap( const char *name )
 	std::vector<uint32_t> cpuIndexes;
 	cpuIndexes.reserve( (size_t)numIndexes );
 
+	// Which LUMP_MODELS entry owns each surface: 0 is the world, every
+	// other entry an inline model ("*N": doors, movers, func_static, ...).
+	// rd-vanilla only draws model 0's surfaces with the world
+	// (R_RecursiveWorldNode); the others are drawn per entity
+	// (R_AddBrushModelSurfaces), moved by the entity's origin and axis.
+	std::vector<int> surfaceModel( (size_t)std::max( numSurfaces, 0 ), 0 );
+	{
+		const dmodel_t *bmodels = (const dmodel_t *)lumpData( LUMP_MODELS );
+		const int numBModels = lumpCount( LUMP_MODELS, sizeof( dmodel_t ) );
+		s_brushModels.assign( (size_t)std::max( numBModels, 1 ), BrushSubmodel() );
+		for ( int m = 1; m < numBModels; m++ )
+		{
+			VectorCopy( bmodels[m].mins, s_brushModels[m].mins );
+			VectorCopy( bmodels[m].maxs, s_brushModels[m].maxs );
+			for ( int s = bmodels[m].firstSurface; s < bmodels[m].firstSurface + bmodels[m].numSurfaces; s++ )
+			{
+				if ( s >= 0 && s < numSurfaces )
+				{
+					surfaceModel[s] = m;
+				}
+			}
+		}
+	}
+
 	for ( int i = 0; i < numSurfaces; i++ )
 	{
 		const dsurface_t &surf = surfaces[i];
@@ -2286,7 +2332,7 @@ void RE_LoadWorldMap( const char *name )
 		// (flares.shader/gfx.shader - see rd-vulkan/README.md).
 		if ( surf.surfaceType == MST_FLARE )
 		{
-			if ( surf.shaderNum >= 0 && surf.shaderNum < numShaders &&
+			if ( !surfaceModel[i] && surf.shaderNum >= 0 && surf.shaderNum < numShaders &&
 				!( shaders[surf.shaderNum].surfaceFlags & SURF_NODRAW ) )
 			{
 				image_t *flareImg = VK_FindImage( shaders[surf.shaderNum].shader );
@@ -2681,11 +2727,16 @@ void RE_LoadWorldMap( const char *name )
 			}
 		}
 
+		const size_t batchesBefore = s_worldSurfaces.size();
+		const size_t deformsBefore = s_deformGroups.size();
 		if ( multiStage )
 		{
 			VK_AddWorldStageBatches( stagePasses, shaders[surf.shaderNum].shader, i, firstIndex,
 				(uint32_t)( cpuIndexes.size() - firstIndex ), mins, maxs, fogIndex, lightmap );
-			VK_BuildWorldSurfaceSprites( *scriptStages, cpuVerts, cpuIndexes, firstIndex, fogIndex );
+			if ( !surfaceModel[i] )
+			{
+				VK_BuildWorldSurfaceSprites( *scriptStages, cpuVerts, cpuIndexes, firstIndex, fogIndex );
+			}
 			if ( const std::vector<vkDeform_t> *deforms = VK_GetShaderDeforms( shaders[surf.shaderNum].shader ) )
 			{
 				VK_AddWorldDeformGroup( *deforms, i, cpuVerts, cpuIndexes, firstIndex );
@@ -2708,6 +2759,26 @@ void RE_LoadWorldMap( const char *name )
 				VK_GetShaderDepthWrite( shaders[surf.shaderNum].shader ),
 				VK_GetShaderTwoSided( shaders[surf.shaderNum].shader ) } );
 			s_worldSurfaces.back().groupId = i;
+			if ( VK_GetShaderPolygonOffset( shaders[surf.shaderNum].shader ) )
+			{
+				// The fixed pipelines have no depth bias: the equivalent
+				// stage pipeline with it (blend factors as those pipelines').
+				WorldSurfaceBatch &b = s_worldSurfaces.back();
+				const bool blend = b.blendMode != BLEND_OPAQUE;
+				b.pipeline = VK_GetWorldStagePipeline( blend,
+					b.blendMode == BLEND_ADDITIVE ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA,
+					b.blendMode == BLEND_ADDITIVE ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+					!blend || b.depthWrite, !b.twoSided, true );
+			}
+		}
+		for ( size_t b = batchesBefore; b < s_worldSurfaces.size(); b++ )
+		{
+			s_worldSurfaces[b].bmodel = surfaceModel[i];
+			s_worldSurfaces[b].forceSight = ( shaders[surf.shaderNum].surfaceFlags & SURF_FORCESIGHT ) != 0;
+		}
+		for ( size_t d = deformsBefore; d < s_deformGroups.size(); d++ )
+		{
+			s_deformGroups[d].bmodel = surfaceModel[i];
 		}
 	}
 
@@ -2763,6 +2834,17 @@ void RE_LoadWorldMap( const char *name )
 			return a.stageIndex < b.stageIndex;
 		} );
 
+	int numInlineBatches = 0;
+	for ( size_t b = 0; b < s_worldSurfaces.size(); b++ )
+	{
+		const int m = s_worldSurfaces[b].bmodel;
+		if ( m > 0 && (size_t)m < s_brushModels.size() )
+		{
+			s_brushModels[m].batches.push_back( (uint32_t)b );
+			numInlineBatches++;
+		}
+	}
+
 	// Deformed surfaces' per-frame vertex copies (VK_DeformWorldGroup):
 	// one host-visible buffer for the map, each group at its own offset.
 	{
@@ -2806,6 +2888,8 @@ void RE_LoadWorldMap( const char *name )
 	ri.Printf( PRINT_ALL, "rd-vulkan: loaded %s: %d draw batches, %d verts, %d indexes, %d lightmaps, %d flares\n",
 		name, (int)s_worldSurfaces.size(), (int)cpuVerts.size(), (int)cpuIndexes.size(), (int)s_lightmapImages.size(),
 		(int)s_worldFlares.size() );
+	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: %d inline model(s), %d of the draw batches\n",
+		(int)s_brushModels.size() - 1, numInlineBatches );
 }
 
 // Byte-for-byte copy of rd-vanilla's tr_main.cpp myGlMultMatrix (not
@@ -2821,6 +2905,35 @@ void RE_LoadWorldMap( const char *name )
 // sites and why each argument order is what it is. Not static - tr_model.cpp
 // reuses it for entity model matrices rather than rederiving the same
 // easy-to-get-backwards math, see tr_local.h.
+int VK_BrushModelIndex( const char *name )
+{
+	if ( !name || name[0] != '*' || !name[1] )
+	{
+		return 0;
+	}
+	for ( const char *c = name + 1; *c; c++ )
+	{
+		if ( *c < '0' || *c > '9' )
+		{
+			return 0;	// e.g. misc_bsp's "*1-2"
+		}
+	}
+	const int index = atoi( name + 1 );
+	return ( index > 0 && (size_t)index < s_brushModels.size() ) ? index : 0;
+}
+
+bool VK_BrushModelBounds( qhandle_t handle, float mins[3], float maxs[3] )
+{
+	const int index = handle - VK_BRUSH_MODEL_HANDLE_BASE;
+	if ( index <= 0 || (size_t)index >= s_brushModels.size() )
+	{
+		return false;
+	}
+	VectorCopy( s_brushModels[index].mins, mins );
+	VectorCopy( s_brushModels[index].maxs, maxs );
+	return true;
+}
+
 void VK_MultiplyMatrix( const float *a, const float *b, float *out )
 {
 	for ( int i = 0; i < 4; i++ )
@@ -3374,7 +3487,7 @@ void RE_RenderScene( const refdef_t *fd )
 	// Rebuild every visible deformed surface for this frame.
 	for ( const WorldDeformGroup &group : s_deformGroups )
 	{
-		if ( !VK_AABBOutsideFrustum( group.mins, group.maxs, frustumPlanes ) )
+		if ( group.bmodel || !VK_AABBOutsideFrustum( group.mins, group.maxs, frustumPlanes ) )
 		{
 			VK_DeformWorldGroup( group, fd );
 		}
@@ -3388,24 +3501,14 @@ void RE_RenderScene( const refdef_t *fd )
 	}
 	// Surface sprites draw once the opaque world batches are done, before
 	// the first translucent one (VK_DrawWorldSurfaceSprites).
-	bool spritesDrawn = false;
-	for ( const WorldSurfaceBatch &batch : s_worldSurfaces )
+	// One batch's draw, shared by the world pass and inline models: base
+	// carries the transform (mvp, camPos); worldPush is what's currently
+	// pushed, so unchanged constants aren't pushed again.
+	auto drawBatch = [&]( const WorldSurfaceBatch &batch, const vkWorldPushConstants_t &base, float batchTime )
 	{
-		if ( !spritesDrawn && batch.blendMode != BLEND_OPAQUE )
+		if ( batch.forceSight && !( fd->rdflags & RDF_ForceSightOn ) )
 		{
-			if ( deformBufferBound )
-			{
-				const VkDeviceSize zero = 0;
-				vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
-				deformBufferBound = false;
-			}
-			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
-			spritesDrawn = true;
-		}
-		if ( VK_AABBOutsideFrustum( batch.mins, batch.maxs, frustumPlanes ) )
-		{
-			culledCount++;
-			continue;
+			return;
 		}
 		// s_worldSurfaces is sorted by blend mode (RE_LoadWorldMap), so this
 		// switches at most a handful of times per frame in practice, not
@@ -3441,7 +3544,7 @@ void RE_RenderScene( const refdef_t *fd )
 		}
 		// This batch's push constants, rebuilt every time and only sent when
 		// they differ from the last push - consecutive batches usually match.
-		vkWorldPushConstants_t next = worldPush;
+		vkWorldPushConstants_t next = base;
 
 		// Texture matrix (see world.vert): a multi-stage pass composes its
 		// stage's tcMods for this frame; a single-pass batch has the
@@ -3451,7 +3554,7 @@ void RE_RenderScene( const refdef_t *fd )
 		uint32_t flags = batch.stageFlags;
 		if ( batch.stage )
 		{
-			VK_StageTexMatrix( *batch.stage, timeSeconds, nullptr, texMatrix );
+			VK_StageTexMatrix( *batch.stage, batchTime, nullptr, texMatrix );
 			if ( batch.stage->tcGenLightmap )
 			{
 				flags |= 8u;
@@ -3463,7 +3566,7 @@ void RE_RenderScene( const refdef_t *fd )
 		}
 		else
 		{
-			float ss = batch.scrollS * timeSeconds, st = batch.scrollT * timeSeconds;
+			float ss = batch.scrollS * batchTime, st = batch.scrollT * batchTime;
 			ss -= floorf( ss );
 			st -= floorf( st );
 			texMatrix[0] = batch.scaleS; texMatrix[1] = 0.0f; texMatrix[2] = ss;
@@ -3484,7 +3587,7 @@ void RE_RenderScene( const refdef_t *fd )
 		// tcMod turb: amplitude and `phase + time * frequency`
 		// (RB_CalcTurbulentTexCoords).
 		next.turb[0] = batch.turbAmplitude;
-		next.turb[1] = batch.turbPhase + batch.turbFrequency * timeSeconds;
+		next.turb[1] = batch.turbPhase + batch.turbFrequency * batchTime;
 
 		// Stage colour (WorldSurfaceBatch::stageFlags): constants, with
 		// rgbGen/alphaGen waves evaluated now and clamped to 0..1 like
@@ -3495,12 +3598,12 @@ void RE_RenderScene( const refdef_t *fd )
 			float color[4] = { batch.stageColor[0], batch.stageColor[1], batch.stageColor[2], batch.stageColor[3] };
 			if ( batch.rgbWave )
 			{
-				const float glow = VK_EvalStageWave( batch.rgbWaveParams, timeSeconds );
+				const float glow = VK_EvalStageWave( batch.rgbWaveParams, batchTime );
 				color[0] = color[1] = color[2] = glow;
 			}
 			if ( batch.alphaWave )
 			{
-				color[3] = VK_EvalStageWave( batch.alphaWaveParams, timeSeconds );
+				color[3] = VK_EvalStageWave( batch.alphaWaveParams, batchTime );
 			}
 			for ( int c = 0; c < 4; c++ )
 			{
@@ -3544,7 +3647,7 @@ void RE_RenderScene( const refdef_t *fd )
 		if ( !batch.animFrames.empty() )
 		{
 			const int numFrames = (int)batch.animFrames.size();
-			int frame = (int)floorf( timeSeconds * batch.animFreq ) % numFrames;
+			int frame = (int)floorf( batchTime * batch.animFreq ) % numFrames;
 			if ( frame < 0 )
 			{
 				frame += numFrames;
@@ -3570,12 +3673,109 @@ void RE_RenderScene( const refdef_t *fd )
 			vertexOffset = (int32_t)group.bufferBase - (int32_t)group.firstVertex;
 		}
 		vkCmdDrawIndexed( cmd, batch.indexCount, 1, batch.firstIndex, vertexOffset, 0 );
+	};
+
+	// Inline BSP models (doors, movers, fans, func_static, breakables),
+	// rd-vanilla's R_AddBrushModelSurfaces: the model's own surfaces, culled
+	// by its bounds moved into the world, drawn with the entity's transform.
+	// Opaque batches go in with the world's opaque ones, blended ones after
+	// the world's blended ones.
+	std::vector<const refEntity_t *> brushEntities;
+	VK_GetBrushEntities( brushEntities );
+	const vkWorldPushConstants_t viewPush = worldPush;
+	auto drawBrushEntities = [&]( bool blended )
+	{
+		for ( const refEntity_t *ent : brushEntities )
+		{
+			const int m = ent->hModel - VK_BRUSH_MODEL_HANDLE_BASE;
+			if ( m <= 0 || (size_t)m >= s_brushModels.size() || s_brushModels[m].batches.empty() )
+			{
+				continue;
+			}
+			const BrushSubmodel &bm = s_brushModels[m];
+			float wmins[3] = { 1e30f, 1e30f, 1e30f }, wmaxs[3] = { -1e30f, -1e30f, -1e30f };
+			for ( int corner = 0; corner < 8; corner++ )
+			{
+				const float local[3] = { ( corner & 1 ) ? bm.maxs[0] : bm.mins[0], ( corner & 2 ) ? bm.maxs[1] : bm.mins[1],
+					( corner & 4 ) ? bm.maxs[2] : bm.mins[2] };
+				for ( int k = 0; k < 3; k++ )
+				{
+					const float w = ent->origin[k] + local[0] * ent->axis[0][k] + local[1] * ent->axis[1][k] + local[2] * ent->axis[2][k];
+					wmins[k] = std::min( wmins[k], w );
+					wmaxs[k] = std::max( wmaxs[k], w );
+				}
+			}
+			if ( VK_AABBOutsideFrustum( wmins, wmaxs, frustumPlanes ) )
+			{
+				continue;
+			}
+			float model[16] = {};
+			model[0] = ent->axis[0][0]; model[4] = ent->axis[1][0]; model[8] = ent->axis[2][0]; model[12] = ent->origin[0];
+			model[1] = ent->axis[0][1]; model[5] = ent->axis[1][1]; model[9] = ent->axis[2][1]; model[13] = ent->origin[1];
+			model[2] = ent->axis[0][2]; model[6] = ent->axis[1][2]; model[10] = ent->axis[2][2]; model[14] = ent->origin[2];
+			model[15] = 1.0f;
+			vkWorldPushConstants_t base = viewPush;
+			VK_MultiplyMatrix( model, mvp, base.mvp );
+			// The camera in the model's frame (env maps, specular and fog
+			// distance are computed against camPos in world.vert).
+			const float d[3] = { fd->vieworg[0] - ent->origin[0], fd->vieworg[1] - ent->origin[1], fd->vieworg[2] - ent->origin[2] };
+			for ( int k = 0; k < 3; k++ )
+			{
+				base.camPos[k] = DotProduct( d, ent->axis[k] );
+			}
+			// rd-vanilla: shader time = refdef time - shaderTime (cgame sets
+			// it to freeze shader animation, EF_DISABLE_SHADER_ANIM).
+			const float entTime = timeSeconds - ent->shaderTime;
+			for ( uint32_t index : bm.batches )
+			{
+				const WorldSurfaceBatch &batch = s_worldSurfaces[index];
+				if ( ( batch.blendMode != BLEND_OPAQUE ) == blended )
+				{
+					drawBatch( batch, base, entTime );
+				}
+			}
+		}
+	};
+
+	bool spritesDrawn = false;
+	for ( const WorldSurfaceBatch &batch : s_worldSurfaces )
+	{
+		if ( !spritesDrawn && batch.blendMode != BLEND_OPAQUE )
+		{
+			if ( deformBufferBound )
+			{
+				const VkDeviceSize zero = 0;
+				vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
+				deformBufferBound = false;
+			}
+			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
+			drawBrushEntities( false );
+			spritesDrawn = true;
+		}
+		if ( batch.bmodel )
+		{
+			continue;
+		}
+		if ( VK_AABBOutsideFrustum( batch.mins, batch.maxs, frustumPlanes ) )
+		{
+			culledCount++;
+			continue;
+		}
+		drawBatch( batch, viewPush, timeSeconds );
 	}
 
 	if ( !spritesDrawn )
 	{
+		if ( deformBufferBound )
+		{
+			const VkDeviceSize zero = 0;
+			vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
+			deformBufferBound = false;
+		}
 		VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
+		drawBrushEntities( false );
 	}
+	drawBrushEntities( true );
 	if ( s_debugCullLogsRemaining > 0 )
 	{
 		s_debugCullLogsRemaining--;

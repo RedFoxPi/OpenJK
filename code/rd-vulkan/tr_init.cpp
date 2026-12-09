@@ -1099,14 +1099,15 @@ static void VK_CreateWorldPipeline( void )
 // use is small.
 static std::unordered_map<uint32_t, VkPipeline> s_worldStagePipelines;
 
-VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled )
+VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
+	bool polygonOffset )
 {
 	if ( !blend )
 	{
 		src = VK_BLEND_FACTOR_ONE;
 		dst = VK_BLEND_FACTOR_ZERO;
 	}
-	const uint32_t key = ( blend ? 1u : 0u ) | ( depthWrite ? 2u : 0u ) | ( culled ? 4u : 0u ) |
+	const uint32_t key = ( blend ? 1u : 0u ) | ( depthWrite ? 2u : 0u ) | ( culled ? 4u : 0u ) | ( polygonOffset ? 8u : 0u ) |
 		( (uint32_t)src << 8 ) | ( (uint32_t)dst << 16 );
 	auto it = s_worldStagePipelines.find( key );
 	if ( it != s_worldStagePipelines.end() )
@@ -1151,6 +1152,13 @@ VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFacto
 	raster.cullMode = culled ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE;
 	raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
 	raster.lineWidth = 1.0f;
+	if ( polygonOffset )
+	{
+		// rd-vanilla's r_offsetfactor / r_offsetunits defaults.
+		raster.depthBiasEnable = VK_TRUE;
+		raster.depthBiasSlopeFactor = -1.0f;
+		raster.depthBiasConstantFactor = -2.0f;
+	}
 
 	VkPipelineMultisampleStateCreateInfo multisample = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
 	multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -1623,6 +1631,15 @@ void RE_BeginRegistration( glconfig_t *config )
 // doesn't otherwise use for anything real (no other extension shows up in
 // practice) still get the harmless fake handle unchanged.
 qhandle_t RE_RegisterModel( const char *name ) {
+	// Inline BSP models, like rd-vanilla's R_LoadSubmodels "*N" model_t's.
+	// A name that looks inline but isn't one of the map's (e.g. misc_bsp's
+	// "*1-2" sub-instances) fails like vanilla's unknown model, which is
+	// also what ends cgame's registration loop for them.
+	if ( name && name[0] == '*' )
+	{
+		const int index = VK_BrushModelIndex( name );
+		return index > 0 ? VK_BRUSH_MODEL_HANDLE_BASE + index : 0;
+	}
 	if ( name && COM_CompareExtension( name, ".md3" ) )
 	{
 		int idx = VK_LoadMD3Model( name );
@@ -1816,7 +1833,7 @@ void R_LerpTag( orientation_t *tag, qhandle_t model, int startFrame, int endFram
 }
 void R_ModelBounds( qhandle_t model, vec3_t mins, vec3_t maxs )
 {
-	if ( VK_ModelBounds( model, mins, maxs ) )
+	if ( VK_ModelBounds( model, mins, maxs ) || VK_BrushModelBounds( model, mins, maxs ) )
 	{
 		return;
 	}
