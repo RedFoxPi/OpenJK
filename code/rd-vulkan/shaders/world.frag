@@ -58,21 +58,27 @@ void main() {
     // (camPos.w is a texture-matrix term now - see world.vert.)
     vec3 shaded = diffuse.rgb * lightmap.rgb * fragColor.rgb;
 
-    // World fog (see VK_LoadWorldFog, tr_world.cpp) - a simplified linear
-    // distance ramp toward this batch's own assigned fog's colour (global
-    // or local, see WorldSurfaceBatch::fogIndex), see world.vert for why
-    // this isn't rd-vanilla's exact falloff curve. fogColor.a == 0 means
-    // this batch isn't in any fog volume (or this is the sky draw, which
-    // always passes 0 - see RE_RenderScene) - skip the mix entirely rather
-    // than mixing by a meaningless factor of 0. fogStart.x shifts where the
-    // ramp begins away from the camera (0 in the common case - see
-    // VK_ComputeRangedFogStart, tr_world.cpp); guard the divide since a
-    // pathological fogStart.x >= fogColor.a would otherwise divide by a
-    // non-positive span (CPU side already clamps this, this is just
-    // defense in depth against a mismatched push).
-    if (pc.fogColor.a > 0.0) {
-        float span = max(pc.fogColor.a - pc.fogStart.x, 1.0);
-        float fogFactor = clamp((fragFogDist - pc.fogStart.x) / span, 0.0, 1.0);
+    // Fog (VK_FogPushDistance, tr_world.cpp), rd-vanilla's curves by
+    // fragFogDist = eye-plane depth. fogColor.a = 0: no fog.
+    //  > 0, the global fog with rd-vanilla's default r_drawfog 2: GL_EXP2
+    //    hardware fog, density sqrt(-ln(1/255)) / depthForOpaque
+    //    (RB_IterateStagesGeneric), or GL_LINEAR from fogStart.x when the
+    //    ranged (sniper scope) fog is on.
+    //  < 0, a fog volume (opaque distance -fogColor.a): the fog pass's
+    //    texture curve, R_FogFactor's fogTable = sqrt( depth / opaque )
+    //    with the eye inside the volume.
+    if (pc.fogColor.a != 0.0) {
+        float opaque = abs(pc.fogColor.a);
+        float fogFactor;
+        if (pc.fogColor.a < 0.0) {
+            fogFactor = sqrt(clamp(fragFogDist / opaque, 0.0, 1.0));
+        } else if (pc.fogStart.x > 0.0) {
+            float span = max(opaque - pc.fogStart.x, 1.0);
+            fogFactor = clamp((fragFogDist - pc.fogStart.x) / span, 0.0, 1.0);
+        } else {
+            float k = 2.35393 * fragFogDist / opaque; // sqrt(-ln(1/255))
+            fogFactor = 1.0 - exp(-k * k);
+        }
         shaded = mix(shaded, pc.fogColor.rgb, fogFactor);
     }
 

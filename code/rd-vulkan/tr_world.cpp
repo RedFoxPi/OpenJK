@@ -1039,6 +1039,13 @@ void VK_SetRangedFog( float dist )
 // global fog AND ranged fog is active, exact port of the fStart half of
 // rd-vanilla's real RB_IterateStagesGeneric (tr_shade.cpp) - see
 // s_rangedFog's own comment for the full picture and why it's unverified.
+// fogColor.a for a fog: its opaque distance, negative for a fog volume
+// rather than the global fog (they use different curves, world.frag).
+static float VK_FogPushDistance( int fogIndex, float opaqueDist )
+{
+	return fogIndex == s_globalFogIndex ? opaqueDist : -opaqueDist;
+}
+
 static float VK_ComputeRangedFogStart( int fogIndex, float opaqueDist )
 {
 	if ( fogIndex != s_globalFogIndex || s_rangedFog == 0.0f )
@@ -1729,7 +1736,7 @@ static void VK_DrawWorldSurfaceSprites( VkCommandBuffer cmd, const refdef_t *fd,
 			push.fogColor[0] = fog.color[0];
 			push.fogColor[1] = fog.color[1];
 			push.fogColor[2] = fog.color[2];
-			push.fogColor[3] = fog.opaqueDist;
+			push.fogColor[3] = VK_FogPushDistance( group.fogIndex, fog.opaqueDist );
 			push.fogStart[0] = VK_ComputeRangedFogStart( group.fogIndex, fog.opaqueDist );
 		}
 		else
@@ -3627,7 +3634,7 @@ void RE_RenderScene( const refdef_t *fd )
 				const float v = batch.fogOverride == 2 ? 1.0f : 0.0f;
 				next.fogColor[0] = next.fogColor[1] = next.fogColor[2] = v;
 			}
-			next.fogColor[3] = fog.opaqueDist;
+			next.fogColor[3] = VK_FogPushDistance( batch.fogIndex, fog.opaqueDist );
 			next.fogStart[0] = VK_ComputeRangedFogStart( batch.fogIndex, fog.opaqueDist );
 		}
 		else
@@ -3853,17 +3860,10 @@ void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPus
 		fd->vieworg[1] - ent.origin[1],
 		fd->vieworg[2] - ent.origin[2],
 	};
-	float scale = 0.0f;
 	for ( int i = 0; i < 3; i++ )
 	{
 		float len2 = DotProduct( ent.axis[i], ent.axis[i] );
 		push.camPos[i] = ( len2 > 0.0f ) ? DotProduct( delta, ent.axis[i] ) / len2 : 0.0f;
-		scale += sqrtf( len2 );
-	}
-	scale /= 3.0f;
-	if ( scale <= 0.0f )
-	{
-		scale = 1.0f;
 	}
 
 	push.fogColor[0] = push.fogColor[1] = push.fogColor[2] = push.fogColor[3] = 0.0f;
@@ -3880,8 +3880,10 @@ void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPus
 	push.fogColor[0] = fog.color[0];
 	push.fogColor[1] = fog.color[1];
 	push.fogColor[2] = fog.color[2];
-	push.fogColor[3] = fog.opaqueDist / scale;
-	push.fogStart[0] = VK_ComputeRangedFogStart( s_globalFogIndex, fog.opaqueDist ) / scale;
+	// World units: the fog distance is clip w (world.vert), which the
+	// entity's scale doesn't change.
+	push.fogColor[3] = fog.opaqueDist;
+	push.fogStart[0] = VK_ComputeRangedFogStart( s_globalFogIndex, fog.opaqueDist );
 }
 
 // Decodes a light grid / MD3 lat-long byte pair the way rd-vanilla does

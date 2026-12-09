@@ -139,13 +139,10 @@ void main() {
         // in directedPacked's otherwise unused alpha byte.
         fragColor = vec4( lit, unpackUnorm4x8( pc.directedPacked ).a );
     }
-    // World-space Euclidean camera distance - a simplified stand-in for
-    // rd-vanilla's real fog (tr_shade_calc.cpp RB_CalcFogTexCoords, a
-    // dot-product "depth along the fog plane's normal" measure fed through
-    // a precomputed gradient texture, not a plain distance ramp). Same
-    // "simplify the algorithm, keep the visual intent" tradeoff as the flat
-    // skybox box and fixed-subdivision patches elsewhere in this renderer -
-    // near is clear, saturating to fully fog-coloured at fogColor.a units,
-    // just via a linear ramp instead of Quake3's actual falloff curve.
-    fragFogDist = distance(inPos, pc.camPos.xyz);
+    // Eye-plane depth, as rd-vanilla measures fog: GL hardware fog's
+    // default distance mode (|z_eye|) for the global fog, and the view-axis
+    // dot product of RB_CalcFogTexCoords for fog volumes. Clip w is -z_eye
+    // for a perspective projection, in world units even for scaled
+    // entities, since mvp includes the model matrix.
+    fragFogDist = gl_Position.w;
 }

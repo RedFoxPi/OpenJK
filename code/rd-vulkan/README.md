@@ -4807,8 +4807,8 @@ screenshot timing, not projection or camera input.
   geometry" below.)
 - (Saber hilts and other held weapons are drawn in the hand now, and item
   pickups on the ground show up - see "Held weapons and item pickups".)
-- hoth2's ice cave (around -5300, 10400) is much brighter than vanilla,
-  where the ground there is dark grey.
+- (hoth2's over-bright ice cave and the fog falloff are fixed - see "Fog
+  curves and constant colours on models".)
 - `r_overBrightBits` (the hardware-gamma half of overbright) isn't
   implemented, so this renderer never brightens beyond vanilla's default
   look.
@@ -5235,6 +5235,49 @@ It's still there after a vid_restart. hoth2's medpack, small shield and
 tripmine pickups render in the same places and shapes as vanilla's. The
 suite scenes are unchanged, and a multi-map session with vid_restart runs
 clean.
+
+## Fog curves and constant colours on models
+
+hoth2's ice cave (around -5300, 10400) was far brighter than vanilla,
+which shows a dark grey floor fading into thick fog. There were two
+causes.
+
+**`rgbGen const` on models.** The cave isn't BSP geometry: a BSP scan
+found no surfaces there. It's `misc_model_static` MD3 props
+(`cave1_b.md3`, rock spikes) whose shader `textures/hoth/snow_01_b` has a
+single stage with `rgbGen const ( 0.435 0.435 0.435 )`. Model surfaces
+only got explicit stage passes for multi-stage shaders, so this one took
+the implicit lit path at full brightness. `VK_BuildModelSurfacePasses`
+now builds stage passes for a single stage too when its `rgbGen` or
+`alphaGen` is `const` or `wave`.
+
+**The fog curve.** The shader used one linear ramp over radial distance
+for every fog. rd-vanilla (SP default `r_drawfog 2`) actually uses:
+
+- The global fog: GL hardware fog in `GL_EXP2` mode, density
+  `sqrt(-ln(1/255)) / depthForOpaque` (`RB_IterateStagesGeneric`), so
+  `1 - exp(-(2.354 d / opaque)^2)`. At half the opaque distance that's
+  0.75 fog rather than 0.5. The ranged (sniper scope) fog is `GL_LINEAR`,
+  which is kept.
+- Fog volumes: the fog pass's texture, whose curve (`R_FogFactor`,
+  `fogTable`) is `sqrt(d / opaque)` with the eye inside the volume.
+- In both, `d` is eye-plane depth (GL's default fog distance mode,
+  `RB_CalcFogTexCoords`'s view-axis dot product), not radial distance.
+
+world.vert now passes clip `w` as the fog distance. That is exactly the
+eye-plane depth for a perspective projection, in world units even for
+scaled entities, so the per-entity rescaling went away. world.frag picks
+the curve from the sign of `fogColor.a`: positive for the global fog,
+negative for a volume (`VK_FogPushDistance`). One approximation remains:
+seen from outside a fog volume, vanilla cuts the fog at the volume's
+plane, while here the inside curve is used.
+
+**Verified**: the cave scene's median brightness ratio went from 1.08 to
+0.98 against vanilla, with the floor, pickups and fog density matching.
+Suite medians: hoth2 1.10 → 1.000 (the distant mountains now vanish into
+the fog as in vanilla), vjun1 1.08 → 1.02, the others unchanged (menu
+1.01, academy1 1.005, yavin1 1.00). A multi-map session with vid_restart
+runs clean.
 
 ## What's actually implemented
 

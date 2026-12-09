@@ -971,6 +971,28 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 	}
 }
 
+// Stage passes for a model surface's shader: every multi-stage shader, and
+// a single-stage one whose colour isn't the implicit lit/identity one -
+// `rgbGen const` / `wave` or `alphaGen const` / `wave`. hoth2's cave props
+// (cave1_b.md3, textures/hoth/snow_01_b: `rgbGen const ( 0.435 ... )`)
+// were drawn lit at full brightness instead of vanilla's dark grey.
+static void VK_BuildModelSurfacePasses( const char *shaderName, std::vector<ModelStagePass> &passes )
+{
+	size_t minPasses = 2;
+	if ( const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( shaderName ) )
+	{
+		for ( const vkShaderStage_t &st : *stages )
+		{
+			if ( !st.unsupported && ( st.rgbGen == STAGECOLOR_CONST || st.rgbGen == STAGECOLOR_WAVE ||
+				st.alphaGen == STAGECOLOR_CONST || st.alphaGen == STAGECOLOR_WAVE ) )
+			{
+				minPasses = 1;
+			}
+		}
+	}
+	VK_BuildModelStagePasses( shaderName, passes, minPasses );
+}
+
 int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 {
 	std::string cacheKey = std::string( fileName ) + "#" + std::to_string( skinHandle );
@@ -1150,7 +1172,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 			// (GhoulSurfaceDraw::stagePasses) - and makes the surface
 			// drawable even when no single image resolved above.
 			std::vector<ModelStagePass> stagePasses;
-			VK_BuildModelStagePasses( shaderName->c_str(), stagePasses );
+			VK_BuildModelSurfacePasses( shaderName->c_str(), stagePasses );
 			if ( img || !stagePasses.empty() )
 			{
 				const mdxmVertex_t *verts = (const mdxmVertex_t *)( (const byte *)surf + surf->ofsVerts );
@@ -1416,7 +1438,7 @@ int VK_LoadMD3Model( const char *fileName )
 				}
 			}
 			std::vector<ModelStagePass> stagePasses;
-			VK_BuildModelStagePasses( shaders[0].name, stagePasses );
+			VK_BuildModelSurfacePasses( shaders[0].name, stagePasses );
 			if ( img || !stagePasses.empty() )
 			{
 				const md3St_t *st = (const md3St_t *)( (const byte *)surf + surf->ofsSt );
