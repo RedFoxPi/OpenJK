@@ -24,6 +24,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include <SDL.h>
 #include <SDL_vulkan.h>
 #include <vector>
+#include <chrono>
 
 // ============================================================================
 // 2D draw path - the only thing this first pass of rd-vulkan actually draws.
@@ -137,6 +138,58 @@ void RE_StretchPic( float x, float y, float w, float h, float s1, float t1, floa
 	VK_DrawQuad( x, y, s1, t1, x + w, y, s2, t1, x + w, y + h, s2, t2, x, y + h, s1, t2, hShader );
 }
 
+// r_frameStats N: every N frames, print the average wall time per frame
+// and where the renderer's share of it went - waiting for the frame's
+// fence in RE_BeginFrame, recording (BeginFrame to EndFrame: the scene and
+// 2D draws, CPU skinning, deforms, ...) and RE_EndFrame (submit, present,
+// queue idle). The rest of the frame is the engine (game, client, sound).
+static struct
+{
+	std::chrono::steady_clock::time_point frameStart, recordStart, lastPrint;
+	double fenceUs = 0.0, recordUs = 0.0, endUs = 0.0;
+	int frames = 0;
+	bool started = false;
+} s_frameStats;
+
+static double VK_ElapsedUs( std::chrono::steady_clock::time_point since )
+{
+	return std::chrono::duration<double, std::micro>( std::chrono::steady_clock::now() - since ).count();
+}
+
+static void VK_FrameStatsBegin( void )
+{
+	static cvar_t *r_frameStats = ri.Cvar_Get( "r_frameStats", "0", 0 );
+	if ( r_frameStats->integer <= 0 )
+	{
+		s_frameStats.started = false;
+		return;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if ( !s_frameStats.started )
+	{
+		s_frameStats = {};
+		s_frameStats.lastPrint = now;
+		s_frameStats.started = true;
+		vk.statsWorldBatches = vk.statsWorldDraws = 0;
+	}
+	else if ( s_frameStats.frames >= r_frameStats->integer )
+	{
+		const double n = s_frameStats.frames;
+		const double totalUs = std::chrono::duration<double, std::micro>( now - s_frameStats.lastPrint ).count();
+		ri.Printf( PRINT_ALL, "rd-vulkan: %d frames: %.2f ms/frame (fence wait %.2f, recording %.2f, submit/present %.2f, rest %.2f), "
+			"world: %.0f batches in %.0f draws/frame\n",
+			s_frameStats.frames, totalUs / n / 1000.0, s_frameStats.fenceUs / n / 1000.0, s_frameStats.recordUs / n / 1000.0,
+			s_frameStats.endUs / n / 1000.0,
+			( totalUs - s_frameStats.fenceUs - s_frameStats.recordUs - s_frameStats.endUs ) / n / 1000.0,
+			vk.statsWorldBatches / n, vk.statsWorldDraws / n );
+		s_frameStats.fenceUs = s_frameStats.recordUs = s_frameStats.endUs = 0.0;
+		vk.statsWorldBatches = vk.statsWorldDraws = 0;
+		s_frameStats.frames = 0;
+		s_frameStats.lastPrint = now;
+	}
+	s_frameStats.frameStart = now;
+}
+
 void RE_BeginFrame( stereoFrame_t stereoFrame )
 {
 	(void)stereoFrame;
@@ -155,9 +208,18 @@ void RE_BeginFrame( stereoFrame_t stereoFrame )
 		RE_EndFrame( nullptr, nullptr );
 	}
 	vk.frameSequence++;
+	VK_FrameStatsBegin();
 
 	vkFrame_t &frame = vk.frames[vk.currentFrame];
 	vkWaitForFences( vk.device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX );
+	// The GPU is done with this frame slot's streaming buffers now.
+	VK_SelectFrameStreamBuffers( vk.currentFrame );
+	VK_SelectFrameDeformBuffer( vk.currentFrame );
+	if ( s_frameStats.started )
+	{
+		s_frameStats.fenceUs += VK_ElapsedUs( s_frameStats.frameStart );
+		s_frameStats.recordStart = std::chrono::steady_clock::now();
+	}
 
 	// Proactive resize check - the common real-world case (a window drag-
 	// resize) reaches here before vkAcquireNextImageKHR ever has a chance
@@ -240,6 +302,12 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 		return;
 	}
 
+	const auto endStart = std::chrono::steady_clock::now();
+	if ( s_frameStats.started )
+	{
+		s_frameStats.recordUs += std::chrono::duration<double, std::micro>( endStart - s_frameStats.recordStart ).count();
+	}
+
 	vkFrame_t &frame = vk.frames[vk.currentFrame];
 	VkImage swapImage = vk.swapchainImages[vk.currentSwapchainImage];
 
@@ -289,11 +357,18 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 	}
 
 	// The readback copy above needs to finish before its memory is read back on the CPU.
-	vkQueueWaitIdle( vk.graphicsQueue );
+	// No vkQueueWaitIdle here: the next frame is recorded while the GPU
+	// renders this one (VK_FRAMES_IN_FLIGHT; RE_BeginFrame waits on that
+	// frame slot's fence). Waiting here serialized CPU and GPU every frame.
 
 	vk.frameActive = false;
 	vk.activeCommandBuffer = VK_NULL_HANDLE;
 	vk.currentFrame = ( vk.currentFrame + 1 ) % VK_FRAMES_IN_FLIGHT;
+	if ( s_frameStats.started )
+	{
+		s_frameStats.endUs += VK_ElapsedUs( endStart );
+		s_frameStats.frames++;
+	}
 }
 
 // ============================================================================
@@ -379,9 +454,10 @@ void VK_CopySwapchainImageToReadback( VkCommandBuffer cmd, VkImage swapImage )
 	toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	toDst.image = s_readbackImage;
 	toDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-	toDst.srcAccessMask = 0;
+	// After the previous frame's copy into the same image (frames overlap).
+	toDst.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		0, 0, nullptr, 0, nullptr, 1, &toDst );
 
 	VkImageCopy region = {};
@@ -427,6 +503,8 @@ static void R_ScreenshotFilename( char *buf, int bufSize, const char *ext )
 
 void R_ScreenShotPNG_f( void )
 {
+	// The last submitted frame's copy may still be in flight.
+	vkQueueWaitIdle( vk.graphicsQueue );
 	if ( !s_readbackMapped )
 	{
 		Com_Printf( "ScreenShot: no frame has been rendered yet\n" );
@@ -471,6 +549,7 @@ void R_ScreenShotPNG_f( void )
 
 void RE_GetScreenShot( byte *buffer, int w, int h )
 {
+	vkQueueWaitIdle( vk.graphicsQueue );
 	if ( !s_readbackMapped || w <= 0 || h <= 0 )
 	{
 		return;

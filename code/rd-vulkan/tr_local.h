@@ -311,6 +311,15 @@ typedef struct
 	VkPipeline uiPipelineAdditive = VK_NULL_HANDLE;	// BLEND_ADDITIVE
 	VkPipeline uiPipelineOpaque = VK_NULL_HANDLE;		// BLEND_OPAQUE
 	VkSampler uiSampler = VK_NULL_HANDLE;
+	// Streaming vertex buffers the CPU rewrites every frame (UI quads, scene
+	// polys, weather, surface sprites, flares) have one copy per frame in
+	// flight: frame N+1 is recorded while the GPU may still read frame N's.
+	// RE_BeginFrame points the plain fields below (uiVertexBuffer, ...) at
+	// the current frame's copy after waiting for that frame's fence, so the
+	// drawing code keeps using vk.uiVertexBuffer etc. unchanged.
+	struct vkStreamBuffer { VkBuffer buffer = VK_NULL_HANDLE; VkDeviceMemory memory = VK_NULL_HANDLE; void *mapped = nullptr; };
+	vkStreamBuffer uiStream[VK_FRAMES_IN_FLIGHT], polyStream[VK_FRAMES_IN_FLIGHT], weatherStream[VK_FRAMES_IN_FLIGHT],
+		spriteStream[VK_FRAMES_IN_FLIGHT], flareStream[VK_FRAMES_IN_FLIGHT];
 	VkBuffer uiVertexBuffer = VK_NULL_HANDLE;
 	VkDeviceMemory uiVertexBufferMemory = VK_NULL_HANDLE;
 	void *uiVertexBufferMapped = nullptr;
@@ -385,6 +394,10 @@ typedef struct
 	// Incremented by every RE_BeginFrame - lets per-frame work (advancing a
 	// shader video, VK_RunShaderVideo) run once per frame.
 	uint32_t frameSequence = 0;
+	// Per-frame counters for r_frameStats (tr_cmds.cpp): world batches that
+	// passed culling, and the vkCmdDrawIndexed calls they took.
+	uint32_t statsWorldBatches = 0;
+	uint32_t statsWorldDraws = 0;
 	VkShaderModule worldVertModule = VK_NULL_HANDLE;
 	VkShaderModule worldFragModule = VK_NULL_HANDLE;
 	VkSampler worldSampler = VK_NULL_HANDLE;
@@ -495,6 +508,10 @@ extern vkGlobals_t vk;
 
 // tr_init.cpp
 void VK_Shutdown( qboolean destroyWindow, qboolean restarting = qfalse );
+// Points vk.uiVertexBuffer etc. at frame `frame`'s streaming copies (tr_init.cpp).
+void VK_SelectFrameStreamBuffers( int frame );
+// The deform vertex copy for the current frame in flight (tr_world.cpp).
+void VK_SelectFrameDeformBuffer( int frame );
 VkShaderModule VK_CreateShaderModule( const uint32_t *code, size_t codeSize );
 void VK_Check( VkResult r, const char *what );
 void VK_CreateBuffer( VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,

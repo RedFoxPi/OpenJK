@@ -134,7 +134,10 @@ struct GhoulSkinVertex
 // once - see VulkanGhoul2Model::vertexBuffer's comment for why a model
 // needs more than one. Chosen generously for "a handful of the same NPC
 // visible at once" test scenes, not derived from any hard engine limit.
-static const uint32_t GHOUL2_SKIN_SLOTS_PER_MODEL = 8;
+// Instances per model per frame; each frame in flight has its own slots,
+// since the GPU may still read the previous frame's.
+static const uint32_t GHOUL2_SKIN_SLOTS_PER_FRAME = 8;
+static const uint32_t GHOUL2_SKIN_SLOTS_PER_MODEL = GHOUL2_SKIN_SLOTS_PER_FRAME * VK_FRAMES_IN_FLIGHT;
 
 struct VulkanGhoul2Model
 {
@@ -4731,8 +4734,8 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			// current track for whichever body region controls it, not
 			// shared with any other entity using the same cached model, and
 			// not flattened onto one whole-skeleton frame either.
-			uint32_t skinSlot = model.nextSkinSlot;
-			model.nextSkinSlot = ( model.nextSkinSlot + 1 ) % GHOUL2_SKIN_SLOTS_PER_MODEL;
+			uint32_t skinSlot = vk.currentFrame * GHOUL2_SKIN_SLOTS_PER_FRAME + model.nextSkinSlot;
+			model.nextSkinSlot = ( model.nextSkinSlot + 1 ) % GHOUL2_SKIN_SLOTS_PER_FRAME;
 
 			// Model-to-model attachment (G2API_AttachG2Model, tr_init.cpp):
 			// mModelBoltLink, when set, replaces this sub-model's normal

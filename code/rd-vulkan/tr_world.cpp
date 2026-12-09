@@ -221,6 +221,10 @@ struct WorldSurfaceBatch
 	// Inline model batches aren't drawn by the world pass but per entity
 	// (VK_DrawBrushEntities), in the entity's frame.
 	int bmodel = 0;
+	// Surfaces whose batches all draw with identical state share a state
+	// group, laid out contiguously in the index buffer so their draws merge
+	// (RE_LoadWorldMap, drawBatch in RE_RenderScene).
+	int stateGroup = 0;
 	// The shader has `surfaceparm forcesight`: drawn only while the view
 	// has force sight on (rd-vanilla's R_AddDrawSurf check), e.g. t3_rift's
 	// glowing wall symbols.
@@ -262,9 +266,21 @@ struct WorldDeformGroup
 	int bmodel = 0;						// inline model (its bounds are in model space)
 };
 static std::vector<WorldDeformGroup> s_deformGroups;
+// One copy per frame in flight (VK_SelectFrameDeformBuffer); the plain
+// variables name the current frame's.
+static VkBuffer s_deformVertexBuffers[VK_FRAMES_IN_FLIGHT];
+static VkDeviceMemory s_deformVertexBufferMemories[VK_FRAMES_IN_FLIGHT];
+static WorldVertex *s_deformVertexBufferMappeds[VK_FRAMES_IN_FLIGHT];
 static VkBuffer s_deformVertexBuffer = VK_NULL_HANDLE;
 static VkDeviceMemory s_deformVertexBufferMemory = VK_NULL_HANDLE;
 static WorldVertex *s_deformVertexBufferMapped = nullptr;
+
+void VK_SelectFrameDeformBuffer( int frame )
+{
+	s_deformVertexBuffer = s_deformVertexBuffers[frame];
+	s_deformVertexBufferMemory = s_deformVertexBufferMemories[frame];
+	s_deformVertexBufferMapped = s_deformVertexBufferMappeds[frame];
+}
 extern void VK_CreateBuffer( VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
 	VkBuffer *buffer, VkDeviceMemory *memory );
 
@@ -447,6 +463,12 @@ static void VK_DestroyWorldImage( image_t *img )
 
 void VK_ShutdownWorld( void )
 {
+	// Frames overlap (no per-frame queue idle): the last submitted frame may
+	// still be reading everything destroyed below.
+	if ( vk.device )
+	{
+		vkDeviceWaitIdle( vk.device );
+	}
 	if ( s_worldVertexBuffer ) { vkDestroyBuffer( vk.device, s_worldVertexBuffer, nullptr ); s_worldVertexBuffer = VK_NULL_HANDLE; }
 	if ( s_worldVertexBufferMemory ) { vkFreeMemory( vk.device, s_worldVertexBufferMemory, nullptr ); s_worldVertexBufferMemory = VK_NULL_HANDLE; }
 	if ( s_worldIndexBuffer ) { vkDestroyBuffer( vk.device, s_worldIndexBuffer, nullptr ); s_worldIndexBuffer = VK_NULL_HANDLE; }
@@ -493,12 +515,17 @@ void VK_ShutdownWorld( void )
 	s_stageDescriptorSets.clear();
 	s_spriteGroups.clear();
 	s_deformGroups.clear();
-	if ( s_deformVertexBufferMemory )
+	for ( int i = 0; i < VK_FRAMES_IN_FLIGHT; i++ )
 	{
-		vkDeviceWaitIdle( vk.device );
-		vkUnmapMemory( vk.device, s_deformVertexBufferMemory );
-		vkDestroyBuffer( vk.device, s_deformVertexBuffer, nullptr );
-		vkFreeMemory( vk.device, s_deformVertexBufferMemory, nullptr );
+		if ( s_deformVertexBufferMemories[i] )
+		{
+			vkUnmapMemory( vk.device, s_deformVertexBufferMemories[i] );
+			vkDestroyBuffer( vk.device, s_deformVertexBuffers[i], nullptr );
+			vkFreeMemory( vk.device, s_deformVertexBufferMemories[i], nullptr );
+		}
+		s_deformVertexBuffers[i] = VK_NULL_HANDLE;
+		s_deformVertexBufferMemories[i] = VK_NULL_HANDLE;
+		s_deformVertexBufferMappeds[i] = nullptr;
 	}
 	s_deformVertexBuffer = VK_NULL_HANDLE;
 	s_deformVertexBufferMemory = VK_NULL_HANDLE;
@@ -2198,6 +2225,94 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 	}
 }
 
+// Groups surfaces (all batches of one surface share groupId and its index
+// range) whose batches draw with identical state - every field the draw
+// reads - and rewrites the index buffer so each group's ranges are
+// contiguous, in their original order. Batches get their group's number as
+// stateGroup and their new firstIndex. Indices no batch references (they
+// were only used at load, by surface sprites) are dropped.
+static void VK_GroupWorldSurfacesByState( std::vector<uint32_t> &indexes )
+{
+	struct BatchStateKey
+	{
+		VkPipeline pipeline;
+		VkDescriptorSet descriptorSet, firstAnimFrame;
+		const vkShaderStage_t *stage;
+		size_t animFrameCount;
+		float animFreq, scrollS, scrollT, scaleS, scaleT, turb[3], stageColor[4];
+		uint32_t stageFlags;
+		int blendMode, alphaFunc, fogIndex, fogOverride, deformGroup, bmodel, stageIndex;
+		uint8_t vertexLit, envMap, depthWrite, twoSided, rgbWave, alphaWave, forceSight, pad;
+	};
+	std::vector<int> groupOrder;							// groupIds in first-appearance order
+	std::unordered_map<int, std::string> groupKeys;
+	for ( const WorldSurfaceBatch &b : s_worldSurfaces )
+	{
+		BatchStateKey k;
+		memset( &k, 0, sizeof( k ) );						// padding bytes are part of the key
+		k.pipeline = b.pipeline;
+		k.descriptorSet = b.descriptorSet;
+		k.firstAnimFrame = b.animFrames.empty() ? VK_NULL_HANDLE : b.animFrames[0];
+		k.stage = b.stage;
+		k.animFrameCount = b.animFrames.size();
+		k.animFreq = b.animFreq;
+		k.scrollS = b.scrollS; k.scrollT = b.scrollT; k.scaleS = b.scaleS; k.scaleT = b.scaleT;
+		k.turb[0] = b.turbAmplitude; k.turb[1] = b.turbPhase; k.turb[2] = b.turbFrequency;
+		memcpy( k.stageColor, b.stageColor, sizeof( k.stageColor ) );
+		k.stageFlags = b.stageFlags;
+		k.blendMode = b.blendMode; k.alphaFunc = b.alphaFunc; k.fogIndex = b.fogIndex; k.fogOverride = b.fogOverride;
+		// A deformed surface draws from its own vertex copy: never merged.
+		k.deformGroup = b.deformGroup >= 0 ? b.groupId : -1;
+		k.bmodel = b.bmodel; k.stageIndex = b.stageIndex;
+		k.vertexLit = b.vertexLit; k.envMap = b.envMap; k.depthWrite = b.depthWrite; k.twoSided = b.twoSided;
+		k.rgbWave = b.rgbWave; k.alphaWave = b.alphaWave; k.forceSight = b.forceSight;
+		auto it = groupKeys.find( b.groupId );
+		if ( it == groupKeys.end() )
+		{
+			groupOrder.push_back( b.groupId );
+			it = groupKeys.emplace( b.groupId, std::string() ).first;
+		}
+		it->second.append( (const char *)&k, sizeof( k ) );
+	}
+
+	// Batches of a surface are consecutive and in stage order here (they
+	// were appended together), so each surface's key is its stages' keys in
+	// order.
+	std::unordered_map<std::string, int> keyGroup;
+	std::unordered_map<int, int> surfaceGroup;
+	for ( int groupId : groupOrder )
+	{
+		auto inserted = keyGroup.emplace( groupKeys[groupId], (int)keyGroup.size() );
+		surfaceGroup[groupId] = inserted.first->second;
+	}
+
+	std::unordered_map<int, std::pair<uint32_t, uint32_t>> surfaceRange;	// groupId -> old first, count
+	for ( const WorldSurfaceBatch &b : s_worldSurfaces )
+	{
+		surfaceRange.emplace( b.groupId, std::make_pair( b.firstIndex, b.indexCount ) );
+	}
+	std::vector<int> sortedSurfaces = groupOrder;
+	std::stable_sort( sortedSurfaces.begin(), sortedSurfaces.end(),
+		[&]( int a, int b ) { return surfaceGroup[a] < surfaceGroup[b]; } );
+
+	std::vector<uint32_t> regrouped;
+	regrouped.reserve( indexes.size() );
+	std::unordered_map<int, uint32_t> newFirst;
+	for ( int groupId : sortedSurfaces )
+	{
+		const auto &range = surfaceRange[groupId];
+		newFirst[groupId] = (uint32_t)regrouped.size();
+		regrouped.insert( regrouped.end(), indexes.begin() + range.first, indexes.begin() + range.first + range.second );
+	}
+	for ( WorldSurfaceBatch &b : s_worldSurfaces )
+	{
+		b.firstIndex = newFirst[b.groupId];
+		b.stateGroup = surfaceGroup[b.groupId];
+	}
+	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: %d surfaces in %d draw-state groups\n", (int)groupOrder.size(), (int)keyGroup.size() );
+	indexes.swap( regrouped );
+}
+
 void RE_LoadWorldMap( const char *name )
 {
 	VK_ShutdownWorld();
@@ -2751,7 +2866,9 @@ void RE_LoadWorldMap( const char *name )
 		}
 		else
 		{
-			VkDescriptorSet descriptorSet = VK_BuildWorldDescriptorSet( vk.worldDescriptorPool, img, lightmap,
+			// Shared per (image, lightmap, clamp), like the stage passes', so
+			// same-state surfaces can merge into one draw (drawBatch).
+			VkDescriptorSet descriptorSet = VK_GetStageDescriptorSet( img, lightmap,
 				VK_GetShaderClampMap( shaders[surf.shaderNum].shader ) );
 			// See WorldSurfaceBatch::turbAmplitude's own comment - 0,0,0 (no
 			// lookup hit) is exactly correct for the vast majority of shaders
@@ -2809,6 +2926,8 @@ void RE_LoadWorldMap( const char *name )
 	// safe: each batch's firstIndex/indexCount are offsets into the shared
 	// vertex/index buffers uploaded below, independent of this vector's own
 	// order.
+	VK_GroupWorldSurfacesByState( cpuIndexes );
+
 	std::stable_sort( s_worldSurfaces.begin(), s_worldSurfaces.end(),
 		[]( const WorldSurfaceBatch &a, const WorldSurfaceBatch &b )
 		{
@@ -2834,11 +2953,18 @@ void RE_LoadWorldMap( const char *name )
 			// Then surface order, and a multi-stage surface's passes in
 			// stage order (WorldSurfaceBatch::groupId/stageIndex) - its
 			// passes share every key above, so they stay together.
-			if ( a.groupId != b.groupId )
+			// State group, then stage, then index position: a shader's
+			// surfaces are drawn stage by stage, like rd-vanilla's tess
+			// batches, and consecutive ones merge into one draw.
+			if ( a.stateGroup != b.stateGroup )
 			{
-				return a.groupId < b.groupId;
+				return a.stateGroup < b.stateGroup;
 			}
-			return a.stageIndex < b.stageIndex;
+			if ( a.stageIndex != b.stageIndex )
+			{
+				return a.stageIndex < b.stageIndex;
+			}
+			return a.firstIndex < b.firstIndex;
 		} );
 
 	int numInlineBatches = 0;
@@ -2863,14 +2989,18 @@ void RE_LoadWorldMap( const char *name )
 		}
 		if ( total )
 		{
-			VK_CreateBuffer( (VkDeviceSize)total * sizeof( WorldVertex ), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-				&s_deformVertexBuffer, &s_deformVertexBufferMemory );
-			vkMapMemory( vk.device, s_deformVertexBufferMemory, 0, VK_WHOLE_SIZE, 0, (void **)&s_deformVertexBufferMapped );
-			for ( const WorldDeformGroup &group : s_deformGroups )
+			for ( int i = 0; i < VK_FRAMES_IN_FLIGHT; i++ )
 			{
-				memcpy( s_deformVertexBufferMapped + group.bufferBase, group.base.data(), group.base.size() * sizeof( WorldVertex ) );
+				VK_CreateBuffer( (VkDeviceSize)total * sizeof( WorldVertex ), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+					&s_deformVertexBuffers[i], &s_deformVertexBufferMemories[i] );
+				vkMapMemory( vk.device, s_deformVertexBufferMemories[i], 0, VK_WHOLE_SIZE, 0, (void **)&s_deformVertexBufferMappeds[i] );
+				for ( const WorldDeformGroup &group : s_deformGroups )
+				{
+					memcpy( s_deformVertexBufferMappeds[i] + group.bufferBase, group.base.data(), group.base.size() * sizeof( WorldVertex ) );
+				}
 			}
+			VK_SelectFrameDeformBuffer( vk.currentFrame );
 			ri.Printf( PRINT_ALL, "rd-vulkan: %d deformed surface(s), %u vertices\n", (int)s_deformGroups.size(), total );
 		}
 	}
@@ -3511,6 +3641,25 @@ void RE_RenderScene( const refdef_t *fd )
 	// One batch's draw, shared by the world pass and inline models: base
 	// carries the transform (mvp, camPos); worldPush is what's currently
 	// pushed, so unchanged constants aren't pushed again.
+	// The draw being accumulated by drawBatch (count 0: none), and the
+	// descriptor set last bound by it. Anything else recording commands in
+	// between (surface sprites) must flushPending() first and reset boundSet.
+	struct
+	{
+		uint32_t firstIndex = 0, count = 0;
+		int32_t vertexOffset = 0;
+	} pending;
+	VkDescriptorSet boundSet = VK_NULL_HANDLE;
+	auto flushPending = [&]()
+	{
+		if ( pending.count )
+		{
+			vkCmdDrawIndexed( cmd, pending.count, 1, pending.firstIndex, pending.vertexOffset, 0 );
+			vk.statsWorldDraws++;
+			pending.count = 0;
+		}
+	};
+
 	auto drawBatch = [&]( const WorldSurfaceBatch &batch, const vkWorldPushConstants_t &base, float batchTime )
 	{
 		if ( batch.forceSight && !( fd->rdflags & RDF_ForceSightOn ) )
@@ -3543,11 +3692,6 @@ void RE_RenderScene( const refdef_t *fd )
 			pipeline = ( batch.blendMode == BLEND_ALPHA )
 				? ( batch.depthWrite ? vk.worldPipelineAlphaDepthWriteCulled : vk.worldPipelineAlphaCulled )
 				: ( batch.blendMode == BLEND_ADDITIVE ) ? vk.worldPipelineAdditiveCulled : vk.worldPipelineCulled;
-		}
-		if ( pipeline != vk.lastBoundPipeline )
-		{
-			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
-			vk.lastBoundPipeline = pipeline;
 		}
 		// This batch's push constants, rebuilt every time and only sent when
 		// they differ from the last push - consecutive batches usually match.
@@ -3642,15 +3786,9 @@ void RE_RenderScene( const refdef_t *fd )
 			next.fogColor[0] = next.fogColor[1] = next.fogColor[2] = next.fogColor[3] = 0.0f;
 			next.fogStart[0] = 0.0f;
 		}
-		if ( memcmp( &next, &worldPush, sizeof( next ) ) != 0 )
-		{
-			worldPush = next;
-			vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-				0, sizeof( worldPush ), &worldPush );
-		}
 		// animMap: frame = floor(time * freq) mod frame count, like
 		// rd-vanilla's R_BindAnimatedImage.
-		const VkDescriptorSet *set = &batch.descriptorSet;
+		VkDescriptorSet set = batch.descriptorSet;
 		if ( !batch.animFrames.empty() )
 		{
 			const int numFrames = (int)batch.animFrames.size();
@@ -3659,27 +3797,60 @@ void RE_RenderScene( const refdef_t *fd )
 			{
 				frame += numFrames;
 			}
-			set = &batch.animFrames[frame];
+			set = batch.animFrames[frame];
 		}
-		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
-			0, 1, set, 0, nullptr );
 		// A deformed surface draws its per-frame copy: same indices, which
 		// point into the world buffer, shifted by vertexOffset onto the
 		// copy's place in s_deformVertexBuffer.
 		int32_t vertexOffset = 0;
 		const bool deformed = batch.deformGroup >= 0 && s_deformVertexBuffer;
+		if ( deformed )
+		{
+			const WorldDeformGroup &group = s_deformGroups[batch.deformGroup];
+			vertexOffset = (int32_t)group.bufferBase - (int32_t)group.firstVertex;
+		}
+		vk.statsWorldBatches++;
+
+		// Same state as the pending draw and the next index range: extend it
+		// instead of issuing another draw (surfaces of one state group are
+		// contiguous in the index buffer, see RE_LoadWorldMap). This is
+		// rd-vanilla's batching of consecutive same-shader surfaces into one
+		// tess buffer; driver cost is per draw call, and t2_rancor issued
+		// ~12000 of them per frame.
+		if ( pending.count && pipeline == vk.lastBoundPipeline && set == boundSet && deformed == deformBufferBound &&
+			vertexOffset == pending.vertexOffset && batch.firstIndex == pending.firstIndex + pending.count &&
+			memcmp( &next, &worldPush, sizeof( next ) ) == 0 )
+		{
+			pending.count += batch.indexCount;
+			return;
+		}
+		flushPending();
+		if ( pipeline != vk.lastBoundPipeline )
+		{
+			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
+			vk.lastBoundPipeline = pipeline;
+		}
+		if ( memcmp( &next, &worldPush, sizeof( next ) ) != 0 )
+		{
+			worldPush = next;
+			vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+				0, sizeof( worldPush ), &worldPush );
+		}
+		if ( set != boundSet )
+		{
+			vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
+				0, 1, &set, 0, nullptr );
+			boundSet = set;
+		}
 		if ( deformed != deformBufferBound )
 		{
 			const VkDeviceSize zero = 0;
 			vkCmdBindVertexBuffers( cmd, 0, 1, deformed ? &s_deformVertexBuffer : &s_worldVertexBuffer, &zero );
 			deformBufferBound = deformed;
 		}
-		if ( deformed )
-		{
-			const WorldDeformGroup &group = s_deformGroups[batch.deformGroup];
-			vertexOffset = (int32_t)group.bufferBase - (int32_t)group.firstVertex;
-		}
-		vkCmdDrawIndexed( cmd, batch.indexCount, 1, batch.firstIndex, vertexOffset, 0 );
+		pending.firstIndex = batch.firstIndex;
+		pending.count = batch.indexCount;
+		pending.vertexOffset = vertexOffset;
 	};
 
 	// Inline BSP models (doors, movers, fans, func_static, breakables),
@@ -3749,6 +3920,7 @@ void RE_RenderScene( const refdef_t *fd )
 	{
 		if ( !spritesDrawn && batch.blendMode != BLEND_OPAQUE )
 		{
+			flushPending();
 			if ( deformBufferBound )
 			{
 				const VkDeviceSize zero = 0;
@@ -3756,6 +3928,7 @@ void RE_RenderScene( const refdef_t *fd )
 				deformBufferBound = false;
 			}
 			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
+			boundSet = VK_NULL_HANDLE;
 			drawBrushEntities( false );
 			spritesDrawn = true;
 		}
@@ -3773,6 +3946,7 @@ void RE_RenderScene( const refdef_t *fd )
 
 	if ( !spritesDrawn )
 	{
+		flushPending();
 		if ( deformBufferBound )
 		{
 			const VkDeviceSize zero = 0;
@@ -3780,9 +3954,11 @@ void RE_RenderScene( const refdef_t *fd )
 			deformBufferBound = false;
 		}
 		VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
+		boundSet = VK_NULL_HANDLE;
 		drawBrushEntities( false );
 	}
 	drawBrushEntities( true );
+	flushPending();
 	if ( s_debugCullLogsRemaining > 0 )
 	{
 		s_debugCullLogsRemaining--;

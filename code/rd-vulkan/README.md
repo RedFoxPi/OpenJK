@@ -5279,6 +5279,89 @@ the fog as in vanilla), vjun1 1.08 → 1.02, the others unchanged (menu
 1.01, academy1 1.005, yavin1 1.00). A multi-map session with vid_restart
 runs clean.
 
+## Performance: profiling and first optimizations
+
+**Method.** `r_frameStats N` (new) prints, every N frames, the average wall
+time per frame split into the renderer's fence wait, its recording
+(RE_BeginFrame to RE_EndFrame: scene and 2D draws, CPU skinning, deforms),
+submit/present and the rest (game, client), plus world batches drawn and
+the draw calls they took. Benchmarks load a map with the reference-test
+settings, settle for 4 s and measure 20 s of game time; whole-process
+profiles come from `perf record -g` (linux-tools). Everything ran on
+lavapipe, where the "GPU" is llvmpipe's threads on the same 4 CPU cores,
+and on a shared machine with ±20% run-to-run noise, so the comparisons
+below alternate the two builds with the same engine and game.
+
+**Findings.**
+- On BSP-heavy maps the frame was dominated by per-draw-call driver work:
+  t2_rancor issued 12,471 world draws per frame, and the main thread's
+  samples were mostly lavapipe's draw handling (`memmove`, `memcmp`,
+  `malloc`). This renderer's own code was under 1% of the samples.
+- Single-stage world surfaces each had their own descriptor set
+  (`VK_BuildWorldDescriptorSet` per surface), so no two of them could
+  share state even when they used the same texture and lightmap.
+- `RE_EndFrame` called `vkQueueWaitIdle` every frame, so the CPU never
+  prepared frame N+1 while the GPU rendered frame N.
+- Not a lever here: removing `discard` from world.frag (it can disable
+  early depth testing) gained about 5%, within noise on llvmpipe.
+
+**Changes.**
+- **Draw batching, as in rd-vanilla.** vanilla puts consecutive
+  same-shader surfaces into one tess buffer and draws it stage by stage.
+  Now, at load, `VK_GroupWorldSurfacesByState` groups surfaces whose
+  batches draw with identical state for every stage (pipeline, descriptor
+  set, stage, fog, deform, inline model, ...) and lays out their index
+  ranges contiguously. Batches are sorted by state group, then stage, then
+  position, and `drawBatch` extends a pending `vkCmdDrawIndexed` while the
+  state is unchanged and the next range is contiguous. Culling stays per
+  surface: a culled surface just ends the run. Redundant descriptor-set
+  binds are skipped too. Single-stage surfaces now share descriptor sets
+  through the same cache as stage passes, which took t2_rancor from 10,332
+  state groups to 396.
+- **Frames in flight.** No per-frame queue idle. The streaming vertex
+  buffers the CPU rewrites every frame (UI, scene polys, weather, surface
+  sprites, flares) and the world deform buffer have one copy per frame in
+  flight, selected in RE_BeginFrame after that frame's fence wait
+  (`VK_SelectFrameStreamBuffers`/`VK_SelectFrameDeformBuffer`). Ghoul2
+  skin slots are split per frame (8 per frame). The screenshot readback
+  copy gets a write-after-write barrier, and screenshots wait for the
+  queue before reading it. World shutdown waits for the device before
+  destroying anything. On lavapipe this is neutral (CPU and "GPU" share
+  the cores); on a real GPU it lets CPU and GPU work in parallel.
+
+**Results** (ms per frame, mean of two runs, same engine/game; recording
+= the renderer's CPU time per frame):
+
+| map | before | after | recording before -> after | world draws/frame |
+|---|---|---|---|---|
+| t2_rancor | 86.4 | 32.2 (2.7x) | 5.6 -> 1.7 | 12471 -> 852 |
+| t3_rift | 40.0 | 23.8 (1.7x) | 3.6 -> 1.8 | 3966 -> 1260 |
+| kor1 | 25.3 | 20.6 | 1.6 -> 1.5 | 933 -> 477 |
+| yavin1 | 36.2 | 36.1 | 3.0 -> 2.0 | 2150 -> 318 |
+| academy1 | 26.4* | 27.2* | 2.1 -> 2.5 | 112 -> 64 |
+| hoth2 | 12.8 | 11.9 | 1.6 -> 1.6 | 15 |
+| vjun1 | 11.8 | 12.4 | 1.4 -> 1.6 | 0 (MD3 props) |
+
+(*academy1: means of five runs each, after a first pair looked slower;
+the runs spread from 23 to 31 ms in both builds, so it's within noise.) yavin1, hoth2 and vjun1 are limited by pixel work on
+llvmpipe or have few world draws, so they barely move here. On a real GPU
+the renderer's recording time is the CPU cost that remains, and it
+dropped on every BSP-heavy map.
+
+**Output.** `render_regression_vulkan_check` passes all 11 scenes after
+these changes (t2_rancor's comes out pixel-identical). A multi-map
+session with vid_restart runs clean. One sequence (hoth2, vid_restart,
+t2_rancor, academy1, yavin1, yavin1b) stops after yavin1b's autosave, and
+the build before these changes does exactly the same - the known
+game-side autosave stop.
+
+**Next candidates** (not done): instancing or batching MD3 props and
+model surfaces (hoth2/vjun1 draw almost everything as models); copying the
+swapchain to the readback image only when a screenshot is pending instead
+of every frame (shifts screenshots by one frame, so the references would
+need a re-bless); separate no-discard pipelines for early depth on real
+GPUs; and pixel cost on foliage-heavy yavin1.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render

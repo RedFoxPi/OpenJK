@@ -661,6 +661,48 @@ static void VK_CreateCommandPoolsAndSync( void )
 	}
 }
 
+
+static void VK_CreateStreamBuffers( vkGlobals_t::vkStreamBuffer *streams, VkDeviceSize size )
+{
+	for ( int i = 0; i < VK_FRAMES_IN_FLIGHT; i++ )
+	{
+		VK_CreateBuffer( size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			&streams[i].buffer, &streams[i].memory );
+		vkMapMemory( vk.device, streams[i].memory, 0, VK_WHOLE_SIZE, 0, &streams[i].mapped );
+	}
+}
+
+static void VK_DestroyStreamBuffers( vkGlobals_t::vkStreamBuffer *streams )
+{
+	for ( int i = 0; i < VK_FRAMES_IN_FLIGHT; i++ )
+	{
+		if ( streams[i].memory ) vkUnmapMemory( vk.device, streams[i].memory );
+		if ( streams[i].buffer ) vkDestroyBuffer( vk.device, streams[i].buffer, nullptr );
+		if ( streams[i].memory ) vkFreeMemory( vk.device, streams[i].memory, nullptr );
+		streams[i] = vkGlobals_t::vkStreamBuffer();
+	}
+}
+
+void VK_SelectFrameStreamBuffers( int frame )
+{
+	vk.uiVertexBuffer = vk.uiStream[frame].buffer;
+	vk.uiVertexBufferMemory = vk.uiStream[frame].memory;
+	vk.uiVertexBufferMapped = vk.uiStream[frame].mapped;
+	vk.polyVertexBuffer = vk.polyStream[frame].buffer;
+	vk.polyVertexBufferMemory = vk.polyStream[frame].memory;
+	vk.polyVertexBufferMapped = vk.polyStream[frame].mapped;
+	vk.weatherVertexBuffer = vk.weatherStream[frame].buffer;
+	vk.weatherVertexBufferMemory = vk.weatherStream[frame].memory;
+	vk.weatherVertexBufferMapped = vk.weatherStream[frame].mapped;
+	vk.spriteVertexBuffer = vk.spriteStream[frame].buffer;
+	vk.spriteVertexBufferMemory = vk.spriteStream[frame].memory;
+	vk.spriteVertexBufferMapped = vk.spriteStream[frame].mapped;
+	vk.flareVertexBuffer = vk.flareStream[frame].buffer;
+	vk.flareVertexBufferMemory = vk.flareStream[frame].memory;
+	vk.flareVertexBufferMapped = vk.flareStream[frame].mapped;
+}
+
 // Embedded SPIR-V (generated at build time from shaders/ui.vert, shaders/ui.frag)
 #include "ui_vert_spv.h"
 #include "ui_frag_spv.h"
@@ -823,11 +865,8 @@ static void VK_CreateUiPipeline( void )
 	samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
 	VK_Check( vkCreateSampler( vk.device, &samplerInfo, nullptr, &vk.uiSampler ), "vkCreateSampler" );
 
-	VK_CreateBuffer( sizeof( UiVertex ) * UI_VERTEX_BUFFER_CAPACITY * 6,
-		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-		&vk.uiVertexBuffer, &vk.uiVertexBufferMemory );
-	vkMapMemory( vk.device, vk.uiVertexBufferMemory, 0, VK_WHOLE_SIZE, 0, &vk.uiVertexBufferMapped );
+	VK_CreateStreamBuffers( vk.uiStream, sizeof( UiVertex ) * UI_VERTEX_BUFFER_CAPACITY * 6 );
+	VK_SelectFrameStreamBuffers( vk.currentFrame );
 }
 
 // Embedded SPIR-V for the 3D world pipeline (tr_world.cpp - static, opaque,
@@ -1355,37 +1394,22 @@ static void VK_CreatePolyPipeline( void )
 	vkDestroyShaderModule( vk.device, vertModule, nullptr );
 	vkDestroyShaderModule( vk.device, fragModule, nullptr );
 
-	VK_CreateBuffer( sizeof( PolyVertex ) * POLY_VERTEX_BUFFER_CAPACITY,
-		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-		&vk.polyVertexBuffer, &vk.polyVertexBufferMemory );
-	vkMapMemory( vk.device, vk.polyVertexBufferMemory, 0, VK_WHOLE_SIZE, 0, &vk.polyVertexBufferMapped );
+	VK_CreateStreamBuffers( vk.polyStream, sizeof( PolyVertex ) * POLY_VERTEX_BUFFER_CAPACITY );
 
 	// Weather particles (tr_weather.cpp) - own buffer, same PolyVertex
 	// layout, reuses this same pipeline/layout - see vkGlobals_t::
 	// weatherVertexBuffer's comment (tr_local.h) for why it needs its own
 	// buffer despite sharing everything else with polyVertexBuffer above.
-	VK_CreateBuffer( sizeof( PolyVertex ) * WEATHER_VERTEX_BUFFER_CAPACITY,
-		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-		&vk.weatherVertexBuffer, &vk.weatherVertexBufferMemory );
-	vkMapMemory( vk.device, vk.weatherVertexBufferMemory, 0, VK_WHOLE_SIZE, 0, &vk.weatherVertexBufferMapped );
+	VK_CreateStreamBuffers( vk.weatherStream, sizeof( PolyVertex ) * WEATHER_VERTEX_BUFFER_CAPACITY );
 
 	// Surface sprites - WorldVertex quads for the world pipelines (see
 	// vkGlobals_t::spriteVertexBuffer).
-	VK_CreateBuffer( sizeof( WorldVertex ) * SPRITE_VERTEX_BUFFER_CAPACITY,
-		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-		&vk.spriteVertexBuffer, &vk.spriteVertexBufferMemory );
-	vkMapMemory( vk.device, vk.spriteVertexBufferMemory, 0, VK_WHOLE_SIZE, 0, &vk.spriteVertexBufferMapped );
+	VK_CreateStreamBuffers( vk.spriteStream, sizeof( WorldVertex ) * SPRITE_VERTEX_BUFFER_CAPACITY );
 
 	// Static-geometry flares (tr_world.cpp's VK_DrawWorldFlares) - own
 	// buffer, same reasoning as weather's above.
-	VK_CreateBuffer( sizeof( PolyVertex ) * FLARE_VERTEX_BUFFER_CAPACITY,
-		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-		&vk.flareVertexBuffer, &vk.flareVertexBufferMemory );
-	vkMapMemory( vk.device, vk.flareVertexBufferMemory, 0, VK_WHOLE_SIZE, 0, &vk.flareVertexBufferMapped );
+	VK_CreateStreamBuffers( vk.flareStream, sizeof( PolyVertex ) * FLARE_VERTEX_BUFFER_CAPACITY );
+	VK_SelectFrameStreamBuffers( vk.currentFrame );
 }
 
 // ============================================================================
@@ -1533,26 +1557,17 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	if ( vk.polyPipelineAdditive ) vkDestroyPipeline( vk.device, vk.polyPipelineAdditive, nullptr );
 	if ( vk.polyPipelineOpaque ) vkDestroyPipeline( vk.device, vk.polyPipelineOpaque, nullptr );
 	if ( vk.polyPipelineLayout ) vkDestroyPipelineLayout( vk.device, vk.polyPipelineLayout, nullptr );
-	if ( vk.polyVertexBufferMemory ) vkUnmapMemory( vk.device, vk.polyVertexBufferMemory );
-	if ( vk.polyVertexBuffer ) vkDestroyBuffer( vk.device, vk.polyVertexBuffer, nullptr );
-	if ( vk.polyVertexBufferMemory ) vkFreeMemory( vk.device, vk.polyVertexBufferMemory, nullptr );
-	if ( vk.weatherVertexBufferMemory ) vkUnmapMemory( vk.device, vk.weatherVertexBufferMemory );
-	if ( vk.spriteVertexBufferMemory ) vkUnmapMemory( vk.device, vk.spriteVertexBufferMemory );
-	if ( vk.spriteVertexBuffer ) vkDestroyBuffer( vk.device, vk.spriteVertexBuffer, nullptr );
-	if ( vk.spriteVertexBufferMemory ) vkFreeMemory( vk.device, vk.spriteVertexBufferMemory, nullptr );
-	if ( vk.weatherVertexBuffer ) vkDestroyBuffer( vk.device, vk.weatherVertexBuffer, nullptr );
-	if ( vk.weatherVertexBufferMemory ) vkFreeMemory( vk.device, vk.weatherVertexBufferMemory, nullptr );
-	if ( vk.flareVertexBufferMemory ) vkUnmapMemory( vk.device, vk.flareVertexBufferMemory );
-	if ( vk.flareVertexBuffer ) vkDestroyBuffer( vk.device, vk.flareVertexBuffer, nullptr );
-	if ( vk.flareVertexBufferMemory ) vkFreeMemory( vk.device, vk.flareVertexBufferMemory, nullptr );
+	VK_DestroyStreamBuffers( vk.polyStream );
+	VK_DestroyStreamBuffers( vk.weatherStream );
+	VK_DestroyStreamBuffers( vk.spriteStream );
+	VK_DestroyStreamBuffers( vk.flareStream );
 
 	if ( vk.depthImageView ) vkDestroyImageView( vk.device, vk.depthImageView, nullptr );
 	if ( vk.depthImage ) vkDestroyImage( vk.device, vk.depthImage, nullptr );
 	if ( vk.depthImageMemory ) vkFreeMemory( vk.device, vk.depthImageMemory, nullptr );
 
-	if ( vk.uiVertexBufferMemory ) vkUnmapMemory( vk.device, vk.uiVertexBufferMemory );
-	if ( vk.uiVertexBuffer ) vkDestroyBuffer( vk.device, vk.uiVertexBuffer, nullptr );
-	if ( vk.uiVertexBufferMemory ) vkFreeMemory( vk.device, vk.uiVertexBufferMemory, nullptr );
+	VK_DestroyStreamBuffers( vk.uiStream );
+	VK_SelectFrameStreamBuffers( 0 );
 	if ( vk.uiSampler ) vkDestroySampler( vk.device, vk.uiSampler, nullptr );
 	if ( vk.uiPipeline ) vkDestroyPipeline( vk.device, vk.uiPipeline, nullptr );
 	if ( vk.uiPipelineAdditive ) vkDestroyPipeline( vk.device, vk.uiPipelineAdditive, nullptr );
