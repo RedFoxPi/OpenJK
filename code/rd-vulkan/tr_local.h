@@ -889,6 +889,29 @@ struct vkShaderStage_t
 	// lightmap on an image, alphaGen lightingSpecular/dot, ...) - skipped.
 	bool unsupported = false;
 };
+// One shader-level `deformVertexes` (rd-vanilla's deformStage_t), applied
+// in script order to the geometry every stage then draws - see
+// VK_DeformWorldGroup (tr_world.cpp).
+enum vkDeformType_t
+{
+	DEFORMV_WAVE,			// along the normal: spread, wave
+	DEFORMV_BULGE,			// along the normal by texture s: width, height, speed
+	DEFORMV_MOVE,			// whole surface: vector * wave
+	DEFORMV_NORMAL,			// wiggle normals: wave.amp, wave.freq
+	DEFORMV_AUTOSPRITE,		// each quad faces the camera
+	DEFORMV_AUTOSPRITE2		// each quad pivots about its long axis
+};
+struct vkDeform_t
+{
+	vkDeformType_t type;
+	float spread = 0.0f;
+	vkStageWave_t wave;
+	float bulgeWidth = 0.0f, bulgeHeight = 0.0f, bulgeSpeed = 0.0f;
+	float move[3] = { 0.0f, 0.0f, 0.0f };
+};
+// A shader's deformVertexes list, or nullptr if it has none.
+const std::vector<vkDeform_t> *VK_GetShaderDeforms( const char *name );
+
 // Every stage of a shader's script definition, or nullptr if the shader has
 // no script (an implicit default shader).
 const std::vector<vkShaderStage_t> *VK_GetShaderStages( const char *name );

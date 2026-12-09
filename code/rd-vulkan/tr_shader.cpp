@@ -277,6 +277,7 @@ static vkBlendMode_t BlendFactorsToMode( const char *src, const char *dst )
 // tr_local.h), keyed by lower-case name. Kept separate from ParseShaderFile's
 // first-stage tables below, which models, flares and the 2D path still use.
 static std::unordered_map<std::string, std::vector<vkShaderStage_t>> s_shaderStages;
+static std::unordered_map<std::string, std::vector<vkDeform_t>> s_shaderDeforms;
 
 static std::string VK_LowerShaderKey( const char *name )
 {
@@ -721,6 +722,7 @@ static void ParseShaderFileStages( const char *text )
 			continue;
 		}
 		std::vector<vkShaderStage_t> stages;
+		std::vector<vkDeform_t> deforms;
 		for ( ;; )
 		{
 			tok = COM_ParseExt( &p, qtrue );
@@ -735,7 +737,66 @@ static void ParseShaderFileStages( const char *text )
 				stages.push_back( stage );
 				continue;
 			}
+			if ( !Q_stricmp( tok, "deformVertexes" ) )
+			{
+				// rd-vanilla's ParseDeform (tr_shader.cpp). text and
+				// projectionShadow aren't world geometry effects - skipped.
+				const char *kind = COM_ParseExt( &p, qfalse );
+				vkDeform_t d = {};
+				bool ok = true;
+				if ( !Q_stricmp( kind, "wave" ) )
+				{
+					d.type = DEFORMV_WAVE;
+					const float div = (float)atof( COM_ParseExt( &p, qfalse ) );
+					d.spread = div != 0.0f ? 1.0f / div : 100.0f;
+					ok = VK_ParseStageWave( &p, d.wave );
+				}
+				else if ( !Q_stricmp( kind, "bulge" ) )
+				{
+					d.type = DEFORMV_BULGE;
+					d.bulgeWidth = (float)atof( COM_ParseExt( &p, qfalse ) );
+					d.bulgeHeight = (float)atof( COM_ParseExt( &p, qfalse ) );
+					d.bulgeSpeed = (float)atof( COM_ParseExt( &p, qfalse ) );
+				}
+				else if ( !Q_stricmp( kind, "move" ) )
+				{
+					d.type = DEFORMV_MOVE;
+					for ( int k = 0; k < 3; k++ )
+					{
+						d.move[k] = (float)atof( COM_ParseExt( &p, qfalse ) );
+					}
+					ok = VK_ParseStageWave( &p, d.wave );
+				}
+				else if ( !Q_stricmp( kind, "normal" ) )
+				{
+					d.type = DEFORMV_NORMAL;
+					d.wave.amp = (float)atof( COM_ParseExt( &p, qfalse ) );
+					d.wave.freq = (float)atof( COM_ParseExt( &p, qfalse ) );
+				}
+				else if ( !Q_stricmp( kind, "autosprite" ) )
+				{
+					d.type = DEFORMV_AUTOSPRITE;
+				}
+				else if ( !Q_stricmp( kind, "autosprite2" ) )
+				{
+					d.type = DEFORMV_AUTOSPRITE2;
+				}
+				else
+				{
+					ok = false;
+				}
+				if ( ok && deforms.size() < 3 )	// MAX_SHADER_DEFORMS
+				{
+					deforms.push_back( d );
+				}
+				if ( VK_SkipLineTokens( &p ) ) break;
+				continue;
+			}
 			if ( VK_SkipLineTokens( &p ) ) break;
+		}
+		if ( !deforms.empty() && s_shaderDeforms.find( key ) == s_shaderDeforms.end() )
+		{
+			s_shaderDeforms[key] = deforms;
 		}
 		// First definition wins, like every other table in this file.
 		if ( s_shaderStages.find( key ) == s_shaderStages.end() )
@@ -744,6 +805,14 @@ static void ParseShaderFileStages( const char *text )
 		}
 	}
 	COM_EndParseSession();
+}
+
+const std::vector<vkDeform_t> *VK_GetShaderDeforms( const char *name )
+{
+	VK_LoadShaderScripts();
+
+	auto it = s_shaderDeforms.find( VK_LowerShaderKey( name ) );
+	return it == s_shaderDeforms.end() ? nullptr : &it->second;
 }
 
 const std::vector<vkShaderStage_t> *VK_GetShaderStages( const char *name )

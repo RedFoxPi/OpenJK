@@ -5006,8 +5006,45 @@ implemented.
 **Still missing**: `effect` surface sprites (unused by SP maps),
 `alphaGen portal` outside flares (it belongs to portal and mirror
 surfaces, which need portal views rendered rather than a texture effect),
-and `deformVertexes` (wave 17, bulge 12, move 8, autosprite 16 -
-geometry rather than texture effects).
+and `deformVertexes` (since added for world surfaces - see "Vertex
+deformations" below).
+
+## Vertex deformations (`deformVertexes`) on world surfaces
+
+53 shaders use `deformVertexes`. On shipped SP maps that means water waves
+(`textures/common/water_1` on t2_rancor/vjun2), cobwebs (t3_rift),
+autosprite2 chains (kor1/kor2) and autosprite flare quads. The shells
+(force protect, shields, electric: bulge/wave) apply to entities instead,
+and fog volumes/projection shadows aren't drawn as surfaces here.
+
+Like rd-vanilla (RB_DeformTessGeometry), deforms run on the CPU each frame.
+At map load each deformed surface becomes a `WorldDeformGroup`: its vertex
+range, a copy of the undeformed vertices, and its local indices. Each
+visible group is then rebuilt every frame (`VK_DeformWorldGroup`) into a
+host-visible per-map buffer, and the surface's batches draw from that copy
+with `vertexOffset`, so the existing index ranges still apply. Ported per
+vanilla function:
+
+- `wave`: displacement along the normal by the wave, phase offset by
+  (x + y + z) × spread (`RB_CalcDeformVertexes`).
+- `bulge`: sin(s × width + time × speed) × height along the normal
+  (`RB_CalcBulgeVertexes`).
+- `move`: the whole surface along vector × wave (`RB_CalcMoveVertexes`).
+- `normal`: noise-wiggled normals (`RB_CalcDeformNormals`).
+- `autoSprite`: each quad becomes a camera-facing square around its centre
+  (`AutospriteDeform`/`RB_AddQuadStamp`: UVs 0..1, first vertex's colour,
+  vanilla's 0 1 3 / 3 1 2 index pattern written at load).
+- `autoSprite2`: each quad pivots about its long axis, keeping its original
+  winding (`Autosprite2Deform`).
+
+Culling boxes are enlarged by each group's largest possible displacement.
+
+**Verified**: deform groups build on t2_rancor (6), t3_rift (24) and kor1
+(42); t3_rift's deformed cobwebs match vanilla. A session that loads and
+unloads a deform map runs clean, and the five suite scenes are unchanged.
+The small water quads and the chains weren't caught in a test shot (kor1
+opens on a cutscene camera), so those two are verified by code review
+against vanilla only.
 
 ## What's actually implemented
 

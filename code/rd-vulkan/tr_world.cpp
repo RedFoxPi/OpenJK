@@ -214,6 +214,9 @@ struct WorldSurfaceBatch
 	// rd-vanilla's per-stage mGLFogColorOverride for its default hardware
 	// fog (r_drawfog 2), see VK_StageFogOverride.
 	int fogOverride = 0;
+	// Index into s_deformGroups when this surface's vertices are deformed
+	// each frame (drawn from s_deformVertexBuffer), else -1.
+	int deformGroup = -1;
 	// animMap frames (descriptorSet is frame 0); empty for a single image.
 	std::vector<VkDescriptorSet> animFrames;
 	float animFreq = 0.0f;
@@ -225,6 +228,26 @@ static std::vector<WorldSurfaceBatch> s_worldSurfaces;
 // cinematic handle), advanced every frame before the world draws and
 // stopped when the map unloads (VK_ShutdownWorld).
 static std::unordered_map<std::string, int> s_worldVideos;
+
+// Surfaces whose shader has `deformVertexes` (water waves, cobwebs, chains,
+// autosprite quads): their vertices are rebuilt every frame into
+// s_deformVertexBuffer and their batches drawn from there - rd-vanilla also
+// deforms on the CPU (RB_DeformTessGeometry). See VK_DeformWorldGroup.
+struct WorldDeformGroup
+{
+	const std::vector<vkDeform_t> *deforms;
+	uint32_t firstVertex;				// the surface's range in the world vertex buffer
+	std::vector<WorldVertex> base;		// its undeformed vertices
+	std::vector<uint32_t> indexes;		// its triangles, relative to firstVertex
+	uint32_t bufferBase;				// where its deformed copy goes in s_deformVertexBuffer
+	float mins[3], maxs[3];				// enlarged by the largest displacement
+};
+static std::vector<WorldDeformGroup> s_deformGroups;
+static VkBuffer s_deformVertexBuffer = VK_NULL_HANDLE;
+static VkDeviceMemory s_deformVertexBufferMemory = VK_NULL_HANDLE;
+static WorldVertex *s_deformVertexBufferMapped = nullptr;
+extern void VK_CreateBuffer( VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
+	VkBuffer *buffer, VkDeviceMemory *memory );
 
 // Surface sprite placements (see VK_BuildWorldSurfaceSprites).
 struct WorldSprite
@@ -449,6 +472,17 @@ void VK_ShutdownWorld( void )
 	if ( vk.worldDescriptorPool ) vkResetDescriptorPool( vk.device, vk.worldDescriptorPool, 0 );
 	s_stageDescriptorSets.clear();
 	s_spriteGroups.clear();
+	s_deformGroups.clear();
+	if ( s_deformVertexBufferMemory )
+	{
+		vkDeviceWaitIdle( vk.device );
+		vkUnmapMemory( vk.device, s_deformVertexBufferMemory );
+		vkDestroyBuffer( vk.device, s_deformVertexBuffer, nullptr );
+		vkFreeMemory( vk.device, s_deformVertexBufferMemory, nullptr );
+	}
+	s_deformVertexBuffer = VK_NULL_HANDLE;
+	s_deformVertexBufferMemory = VK_NULL_HANDLE;
+	s_deformVertexBufferMapped = nullptr;
 	for ( const auto &video : s_worldVideos )
 	{
 		ri.CIN_StopCinematic( video.second );
@@ -1707,6 +1741,301 @@ static void VK_DrawWorldSurfaceSprites( VkCommandBuffer cmd, const refdef_t *fd,
 	}
 }
 
+// Records a deform group for a surface just added (its batches are the last
+// ones in s_worldSurfaces with this groupId). Autosprite surfaces get
+// rd-vanilla's quad index pattern (RB_AddQuadStampExt: 0 1 3, 3 1 2), which
+// the per-frame rebuild writes its vertices for; a surface that isn't made
+// of 4-vertex quads keeps its geometry undeformed, where rd-vanilla errors.
+static void VK_AddWorldDeformGroup( const std::vector<vkDeform_t> &deforms, int groupId, const std::vector<WorldVertex> &verts,
+	std::vector<uint32_t> &indexes, uint32_t firstIndex )
+{
+	if ( firstIndex >= indexes.size() )
+	{
+		return;
+	}
+	uint32_t vMin = UINT32_MAX, vMax = 0;
+	for ( size_t i = firstIndex; i < indexes.size(); i++ )
+	{
+		vMin = std::min( vMin, indexes[i] );
+		vMax = std::max( vMax, indexes[i] );
+	}
+	const uint32_t numVerts = vMax - vMin + 1;
+	const uint32_t numIndexes = (uint32_t)( indexes.size() - firstIndex );
+	bool autosprite = false;
+	for ( const vkDeform_t &d : deforms )
+	{
+		autosprite |= ( d.type == DEFORMV_AUTOSPRITE );
+	}
+	if ( autosprite )
+	{
+		if ( ( numVerts & 3 ) || numIndexes != ( numVerts >> 2 ) * 6 )
+		{
+			return;
+		}
+		for ( uint32_t q = 0; q < numVerts / 4; q++ )
+		{
+			const uint32_t b = vMin + q * 4;
+			const uint32_t pattern[6] = { b, b + 1, b + 3, b + 3, b + 1, b + 2 };
+			memcpy( &indexes[firstIndex + q * 6], pattern, sizeof( pattern ) );
+		}
+	}
+
+	WorldDeformGroup group;
+	group.deforms = &deforms;
+	group.firstVertex = vMin;
+	group.base.assign( verts.begin() + vMin, verts.begin() + vMax + 1 );
+	for ( size_t i = firstIndex; i < indexes.size(); i++ )
+	{
+		group.indexes.push_back( indexes[i] - vMin );
+	}
+	group.bufferBase = 0;	// assigned once every group is known
+	// The largest displacement any deform can cause, for culling.
+	float reach = 0.0f;
+	for ( const vkDeform_t &d : deforms )
+	{
+		switch ( d.type )
+		{
+		case DEFORMV_WAVE:
+			reach += fabsf( d.wave.base ) + fabsf( d.wave.amp );
+			break;
+		case DEFORMV_BULGE:
+			reach += fabsf( d.bulgeHeight );
+			break;
+		case DEFORMV_MOVE:
+			reach += sqrtf( DotProduct( d.move, d.move ) ) * ( fabsf( d.wave.base ) + fabsf( d.wave.amp ) );
+			break;
+		case DEFORMV_AUTOSPRITE:
+		case DEFORMV_AUTOSPRITE2:
+			reach += 0.0f;	// handled below: whole quad size
+			break;
+		default:
+			break;
+		}
+	}
+	for ( int c = 0; c < 3; c++ )
+	{
+		group.mins[c] = 1e30f;
+		group.maxs[c] = -1e30f;
+	}
+	for ( const WorldVertex &v : group.base )
+	{
+		for ( int c = 0; c < 3; c++ )
+		{
+			group.mins[c] = std::min( group.mins[c], v.pos[c] );
+			group.maxs[c] = std::max( group.maxs[c], v.pos[c] );
+		}
+	}
+	if ( autosprite )
+	{
+		// A quad turned to face the camera stays within its own size.
+		float quadSize = 0.0f;
+		for ( size_t q = 0; q + 3 < group.base.size(); q += 4 )
+		{
+			for ( int k = 1; k < 4; k++ )
+			{
+				float d[3];
+				VectorSubtract( group.base[q].pos, group.base[q + k].pos, d );
+				quadSize = std::max( quadSize, sqrtf( DotProduct( d, d ) ) );
+			}
+		}
+		reach += quadSize;
+	}
+	for ( const vkDeform_t &d : deforms )
+	{
+		if ( d.type == DEFORMV_AUTOSPRITE2 )
+		{
+			reach += std::max( group.maxs[0] - group.mins[0], std::max( group.maxs[1] - group.mins[1], group.maxs[2] - group.mins[2] ) ) * 0.5f;
+		}
+	}
+	for ( int c = 0; c < 3; c++ )
+	{
+		group.mins[c] -= reach;
+		group.maxs[c] += reach;
+	}
+
+	const int index = (int)s_deformGroups.size();
+	for ( auto it = s_worldSurfaces.rbegin(); it != s_worldSurfaces.rend() && it->groupId == groupId; ++it )
+	{
+		it->deformGroup = index;
+		for ( int c = 0; c < 3; c++ )
+		{
+			it->mins[c] = std::min( it->mins[c], group.mins[c] );
+			it->maxs[c] = std::max( it->maxs[c], group.maxs[c] );
+		}
+	}
+	s_deformGroups.push_back( std::move( group ) );
+}
+
+// rd-vanilla's RB_DeformTessGeometry for one group: its deforms in order on
+// a copy of the base vertices, written to s_deformVertexBuffer.
+static void VK_DeformWorldGroup( const WorldDeformGroup &group, const refdef_t *fd )
+{
+	WorldVertex *out = s_deformVertexBufferMapped + group.bufferBase;
+	const size_t n = group.base.size();
+	memcpy( out, group.base.data(), n * sizeof( WorldVertex ) );
+	const float timeSeconds = (float)fd->time / 1000.0f;
+	for ( const vkDeform_t &d : *group.deforms )
+	{
+		switch ( d.type )
+		{
+		case DEFORMV_WAVE:
+		{
+			// RB_CalcDeformVertexes: along the normal, with the phase
+			// offset by position (x + y + z) * spread unless frequency is 0.
+			const float flat = VK_EvalStageWave( d.wave, timeSeconds );
+			for ( size_t i = 0; i < n; i++ )
+			{
+				float scale = flat;
+				if ( d.wave.freq != 0.0f )
+				{
+					vkStageWave_t w = d.wave;
+					w.phase += ( out[i].pos[0] + out[i].pos[1] + out[i].pos[2] ) * d.spread;
+					scale = VK_EvalStageWave( w, timeSeconds );
+				}
+				VectorMA( out[i].pos, scale, out[i].normal, out[i].pos );
+			}
+			break;
+		}
+		case DEFORMV_BULGE:
+		{
+			// RB_CalcBulgeVertexes: sin( s * width + time * speed ) * height.
+			const float now = (float)fd->time * d.bulgeSpeed * 0.001f;
+			for ( size_t i = 0; i < n; i++ )
+			{
+				const float scale = ( d.bulgeSpeed == 0.0f && d.bulgeWidth == 0.0f )
+					? d.bulgeHeight : sinf( out[i].uv[0] * d.bulgeWidth + now ) * d.bulgeHeight;
+				VectorMA( out[i].pos, scale, out[i].normal, out[i].pos );
+			}
+			break;
+		}
+		case DEFORMV_MOVE:
+		{
+			// RB_CalcMoveVertexes: the whole surface along vector * wave.
+			const float scale = VK_EvalStageWave( d.wave, timeSeconds );
+			for ( size_t i = 0; i < n; i++ )
+			{
+				VectorMA( out[i].pos, scale, d.move, out[i].pos );
+			}
+			break;
+		}
+		case DEFORMV_NORMAL:
+		{
+			// RB_CalcDeformNormals: noise-wiggled normals (env mapping,
+			// specular).
+			for ( size_t i = 0; i < n; i++ )
+			{
+				const float *xyz = out[i].pos;
+				const float t = timeSeconds * d.wave.freq;
+				out[i].normal[0] += d.wave.amp * R_NoiseGet4f( xyz[0] * 0.98f, xyz[1] * 0.98f, xyz[2] * 0.98f, t );
+				out[i].normal[1] += d.wave.amp * R_NoiseGet4f( 100 + xyz[0] * 0.98f, xyz[1] * 0.98f, xyz[2] * 0.98f, t );
+				out[i].normal[2] += d.wave.amp * R_NoiseGet4f( 200 + xyz[0] * 0.98f, xyz[1] * 0.98f, xyz[2] * 0.98f, t );
+				VectorNormalize( out[i].normal );
+			}
+			break;
+		}
+		case DEFORMV_AUTOSPRITE:
+		{
+			// AutospriteDeform + RB_AddQuadStamp: each quad becomes a
+			// camera-facing square of the same size around its centre,
+			// UVs 0..1 (also used as lightmap UVs), first vertex's colour.
+			const float *leftDir = fd->viewaxis[1], *upDir = fd->viewaxis[2];
+			for ( size_t q = 0; q + 3 < n; q += 4 )
+			{
+				float mid[3], delta[3];
+				for ( int c = 0; c < 3; c++ )
+				{
+					mid[c] = 0.25f * ( out[q].pos[c] + out[q + 1].pos[c] + out[q + 2].pos[c] + out[q + 3].pos[c] );
+				}
+				VectorSubtract( out[q].pos, mid, delta );
+				const float radius = sqrtf( DotProduct( delta, delta ) ) * 0.707f;
+				float color[4];
+				memcpy( color, out[q].color, sizeof( color ) );
+				const float sl[4] = { 1.0f, -1.0f, -1.0f, 1.0f };
+				const float su[4] = { 1.0f, 1.0f, -1.0f, -1.0f };
+				const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+				for ( int k = 0; k < 4; k++ )
+				{
+					WorldVertex &v = out[q + k];
+					for ( int c = 0; c < 3; c++ )
+					{
+						v.pos[c] = mid[c] + sl[k] * leftDir[c] * radius + su[k] * upDir[c] * radius;
+						v.normal[c] = -fd->viewaxis[0][c];
+					}
+					v.uv[0] = v.lightmapUV[0] = uvs[k][0];
+					v.uv[1] = v.lightmapUV[1] = uvs[k][1];
+					memcpy( v.color, color, sizeof( color ) );
+				}
+			}
+			break;
+		}
+		case DEFORMV_AUTOSPRITE2:
+		{
+			// Autosprite2Deform: pivot each quad about the centre line of
+			// its long axis so its face turns toward the viewer.
+			static const int edgeVerts[6][2] = { { 0, 1 }, { 0, 2 }, { 0, 3 }, { 1, 2 }, { 1, 3 }, { 2, 3 } };
+			const float *forward = fd->viewaxis[0];
+			for ( size_t q = 0, idx = 0; q + 3 < n; q += 4, idx += 6 )
+			{
+				float lengths[2] = { 1e30f, 1e30f };
+				int nums[2] = { 0, 0 };
+				for ( int j = 0; j < 6; j++ )
+				{
+					float temp[3];
+					VectorSubtract( out[q + edgeVerts[j][0]].pos, out[q + edgeVerts[j][1]].pos, temp );
+					const float l = DotProduct( temp, temp );
+					if ( l < lengths[0] )
+					{
+						nums[1] = nums[0];
+						lengths[1] = lengths[0];
+						nums[0] = j;
+						lengths[0] = l;
+					}
+					else if ( l < lengths[1] )
+					{
+						nums[1] = j;
+						lengths[1] = l;
+					}
+				}
+				float mid[2][3];
+				for ( int j = 0; j < 2; j++ )
+				{
+					const float *v1 = out[q + edgeVerts[nums[j]][0]].pos, *v2 = out[q + edgeVerts[nums[j]][1]].pos;
+					for ( int c = 0; c < 3; c++ )
+					{
+						mid[j][c] = 0.5f * ( v1[c] + v2[c] );
+					}
+				}
+				float major[3], minor[3];
+				VectorSubtract( mid[1], mid[0], major );
+				CrossProduct( major, forward, minor );
+				VectorNormalize( minor );
+				for ( int j = 0; j < 2; j++ )
+				{
+					const uint32_t a = (uint32_t)( q + edgeVerts[nums[j]][0] ), b = (uint32_t)( q + edgeVerts[nums[j]][1] );
+					const float l = 0.5f * sqrtf( lengths[j] );
+					// Keep the original winding: which way round this edge
+					// appears in the quad's own triangles.
+					int k = 0;
+					for ( ; k < 5; k++ )
+					{
+						if ( idx + k + 1 < group.indexes.size() && group.indexes[idx + k] == a && group.indexes[idx + k + 1] == b )
+						{
+							break;
+						}
+					}
+					const float sgn = ( k == 5 ) ? 1.0f : -1.0f;
+					float *v1 = out[a].pos, *v2 = out[b].pos;
+					const float m[3] = { mid[j][0], mid[j][1], mid[j][2] };
+					VectorMA( m, sgn * l, minor, v1 );
+					VectorMA( m, -sgn * l, minor, v2 );
+				}
+			}
+			break;
+		}
+		}
+	}
+}
+
 // Appends one WorldSurfaceBatch per pass of a multi-stage surface - see
 // WorldSurfaceBatch's multi-stage fields. lightmap is the surface's own
 // lightmap image (s_whiteLightmap without one).
@@ -2346,6 +2675,10 @@ void RE_LoadWorldMap( const char *name )
 			VK_AddWorldStageBatches( stagePasses, shaders[surf.shaderNum].shader, i, firstIndex,
 				(uint32_t)( cpuIndexes.size() - firstIndex ), mins, maxs, fogIndex, lightmap );
 			VK_BuildWorldSurfaceSprites( *scriptStages, cpuVerts, cpuIndexes, firstIndex, fogIndex );
+			if ( const std::vector<vkDeform_t> *deforms = VK_GetShaderDeforms( shaders[surf.shaderNum].shader ) )
+			{
+				VK_AddWorldDeformGroup( *deforms, i, cpuVerts, cpuIndexes, firstIndex );
+			}
 		}
 		else
 		{
@@ -2419,6 +2752,28 @@ void RE_LoadWorldMap( const char *name )
 			return a.stageIndex < b.stageIndex;
 		} );
 
+	// Deformed surfaces' per-frame vertex copies (VK_DeformWorldGroup):
+	// one host-visible buffer for the map, each group at its own offset.
+	{
+		uint32_t total = 0;
+		for ( WorldDeformGroup &group : s_deformGroups )
+		{
+			group.bufferBase = total;
+			total += (uint32_t)group.base.size();
+		}
+		if ( total )
+		{
+			VK_CreateBuffer( (VkDeviceSize)total * sizeof( WorldVertex ), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+				&s_deformVertexBuffer, &s_deformVertexBufferMemory );
+			vkMapMemory( vk.device, s_deformVertexBufferMemory, 0, VK_WHOLE_SIZE, 0, (void **)&s_deformVertexBufferMapped );
+			for ( const WorldDeformGroup &group : s_deformGroups )
+			{
+				memcpy( s_deformVertexBufferMapped + group.bufferBase, group.base.data(), group.base.size() * sizeof( WorldVertex ) );
+			}
+			ri.Printf( PRINT_ALL, "rd-vulkan: %d deformed surface(s), %u vertices\n", (int)s_deformGroups.size(), total );
+		}
+	}
 	VK_UploadDeviceLocalBuffer( cpuVerts.data(), cpuVerts.size() * sizeof( WorldVertex ),
 		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &s_worldVertexBuffer, &s_worldVertexBufferMemory );
 	VK_UploadDeviceLocalBuffer( cpuIndexes.data(), cpuIndexes.size() * sizeof( uint32_t ),
@@ -3005,6 +3360,15 @@ void RE_RenderScene( const refdef_t *fd )
 	int culledCount = 0;
 
 	float timeSeconds = (float)fd->time / 1000.0f;
+	// Rebuild every visible deformed surface for this frame.
+	for ( const WorldDeformGroup &group : s_deformGroups )
+	{
+		if ( !VK_AABBOutsideFrustum( group.mins, group.maxs, frustumPlanes ) )
+		{
+			VK_DeformWorldGroup( group, fd );
+		}
+	}
+	bool deformBufferBound = false;
 	// Advance this map's surface videos and upload their frames first (an
 	// upload waits for the queue, so do it before this frame's draws).
 	for ( const auto &video : s_worldVideos )
@@ -3018,6 +3382,12 @@ void RE_RenderScene( const refdef_t *fd )
 	{
 		if ( !spritesDrawn && batch.blendMode != BLEND_OPAQUE )
 		{
+			if ( deformBufferBound )
+			{
+				const VkDeviceSize zero = 0;
+				vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
+				deformBufferBound = false;
+			}
 			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
 			spritesDrawn = true;
 		}
@@ -3172,7 +3542,23 @@ void RE_RenderScene( const refdef_t *fd )
 		}
 		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
 			0, 1, set, 0, nullptr );
-		vkCmdDrawIndexed( cmd, batch.indexCount, 1, batch.firstIndex, 0, 0 );
+		// A deformed surface draws its per-frame copy: same indices, which
+		// point into the world buffer, shifted by vertexOffset onto the
+		// copy's place in s_deformVertexBuffer.
+		int32_t vertexOffset = 0;
+		const bool deformed = batch.deformGroup >= 0 && s_deformVertexBuffer;
+		if ( deformed != deformBufferBound )
+		{
+			const VkDeviceSize zero = 0;
+			vkCmdBindVertexBuffers( cmd, 0, 1, deformed ? &s_deformVertexBuffer : &s_worldVertexBuffer, &zero );
+			deformBufferBound = deformed;
+		}
+		if ( deformed )
+		{
+			const WorldDeformGroup &group = s_deformGroups[batch.deformGroup];
+			vertexOffset = (int32_t)group.bufferBase - (int32_t)group.firstVertex;
+		}
+		vkCmdDrawIndexed( cmd, batch.indexCount, 1, batch.firstIndex, vertexOffset, 0 );
 	}
 
 	if ( !spritesDrawn )
