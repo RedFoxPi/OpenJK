@@ -252,6 +252,35 @@ struct VulkanSkeleton
 static std::vector<VulkanSkeleton> s_skeletons;
 static std::unordered_map<std::string, int> s_skeletonsByName;
 
+// rd-vanilla's built-in "*default.gla" (rd-vanilla/tr_model.cpp
+// FakeGLAFile, served by RE_RegisterModels_GetDiskFile in place of a disk
+// file): one bone, identity base pose, one frame. Weapon and saber .glm
+// files name it as their skeleton (sDEFAULT_GLA_NAME, mdx_format.h), so
+// without it they had no pose: the attachment to the hand bolt was never
+// applied and they were drawn at the model origin, inside the body.
+static const byte s_fakeDefaultGLA[] =
+{
+0x32, 0x4C, 0x47, 0x41, 0x06, 0x00, 0x00, 0x00, 0x2A, 0x64, 0x65, 0x66, 0x61, 0x75, 0x6C, 0x74,
+0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x01, 0x00, 0x00, 0x00,
+0x14, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x01, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00,
+0x26, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x4D, 0x6F, 0x64, 0x56, 0x69, 0x65, 0x77, 0x20,
+0x69, 0x6E, 0x74, 0x65, 0x72, 0x6E, 0x61, 0x6C, 0x20, 0x64, 0x65, 0x66, 0x61, 0x75, 0x6C, 0x74,
+0x00, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD,
+0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD,
+0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0xCD, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00,
+0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00,
+0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFD, 0xBF, 0xFE, 0x7F, 0xFE, 0x7F, 0xFE, 0x7F,
+0x00, 0x80, 0x00, 0x80, 0x00, 0x80
+};
+
 int VK_LoadGhoul2Skeleton( const char *animName )
 {
 	std::string fileName = std::string( animName ) + ".gla";
@@ -262,19 +291,30 @@ int VK_LoadGhoul2Skeleton( const char *animName )
 	}
 
 	void *buffer = nullptr;
-	long len = ri.FS_ReadFile( fileName.c_str(), &buffer );
+	long len = 0;
+	const bool builtIn = !Q_stricmp( fileName.c_str(), sDEFAULT_GLA_NAME ".gla" );
+	if ( builtIn )
+	{
+		buffer = (void *)s_fakeDefaultGLA;
+		len = (long)sizeof( s_fakeDefaultGLA );
+	}
+	else
+	{
+		len = ri.FS_ReadFile( fileName.c_str(), &buffer );
+	}
 	if ( !buffer || len <= 0 )
 	{
 		ri.Printf( PRINT_WARNING, "rd-vulkan: VK_LoadGhoul2Skeleton: %s not found\n", fileName.c_str() );
 		return 0;
 	}
+	auto freeBuffer = [&]() { if ( !builtIn ) ri.FS_FreeFile( buffer ); };
 
 	const byte *base = (const byte *)buffer;
 	const mdxaHeader_t *hdr = (const mdxaHeader_t *)buffer;
 	if ( hdr->ident != MDXA_IDENT || hdr->version != MDXA_VERSION )
 	{
 		ri.Printf( PRINT_WARNING, "rd-vulkan: VK_LoadGhoul2Skeleton: %s is not a supported GLA (ident/version mismatch)\n", fileName.c_str() );
-		ri.FS_FreeFile( buffer );
+		freeBuffer();
 		return 0;
 	}
 
@@ -305,7 +345,7 @@ int VK_LoadGhoul2Skeleton( const char *animName )
 	// returned from, so the FS-owned buffer (freed below, same as every
 	// other loader in this file) can't be the one it reads from.
 	skel.fileData.assign( base, base + len );
-	ri.FS_FreeFile( buffer );
+	freeBuffer();
 
 	if ( s_skeletons.empty() )
 	{
@@ -940,6 +980,14 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 		return cached->second;
 	}
 	const VulkanSkin &skin = ( skinHandle > 0 && (size_t)skinHandle < s_skins.size() ) ? s_skins[skinHandle] : s_emptySkin;
+
+	// The game gives item pickups a Ghoul2 instance naming their .md3
+	// (g_items.cpp); rd-vanilla never draws it as Ghoul2 (the entity's MD3
+	// hModel takes precedence), so it's not worth a warning per call.
+	if ( COM_CompareExtension( fileName, ".md3" ) )
+	{
+		return 0;
+	}
 
 	void *buffer = nullptr;
 	long len = ri.FS_ReadFile( fileName, &buffer );
@@ -4445,9 +4493,9 @@ void VK_GetBrushEntities( std::vector<const refEntity_t *> &out )
 	out.clear();
 	for ( const refEntity_t &ent : s_sceneEntities )
 	{
-		// rd-vanilla's R_AddEntitySurfaces draws a Ghoul2 instance in
-		// preference to hModel when an entity has one.
-		if ( ent.reType == RT_MODEL && ent.hModel > VK_BRUSH_MODEL_HANDLE_BASE && !( ent.ghoul2 && ent.ghoul2->size() > 0 ) )
+		// hModel's type decides, as in rd-vanilla's R_AddEntitySurfaces
+		// (MOD_BRUSH wins over a Ghoul2 instance on the same entity).
+		if ( ent.reType == RT_MODEL && ent.hModel > VK_BRUSH_MODEL_HANDLE_BASE )
 		{
 			out.push_back( &ent );
 		}
@@ -4499,7 +4547,19 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 		{
 			continue;
 		}
-		if ( !ent.ghoul2 || ent.ghoul2->size() <= 0 )
+		// rd-vanilla's R_AddEntitySurfaces dispatches on hModel's type
+		// first: an MD3 handle draws the MD3 and a brush handle the brush
+		// (VK_DrawBrushEntities, tr_world.cpp) even when the entity also
+		// carries a Ghoul2 instance; Ghoul2 only draws for other handles.
+		// Item pickups are that case: cgame sets hModel to the item's .md3
+		// while the game's Ghoul2 instance names the same .md3, which
+		// isn't a GLM and never loads.
+		if ( ent.hModel > VK_BRUSH_MODEL_HANDLE_BASE )
+		{
+			continue;
+		}
+		const bool md3Handle = ent.hModel > VK_STATIC_MODEL_HANDLE_BASE;
+		if ( md3Handle || !ent.ghoul2 || ent.ghoul2->size() <= 0 )
 		{
 			// Static (.md3) model entity - see VulkanStaticModel's comment
 			// (this file) for what this is and the confirmed real-world case

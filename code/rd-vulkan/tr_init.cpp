@@ -2369,6 +2369,19 @@ int G2API_InitGhoul2Model( CGhoul2Info_v &ghoul2, const char *fileName, int mode
 	// implemented either (see README.md).
 	(void)modelIndex; (void)customSkin; (void)customShader; (void)modelFlags; (void)lodBias;
 
+	// rd-vanilla adds no instance (returns -1, G2_TestModelPointers) for
+	// a file that isn't a Ghoul2 model. The game initializes every item
+	// pickup with its world model, usually an .md3 (g_items.cpp), and
+	// cgame then draws the item from its MD3 hModel only when that left
+	// the entity without a Ghoul2 instance (CG_Item) - so keeping an
+	// empty slot here made every such pickup invisible. A .glm stays even
+	// when it has nothing drawable yet (it may be skinned later).
+	if ( !fileName || !fileName[0] ||
+		( !COM_CompareExtension( fileName, ".glm" ) && VK_LoadGhoul2Model( fileName, 0 ) <= 0 ) )
+	{
+		return -1;
+	}
+
 	int slot = -1;
 	for ( int i = 0; i < ghoul2.size(); i++ )
 	{

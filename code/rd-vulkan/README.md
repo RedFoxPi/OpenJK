@@ -4805,8 +4805,10 @@ screenshot timing, not projection or camera input.
 - Dynamic lights don't affect anything, models included.
 - (Multi-stage shaders are drawn now - see "Multi-stage shaders for world
   geometry" below.)
-- The player's saber hilt (an attached weapon model) isn't drawn in her
-  hand on hoth2/vjun1, where vanilla shows it.
+- (Saber hilts and other held weapons are drawn in the hand now, and item
+  pickups on the ground show up - see "Held weapons and item pickups".)
+- hoth2's ice cave (around -5300, 10400) is much brighter than vanilla,
+  where the ground there is dark grey.
 - `r_overBrightBits` (the hardware-gamma half of overbright) isn't
   implemented, so this renderer never brightens beyond vanilla's default
   look.
@@ -5194,6 +5196,45 @@ and the tauntauns survive two restarts in a row, with their animations
 still running, and the following `devmap academy1` works. The suite
 scenes are unchanged. Vanilla can't be compared headlessly here, because
 it segfaults on vid_restart under the SDL offscreen driver.
+
+## Held weapons and item pickups
+
+Two separate bugs made weapons invisible.
+
+**Held weapons and saber hilts.** In SP a held weapon is a second Ghoul2
+model in the character's `CGhoul2Info_v` (`saber_1.glm`,
+`blaster_w.glm`, ...), attached to a hand bolt with `G2API_AttachG2Model`.
+The attachment itself already worked: instrumentation showed the right
+bolt link and a plausible right-hand attach matrix. Weapon models,
+though, name `*default` as their skeleton, and that file doesn't exist on
+disk: rd-vanilla serves a built-in fake GLA for it (`FakeGLAFile`, one
+bone, identity pose, one frame, intercepted in
+`RE_RegisterModels_GetDiskFile`). Here
+`VK_LoadGhoul2Skeleton("*default")` failed ("*default.gla not found" in
+every log), so the weapon had no pose. The attach transform was never
+applied and the hilt was drawn at the model origin, inside the body.
+`VK_LoadGhoul2Skeleton` now serves vanilla's same bytes for that name.
+
+**Item pickups** (medpacks, shields, ammo, thrown weapons). The game
+gives every pickup a Ghoul2 instance from its world model
+(`g_items.cpp`), which is usually an `.md3`. rd-vanilla's
+`G2API_InitGhoul2Model` can't set that up (`G2_TestModelPointers`), so it
+adds no instance and returns -1. cgame's `CG_Item` then draws the item
+from its MD3 `hModel`, which it only uses when the entity has no Ghoul2
+instance. The Vulkan `G2API_InitGhoul2Model` always added a slot, so
+cgame chose the Ghoul2 path with `model_draw[0]` and nothing was drawn.
+Now a non-`.glm` file that fails to load gets no instance either. A
+`.glm` is still kept even when it has nothing drawable yet, since it may
+be skinned later. Related: entities are now dispatched on `hModel`'s type
+first, as in vanilla's `R_AddEntitySurfaces`. An MD3 or brush handle wins
+over a Ghoul2 instance on the same entity.
+
+**Verified** against vanilla: the hilt is in the player's right hand on
+hoth2 and vjun1 (the suite scenes), and in Kyle's hand in kor1's intro.
+It's still there after a vid_restart. hoth2's medpack, small shield and
+tripmine pickups render in the same places and shapes as vanilla's. The
+suite scenes are unchanged, and a multi-map session with vid_restart runs
+clean.
 
 ## What's actually implemented
 
