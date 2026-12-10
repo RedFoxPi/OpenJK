@@ -268,6 +268,10 @@ static std::vector<WorldDlightSurface> s_dlightSurfaces;
 static std::vector<std::vector<uint32_t>> s_dlightSurfacesByModel;
 static image_t *s_dlightImage = nullptr;
 
+// The last scene's refdef flags, for RE_GetLighting's light-amp goggles
+// case (rd-vanilla reads tr.refdef there, i.e. the last scene rendered).
+static int s_lastSceneRdflags = 0;
+
 // `videoMap` cinematics started for this map's surfaces (video name ->
 // cinematic handle), advanced every frame before the world draws and
 // stopped when the map unloads (VK_ShutdownWorld).
@@ -3565,6 +3569,7 @@ void RE_RenderScene( const refdef_t *fd )
 	}
 
 	VkCommandBuffer cmd = vk.activeCommandBuffer;
+	s_lastSceneRdflags = fd->rdflags;
 
 	float viewMatrix[16], projMatrix[16], mvp[16];
 	VK_BuildViewMatrix( fd, viewMatrix );
@@ -4351,7 +4356,10 @@ static void VK_SampleLightGrid( const float origin[3], float ambient[3], float d
 	for ( int i = 0; i < 3; i++ )
 	{
 		lightOrigin[i] = origin[i] - s_lightGridOrigin[i];
-		float v = lightOrigin[i] / s_lightGridSize[i];
+		// rd-vanilla multiplies by a stored float inverse; the same
+		// arithmetic keeps RE_GetLighting's results bit-identical.
+		const float inverseSize = 1.0f / s_lightGridSize[i];
+		float v = lightOrigin[i] * inverseSize;
 		pos[i] = (int)floorf( v );
 		frac[i] = v - (float)pos[i];
 		if ( pos[i] < 0 )
@@ -4420,6 +4428,34 @@ static void VK_SampleLightGrid( const float origin[3], float ambient[3], float d
 	VectorScale( ambient, 0.5f, ambient );
 	VectorScale( directed, 1.0f, directed );
 	VectorNormalize2( direction, dir );
+}
+
+// rd-vanilla's RE_GetLighting (tr_light.cpp): the light grid at a point -
+// ambient, directed and direction as R_SetupEntityLightingGrid computes
+// them, without the entity minimum add or clamp - or full white without a
+// light grid / with light-amp goggles. This was a stub reporting no
+// directed light. cgame takes the player's stealth light level from it
+// every frame (CG_GetPlayerLightLevel), and NPC AI decides from that
+// whether it can see the player, so under rd-vulkan enemies behaved
+// differently (and the game's random number stream diverged from
+// vanilla's, which is how this was found).
+qboolean RE_GetLighting( const vec3_t origin, vec3_t ambientLight, vec3_t directedLight, vec3_t lightDir )
+{
+	if ( !s_worldLoaded || s_lightGridData.empty() || ( s_lastSceneRdflags & RDF_doLAGoggles ) )
+	{
+		ambientLight[0] = ambientLight[1] = ambientLight[2] = 255.0f;
+		directedLight[0] = directedLight[1] = directedLight[2] = 255.0f;
+		// rd-vanilla's default tr.sunDirection (RE_LoadWorldMap_Actual).
+		lightDir[0] = 0.45f; lightDir[1] = 0.3f; lightDir[2] = 0.9f;
+		VectorNormalize( lightDir );
+		return ( s_worldLoaded && !s_lightGridData.empty() ) ? qtrue : qfalse;
+	}
+	float ambient[3], directed[3], dir[3];
+	VK_SampleLightGrid( origin, ambient, directed, dir );
+	VectorCopy( ambient, ambientLight );
+	VectorCopy( directed, directedLight );
+	VectorCopy( dir, lightDir );
+	return qtrue;
 }
 
 static uint32_t VK_PackUnorm4x8( float r, float g, float b, float a )

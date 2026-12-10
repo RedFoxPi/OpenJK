@@ -613,6 +613,7 @@ void RE_AddRefEntityToScene( const refEntity_t *re );
 // right after this call returns.
 void RE_AddPolyToScene( qhandle_t hShader, int numVerts, const polyVert_t *verts );
 void RE_AddLightToScene( const vec3_t org, float intensity, float r, float g, float b );
+qboolean RE_GetLighting( const vec3_t origin, vec3_t ambientLight, vec3_t directedLight, vec3_t lightDir );
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd );
 // Draws every poly queued this scene via RE_AddPolyToScene, plus every
 // RT_SPRITE/RT_ORIENTED_QUAD entity queued via RE_AddRefEntityToScene - see
@@ -742,6 +743,11 @@ static const int kG2BoltShift = 0;
 static const int kG2ModelShift = kG2BoltShift + kG2BoltWidth;
 static const int kG2ModelAnd = ( 1 << kG2ModelWidth ) - 1;
 static const int kG2BoltAnd = ( 1 << kG2BoltWidth ) - 1;
+// Entity bolt info (G2API_AttachEnt): rd-vanilla's ENTITY_WIDTH/
+// ENTITY_SHIFT/ENTITY_AND, above the model and bolt fields.
+static const int kG2EntityWidth = 12;
+static const int kG2EntityShift = kG2ModelShift + kG2ModelWidth;
+static const int kG2EntityAnd = ( 1 << kG2EntityWidth ) - 1;
 // The .gla's own recorded name (mdxaHeader_t::name, e.g.
 // "models/players/_humanoid/_humanoid" - no extension), read straight out
 // of VulkanSkeleton::fileData (kept resident for exactly this kind of

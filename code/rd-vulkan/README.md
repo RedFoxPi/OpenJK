@@ -3298,9 +3298,9 @@ behaviors. (Two other call sites - `g_emplaced.cpp:1069`,
 `g_misc_model.cpp:258` - are commented-out dead code, not real usage, and
 weren't counted as justification.) `G2API_AttachEnt` (cross-*entity*
 attachment via `s.boltInfo`, used only by `g_utils.cpp` for temp entities/
-effects) is a different, narrower mechanism with no evidence it affects any
-of this checkout's fixed spawn-camera test scenes, and is still deliberately
-left a stub.
+effects) is a different, narrower mechanism; it was left a stub here and
+turned out to matter - see "Explosion edge: renderer stubs that changed
+the game".
 
 **Real rd-vanilla mechanism ported** (`G2_API.cpp`'s `G2API_AttachG2Model`/
 `G2API_DetachG2Model`, `ghoul2/G2.h`'s bit-packing constants,
@@ -5611,6 +5611,50 @@ explosion are pixel-identical, and it is a reference scene now
 Not covered: shaders without a script (vanilla's implicit shader) keep the
 old single-image path, and weather and flares keep their own paths.
 
+## Explosion edge: renderer stubs that changed the game
+
+In `sp_t3_rift_explosion` a large rectangle of the fireball was cut off by
+the rock behind it in Vulkan, but not in vanilla. Same frame in both (now
+that captures are deterministic), and the cause turned out not to be
+rendering at all:
+
+- Ray casting the frame's sprites against the BSP triangles (camera,
+  field of view and sprites logged from the renderer) reproduced Vulkan's
+  cut-out exactly: those sprites really are 4 units (median) behind the
+  rock face. Vanilla's depth buffer, read back with `glReadPixels`, held
+  the same rock depths to 0.01 units, and vanilla draws the sprites with
+  the depth test on (`GL_LEQUAL`). The difference was the sprites: vanilla
+  had them elsewhere.
+- Logging every `Q_flrand`/`Q_irand` call by caller in both renderers
+  showed where the game itself diverged: an effect played through
+  `EV_PLAY_EFFECT` with a real `boltInfo` in vanilla and none in Vulkan.
+
+Two renderer functions the game calls were stubs that changed game
+behaviour, not just pictures:
+
+1. **`G2API_AttachEnt`** returned false without filling `boltInfo`.
+   `G_PlayEffect`'s model/bolt variant packs an entity, model and bolt into
+   `s.boltInfo` with it, and cgame's effect system follows that bolt every
+   frame. Every bolted effect (droid smoke, AT-ST damage, jetpacks, effects
+   on the player) played unattached, and the effect system's different path
+   changed the random number sequence for everything after. Now vanilla's
+   packing (`ENTITY/MODEL/BOLT_SHIFT`, plus a range check vanilla lacks);
+   `G2API_DetachEnt` clears it.
+2. **`RE_GetLighting`** reported no directed light. cgame stores the
+   player's stealth light level from it every frame
+   (`CG_GetPlayerLightLevel`), and NPC AI uses that to decide whether it can
+   see the player - so enemies behaved differently under rd-vulkan. Now the
+   light grid sample, as vanilla's `R_SetupEntityLightingGrid` (and its
+   full-white fallback without a grid or with light-amp goggles); the grid
+   sampling also uses vanilla's multiply-by-inverse so the values match
+   bit for bit.
+
+**Verified**: with both fixed, the game's 1925 random draws up to the
+explosion are identical in vanilla and Vulkan (they diverged at draw 1405
+before), and the explosion frame matches vanilla - same fireball, the same
+small notch at the rock - with a mean difference of 4.8 over the explosion
+region and 2.8 over the frame.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -5753,6 +5797,18 @@ been done since, see their sections above):
    different places; the `sp_t2_rancor_canyon` view matches vanilla. Worth a
    closer look at sprite distance fading.
 
+8. **Renderer stubs that change the game.** Two are fixed (see
+   "Explosion edge: renderer stubs that changed the game"), but with
+   captures deterministic, vanilla and Vulkan still diverge in some maps
+   for game reasons, not rendering: t2_rancor's player/camera position,
+   academy1's NPC positions, t2_rancor canyon's foliage (mean frame
+   difference 5-10 there, 1.2-2.5 in the other scenes). Candidates among
+   the renderer functions the game calls that are still stubs:
+   `G2API_CollisionDetect` (empty - game traces against Ghoul2 models never
+   hit), `RE_GetModelBounds` (zero bounds), `G2API_SetNewOrigin`. The
+   draw-sequence comparison used for the explosion (log `Q_flrand`/
+   `Q_irand` callers in both renderers, diff) finds the first point.
+
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does
 the same).
@@ -5776,9 +5832,9 @@ the same).
   missing: ragdoll, IK, LOD selection, gore, and tags. Surface bolts (a
   bolt naming a *surface* rather than a bone) and model-to-model attachment
   (`AttachG2Model`/`DetachG2Model`) are real now too - see "Ghoul2 surface
-  bolts"/"Ghoul2 model-to-model attachment" above. `AttachEnt` (cross-*entity* attachment,
-  a different and narrower mechanism - see "Ghoul2 model-to-model
-  attachment" above for why) is still a stub.
+  bolts"/"Ghoul2 model-to-model attachment" above, and so is `AttachEnt`
+  (cross-entity attachment for effects - see "Explosion edge: renderer
+  stubs that changed the game").
   See "Ghoul2 is not reused from rd-vanilla" below for why the animation
   system was a separate, larger task than the rest of this renderer.
 - `RE_SetRangedFog`, `R_SetTempGlobalFogColor`, and per-brush *local* fog

@@ -1874,14 +1874,7 @@ qboolean RE_RegisterImages_LevelLoadEnd( void ) { return qfalse; }
 void RE_SetWorldVisData( const byte *vis ) { (void)vis; }
 void RE_EndRegistration( void ) {}
 // RE_AddLightToScene: tr_model.cpp, with the rest of the scene queue.
-qboolean RE_GetLighting( const vec3_t org, vec3_t ambientLight, vec3_t directedLight, vec3_t lightDir )
-{
-	(void)org;
-	VectorSet( ambientLight, 1.f, 1.f, 1.f );
-	VectorSet( directedLight, 0.f, 0.f, 0.f );
-	VectorSet( lightDir, 0.f, 0.f, 1.f );
-	return qfalse;
-}
+// RE_GetLighting: tr_world.cpp, with the light grid.
 // Real formula ported directly from rd-vanilla's RB_RotatePic (tr_backend.cpp),
 // not a guess: rotates a w*h quad by `a1` degrees around the pivot (x+w, y) -
 // the same "one corner of the unrotated rect stays fixed" convention real
@@ -2191,7 +2184,31 @@ int G2API_AddBolt( CGhoul2Info *ghlInfo, const char *boneName )
 int G2API_AddBoltSurfNum( CGhoul2Info *ghlInfo, const int surfIndex ) { (void)ghlInfo; (void)surfIndex; return -1; }
 int G2API_AddSurface( CGhoul2Info *ghlInfo, int surfaceNumber, int polyNumber, float bi, float bj, int lod ) { (void)ghlInfo; (void)surfaceNumber; (void)polyNumber; (void)bi; (void)bj; (void)lod; return -1; }
 void G2API_AnimateG2Models( CGhoul2Info_v &ghoul2, int t, CRagDollUpdateParams *p ) { (void)ghoul2; (void)t; (void)p; }
-qboolean G2API_AttachEnt( int *boltInfo, CGhoul2Info *ghlInfoTo, int toBoltIndex, int entNum, int toModelNum ) { (void)boltInfo; (void)ghlInfoTo; (void)toBoltIndex; (void)entNum; (void)toModelNum; return qfalse; }
+// rd-vanilla's G2API_AttachEnt (G2_API.cpp): pack a bolt on an entity's
+// model into the boltInfo an effect is attached by (G_PlayEffect's
+// model/bolt variant -> EV_PLAY_EFFECT -> CFxScheduler, which follows the
+// bolt every frame through G2API_GetBoltMatrix). This was a stub that left
+// boltInfo untouched, so every bolted effect - droid smoke, AT-ST damage,
+// jetpacks, effects on the player - played unattached, which also sent the
+// effect system down a different path and changed its random draws (how
+// it was found: an explosion's particles landed elsewhere than vanilla's).
+qboolean G2API_AttachEnt( int *boltInfo, CGhoul2Info *ghlInfoTo, int toBoltIndex, int entNum, int toModelNum )
+{
+	if ( !boltInfo || !ghlInfoTo || ghlInfoTo->mModelindex == -1 )
+	{
+		return qfalse;
+	}
+	// A bolt that exists and resolves to a bone or a surface; vanilla
+	// doesn't range-check toBoltIndex, this does.
+	if ( toBoltIndex < 0 || (size_t)toBoltIndex >= ghlInfoTo->mBltlist.size() ||
+		( ghlInfoTo->mBltlist[toBoltIndex].boneNumber == -1 && ghlInfoTo->mBltlist[toBoltIndex].surfaceNumber == -1 ) )
+	{
+		return qfalse;
+	}
+	*boltInfo = ( ( toBoltIndex & kG2BoltAnd ) << kG2BoltShift ) | ( ( toModelNum & kG2ModelAnd ) << kG2ModelShift ) |
+		( ( entNum & kG2EntityAnd ) << kG2EntityShift );
+	return qtrue;
+}
 // Real model-to-model attachment now (see VK_DrawGhoul2Entities's own
 // comment, tr_model.cpp, for how mModelBoltLink is actually consumed at
 // draw time) - same encoding as rd-vanilla's real G2API_AttachG2Model
@@ -2229,7 +2246,8 @@ void G2API_CollisionDetect( CCollisionRecord *collRecMap, CGhoul2Info_v &ghoul2,
 }
 void G2API_CleanGhoul2Models( CGhoul2Info_v &ghoul2 ) { ghoul2.clear(); }
 void G2API_CopyGhoul2Instance( CGhoul2Info_v &from, CGhoul2Info_v &to, int modelIndex ) { (void)from; (void)to; (void)modelIndex; }
-void G2API_DetachEnt( int *boltInfo ) { (void)boltInfo; }
+// rd-vanilla's G2API_DetachEnt: an entity bolt info of 0 means unattached.
+void G2API_DetachEnt( int *boltInfo ) { if ( boltInfo ) { *boltInfo = 0; } }
 qboolean G2API_DetachG2Model( CGhoul2Info *ghlInfo ) { if ( !ghlInfo ) return qfalse; ghlInfo->mModelBoltLink = -1; return qtrue; }
 qboolean G2API_GetAnimFileName( CGhoul2Info *ghlInfo, char **filename ) { (void)ghlInfo; if ( filename ) *filename = nullptr; return qfalse; }
 // Real rd-vanilla returns a .glm handle's mdxm->animName, and "" for any
