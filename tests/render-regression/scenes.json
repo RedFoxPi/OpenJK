@@ -67,7 +67,6 @@
       "wait_ms": 6000,
       "extra_set": {"fixedtime": 16, "cg_thirdperson": 1},
       "commands": ["helpusobi 1", "setForceAll 3", "force_protect", "waittime 700"],
-      "reference_downsample": 16,
       "notes": "Force protect shell: entity customShader with deformVertexes wave, additive stages, rgbGen entity tint, tcGen environment."
     },
     {
@@ -96,6 +95,15 @@
       "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 60, "cg_thirdPersonPitchOffset": 30},
       "commands": ["helpusobi 1", "setviewpos 2261 6820 2900 270", "give all", "weapon 1", "waittime 5000"],
       "notes": "Lit saber in the player's hand: the blade placed from the hand-bolted saber model's *blade1 tag, its glow shader (one stage mapping yellow_glow2, not the same-named yellow_glow.tga), and its dynamic light on the floor and the player."
+    },
+    {
+      "id": "sp_t3_rift_explosion",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 90, "cg_thirdPersonRange": 140},
+      "commands": ["helpusobi 1", "setviewpos 2261 6820 2900 270", "waittime 1500", "fx play env/med_explode", "waittime 1100"],
+      "notes": "An explosion effect (fx play env/med_explode): FX particles whose shader is script-only and multi-stage (gfx/exp/explosion1 and friends: two additive, cross-fading oneshotanimMap stages), drawn stage by stage; sparks; the effect's dynamic light on the rock."
     },
     {
       "id": "sp_hoth2_cave",

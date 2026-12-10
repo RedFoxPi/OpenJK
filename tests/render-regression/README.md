@@ -89,16 +89,21 @@ writes `reference | current | heat map` images for every failing scene to
 difference x4, red where a pixel differs by more than 16). Pass
 `--all-images` to `reference.py check` to get them for passing scenes too.
 
-**Why not pixel-exact.** Two captures of the same build differ slightly
-even with `fixedtime`: the client's time syncs to server snapshots with a
-few milliseconds of jitter, so animation poses, weather particles and fog
-puffs move a little (measured: up to 0.5% of pixels on vjun1/hoth2; the
-menu and academy1 come out identical). capture.py removes what it can for
-every scene: `sv_randomSeed 1` fixes the game's `rand()` seed (otherwise
-taken from the clock, `server/sv_game.cpp`), and
-`cg_thirdPersonCameraDamp`/`cg_thirdPersonTargetDamp 1` turn off the
-third-person camera lag, which otherwise settles differently and shifted
-the whole of t3_rift's view between runs. So each scene is compared on a 4x4 box-downsampled
+**Why not pixel-exact.** Until recently, two captures of the same build
+differed noticeably: `fixedtime` was silently dropped at every map load
+(see "`fixedtime` was reset at map load" below), so map scenes ran on the
+real clock - 14-17 ms frames, a 200 ms jump while loading - and AI,
+animation, effects and anything drawing random numbers came out
+differently each run. capture.py now enables `helpusobi` before the map
+loads, which keeps `fixedtime` in force: frame timing, the game's random
+draws and, for example, an explosion effect are then identical between
+runs. Other per-scene settings remove further variation: `sv_randomSeed 1`
+fixes the game's `rand()` seed (otherwise taken from the clock,
+`server/sv_game.cpp`), and `cg_thirdPersonCameraDamp`/
+`cg_thirdPersonTargetDamp 1` turn off the third-person camera lag. Some
+things still run on the wall clock in vanilla's design (2D shader time,
+cinematics such as the menu's star field), so the comparison still allows
+for noise. So each scene is compared on a 4x4 box-downsampled
 image, per-pixel maximum channel difference, using three metrics:
 
 | metric   | what it is                                            | catches |
@@ -112,9 +117,11 @@ of its three capture runs: 2.5x that noise, with floors of 0.5 (`mean`), 0.2%
 (`frac16`) and 12 (`blob`). Scenes that capture identically get exactly
 the floors. A scene with fine detail that is inherently time-varying can
 ask for coarser comparison with `"reference_downsample"` in scenes.json:
-`sp_t2_rancor_protect` uses 16, because the shell's caustics rotate at
-600 degrees per second. That still catches the shell going missing or
-changing colour or shape, but not the pattern's phase.
+`sp_menu` uses 8, because its cursor glow and star-field video run on the
+wall clock. (`sp_t2_rancor_protect` used 16 for the phase of its rotating
+caustics, before `fixedtime` was kept in force; it is exact now.) Since
+that fix every map scene captures identically, so they all sit at the
+floors.
 
 **What it catches (measured).** With three regressions injected into
 rd-vulkan at once (brush models not drawn, global fog density 2.354 ->
@@ -244,6 +251,21 @@ indoor+outdoor static geometry with a skeletal NPC, snow/outdoor terrain,
 foliage/vegetation, dark atmospheric lighting/fog, and both the SP and MP
 renderer code copies (`code/rd-vanilla` vs `codemp/rd-vanilla` are
 separate, independently-maintained copies of the same renderer).
+
+**`fixedtime` was reset at map load.** `fixedtime` is a cheat cvar. When
+the client joins a server that doesn't report `helpUsObi` (SP's cheat
+switch), `CL_SystemInfoChanged` (`client/cl_parse.cpp`) and `CL_InitCGame`
+(`client/cl_cgame.cpp`) call `Cvar_SetCheatState`, which resets every
+cheat cvar to its default. `+devmap` doesn't set `helpUsObi`, so the
+startup `+set fixedtime 16` lasted only until the map loaded. Found by
+logging simulated time per frame: frames of 14, 15 and 17 ms after load
+instead of 16, differently in every run. capture.py now passes
+`+set helpusobi 1` before the map for every map scene; with it, the
+per-frame trace of two runs is identical, and so is the sequence of random
+draws the game and effect system make (`Q_flrand`/`Q_irand`, which
+nothing seeds - they start from the same constant every run). The scenes'
+own `helpusobi 1` commands (needed for `setviewpos` etc.) predate this and
+are now redundant but harmless.
 
 **Every map-based scene sets `fixedtime` (currently `16`, i.e. a fixed
 16ms/frame simulated timestep) via `extra_set`** - this is what makes

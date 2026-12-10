@@ -9,7 +9,7 @@
     "noise": {
       "blob": 0,
       "frac16": 0.0,
-      "mean": 0.0018
+      "mean": 0.0
     }
   },
   "sp_hoth2_cave": {
@@ -20,22 +20,22 @@
       "mean": 0.5
     },
     "noise": {
-      "blob": 4,
-      "frac16": 0.0002,
-      "mean": 0.13266666666666665
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
     }
   },
   "sp_hoth2_spawn": {
     "downsample": 4,
     "limits": {
-      "blob": 52,
-      "frac16": 0.006750000000000001,
-      "mean": 5.901
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
     },
     "noise": {
-      "blob": 21,
-      "frac16": 0.0027,
-      "mean": 2.3604
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
     }
   },
   "sp_kor1_intro": {
@@ -43,12 +43,12 @@
     "limits": {
       "blob": 12,
       "frac16": 0.002,
-      "mean": 2.455916666666667
+      "mean": 0.5
     },
     "noise": {
-      "blob": 5,
-      "frac16": 0.0007333333333333333,
-      "mean": 0.9823666666666667
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
     }
   },
   "sp_menu": {
@@ -61,7 +61,7 @@
     "noise": {
       "blob": 0,
       "frac16": 0.0,
-      "mean": 0.0104
+      "mean": 0.012266666666666667
     }
   },
   "sp_t2_rancor_canyon": {
@@ -72,35 +72,48 @@
       "mean": 0.5
     },
     "noise": {
-      "blob": 2,
-      "frac16": 6.666666666666667e-05,
-      "mean": 0.06023333333333333
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
     }
   },
   "sp_t2_rancor_protect": {
-    "downsample": 16,
+    "downsample": 4,
     "limits": {
-      "blob": 85,
-      "frac16": 0.06973684210526315,
-      "mean": 2.9539473684210527
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
     },
     "noise": {
-      "blob": 34,
-      "frac16": 0.027894736842105264,
-      "mean": 1.181578947368421
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
     }
   },
   "sp_t2_rancor_spawn": {
     "downsample": 4,
     "limits": {
-      "blob": 58,
-      "frac16": 0.002916666666666667,
+      "blob": 12,
+      "frac16": 0.002,
       "mean": 0.5
     },
     "noise": {
-      "blob": 23,
-      "frac16": 0.0011666666666666668,
-      "mean": 0.05316666666666667
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_rift_explosion": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
     }
   },
   "sp_t3_rift_forcesight": {
@@ -113,20 +126,20 @@
     "noise": {
       "blob": 0,
       "frac16": 0.0,
-      "mean": 0.011766666666666667
+      "mean": 0.0
     }
   },
   "sp_t3_rift_saber": {
     "downsample": 4,
     "limits": {
-      "blob": 70,
-      "frac16": 0.002416666666666667,
+      "blob": 12,
+      "frac16": 0.002,
       "mean": 0.5
     },
     "noise": {
-      "blob": 28,
-      "frac16": 0.0009666666666666667,
-      "mean": 0.09313333333333333
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
     }
   },
   "sp_t3_rift_spawn": {
@@ -139,33 +152,33 @@
     "noise": {
       "blob": 0,
       "frac16": 0.0,
-      "mean": 0.0036666666666666666
+      "mean": 0.0
     }
   },
   "sp_vjun1_spawn": {
     "downsample": 4,
     "limits": {
-      "blob": 208,
-      "frac16": 0.00975,
-      "mean": 0.7682500000000001
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
     },
     "noise": {
-      "blob": 83,
-      "frac16": 0.0039,
-      "mean": 0.3073
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
     }
   },
   "sp_yavin1_spawn": {
     "downsample": 4,
     "limits": {
       "blob": 12,
-      "frac16": 0.0020833333333333333,
-      "mean": 0.69975
+      "frac16": 0.002,
+      "mean": 0.5
     },
     "noise": {
-      "blob": 5,
-      "frac16": 0.0008333333333333334,
-      "mean": 0.2799
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
     }
   }
 }

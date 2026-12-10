@@ -5594,15 +5594,19 @@ alphaGen says otherwise.
 
 **Verified** against vanilla with `fx play env/med_explode` in t3_rift at
 900, 1100 and 1400 ms: fireball, smoke and the orange light on the rock in
-both. Particle delays and lifetimes are random, so no two runs match frame
-by frame; mean brightness over the explosion region was 52.6-85.2 across
-two vanilla runs and 58.5-84.2 in Vulkan, averaging 74.6 vs 73.9 over
-the three moments. `env/lbolt1` and `repeater/concussion` (bolt1 on a line,
-shock_ripple on a cylinder) show the same features in both. A reference
-scene for the explosion was tried and dropped: its run-to-run noise
-(blob 233 at 16x16 blocks) is larger than the difference a missing
-explosion makes. All 13 reference scenes pass; recording time with an
-explosion running is ~2 ms, as elsewhere.
+both. Mean brightness over the explosion region averaged 74.6 (vanilla)
+vs 73.9 (Vulkan) over the three moments. `env/lbolt1` and
+`repeater/concussion` (bolt1 on a line, shock_ripple on a cylinder) show
+the same features in both. Recording time with an explosion running is
+~2 ms, as elsewhere.
+
+Those comparisons varied a lot from run to run (52.6-85.2 between two
+vanilla runs), which first looked like effect randomness. It wasn't: the
+capture harness lost `fixedtime` at every map load (a cheat cvar, reset
+because `helpUsObi` wasn't set - see tests/render-regression/README.md),
+so frames ran on the real clock. With that fixed, two runs of the
+explosion are pixel-identical, and it is a reference scene now
+(`sp_t3_rift_explosion`).
 
 Not covered: shaders without a script (vanilla's implicit shader) keep the
 old single-image path, and weather and flares keep their own paths.
