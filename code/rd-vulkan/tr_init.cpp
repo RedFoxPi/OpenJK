@@ -38,6 +38,7 @@ cvar_t *com_buildScript = nullptr;
 cvar_t *r_lodbias = nullptr;
 cvar_t *r_ghoul2AnimDebug = nullptr;
 cvar_t *r_mapOverBrightBits = nullptr;
+cvar_t *r_dynamiclight = nullptr;
 
 extern void R_InitFonts( void );
 extern void R_ShutdownFonts( void );
@@ -965,6 +966,8 @@ static void VK_CreateUiPipeline( void )
 // Embedded SPIR-V for the 3D world pipeline (tr_world.cpp - static, opaque,
 // unlit BSP geometry only, see README.md).
 #include "world_vert_spv.h"
+#include "dlight_vert_spv.h"
+#include "dlight_frag_spv.h"
 #include "world_frag_spv.h"
 
 static void VK_CreateWorldPipeline( void )
@@ -1222,6 +1225,8 @@ static void VK_CreateWorldPipeline( void )
 	// Kept for VK_GetWorldStagePipeline; destroyed in the shutdown path.
 	vk.worldVertModule = vertModule;
 	vk.worldFragModule = fragModule;
+	vk.dlightVertModule = VK_CreateShaderModule( dlight_vert_spv, sizeof( dlight_vert_spv ) );
+	vk.dlightFragModule = VK_CreateShaderModule( dlight_frag_spv, sizeof( dlight_frag_spv ) );
 }
 
 // Per-stage world pipelines (multi-stage shaders, RE_LoadWorldMap), keyed by
@@ -1232,14 +1237,14 @@ static void VK_CreateWorldPipeline( void )
 static std::unordered_map<uint32_t, VkPipeline> s_worldStagePipelines;
 
 VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
-	bool polygonOffset )
+	bool polygonOffset, bool dlight )
 {
 	if ( !blend )
 	{
 		src = VK_BLEND_FACTOR_ONE;
 		dst = VK_BLEND_FACTOR_ZERO;
 	}
-	const uint32_t key = ( blend ? 1u : 0u ) | ( depthWrite ? 2u : 0u ) | ( culled ? 4u : 0u ) | ( polygonOffset ? 8u : 0u ) |
+	const uint32_t key = ( blend ? 1u : 0u ) | ( depthWrite ? 2u : 0u ) | ( culled ? 4u : 0u ) | ( polygonOffset ? 8u : 0u ) | ( dlight ? 16u : 0u ) |
 		( (uint32_t)src << 8 ) | ( (uint32_t)dst << 16 );
 	auto it = s_worldStagePipelines.find( key );
 	if ( it != s_worldStagePipelines.end() )
@@ -1250,11 +1255,11 @@ VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFacto
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	stages[0].module = vk.worldVertModule;
+	stages[0].module = dlight ? vk.dlightVertModule : vk.worldVertModule;
 	stages[0].pName = "main";
 	stages[1] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-	stages[1].module = vk.worldFragModule;
+	stages[1].module = dlight ? vk.dlightFragModule : vk.worldFragModule;
 	stages[1].pName = "main";
 
 	VkVertexInputBindingDescription binding = { 0, sizeof( WorldVertex ), VK_VERTEX_INPUT_RATE_VERTEX };
@@ -1299,8 +1304,9 @@ VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFacto
 	depthStencil.depthTestEnable = VK_TRUE;
 	depthStencil.depthWriteEnable = depthWrite ? VK_TRUE : VK_FALSE;
 	// LEQUAL like rd-vanilla: a shader's later stages redraw the same
-	// triangles and must pass against the depth the first stage wrote.
-	depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	// triangles and must pass against the depth the first stage wrote. The
+	// dlight pass is GLS_DEPTHFUNC_EQUAL, so alpha-tested holes stay unlit.
+	depthStencil.depthCompareOp = dlight ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL;
 
 	// glBlendFunc's factors apply to colour and alpha alike.
 	VkPipelineColorBlendAttachmentState blendAttachment = {};
@@ -1567,6 +1573,9 @@ void R_Init( void )
 	// Same name/default/flags as rd-vanilla's registration (tr_init.cpp).
 	// Read by VK_ColorShiftLightingBytes (tr_world.cpp) when a map loads.
 	r_mapOverBrightBits = ri.Cvar_Get( "r_mapOverBrightBits", "0", CVAR_ARCHIVE_ND | CVAR_LATCH );
+	// rd-vanilla's switch for dynamic lights (RE_RenderScene drops the
+	// scene's dlights when it is 0).
+	r_dynamiclight = ri.Cvar_Get( "r_dynamiclight", "1", CVAR_ARCHIVE );
 
 	R_ImageLoader_Init();
 	R_InitFonts();
@@ -1636,6 +1645,10 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	if ( vk.worldFragModule ) vkDestroyShaderModule( vk.device, vk.worldFragModule, nullptr );
 	vk.worldVertModule = VK_NULL_HANDLE;
 	vk.worldFragModule = VK_NULL_HANDLE;
+	if ( vk.dlightVertModule ) vkDestroyShaderModule( vk.device, vk.dlightVertModule, nullptr );
+	if ( vk.dlightFragModule ) vkDestroyShaderModule( vk.device, vk.dlightFragModule, nullptr );
+	vk.dlightVertModule = VK_NULL_HANDLE;
+	vk.dlightFragModule = VK_NULL_HANDLE;
 	if ( vk.worldPipelineAlphaCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAlphaCulled, nullptr );
 	if ( vk.worldPipelineAdditiveCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAdditiveCulled, nullptr );
 	if ( vk.worldPipelineAlphaDepthWriteCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAlphaDepthWriteCulled, nullptr );
@@ -1827,10 +1840,7 @@ qboolean RE_RegisterModels_LevelLoadEnd( qboolean bDeleteEverythingNotUsedThisLe
 qboolean RE_RegisterImages_LevelLoadEnd( void ) { return qfalse; }
 void RE_SetWorldVisData( const byte *vis ) { (void)vis; }
 void RE_EndRegistration( void ) {}
-// Real implementation in tr_model.cpp, alongside the rest of this
-// renderer's per-frame scene-queue handling (RE_AddRefEntityToScene/
-// RE_ClearScene) - see VK_DrawScenePolys there.
-void RE_AddLightToScene( const vec3_t org, float intensity, float r, float g, float b ) { (void)org; (void)intensity; (void)r; (void)g; (void)b; }
+// RE_AddLightToScene: tr_model.cpp, with the rest of the scene queue.
 qboolean RE_GetLighting( const vec3_t org, vec3_t ambientLight, vec3_t directedLight, vec3_t lightDir )
 {
 	(void)org;
@@ -2326,13 +2336,21 @@ qboolean G2API_GetBoltMatrix( CGhoul2Info_v &ghoul2, const int modelIndex, const
 	if ( modelIndex >= 0 && modelIndex < ghoul2.size() )
 	{
 		CGhoul2Info &ghlInfo = ghoul2[modelIndex];
+		// A model attached to a sibling (a held weapon on the hand bolt)
+		// is posed from that bolt, as it's drawn - rd-vanilla builds the
+		// whole instance's skeleton, attachments included, before reading
+		// a bolt (G2_ConstructGhoulSkeleton).
+		mdxaBone_t attachBase;
+		const bool hasAttachBase = VK_GetGhoul2AttachBase( ghoul2, modelIndex, g_vkGhoul2LastRenderTime, &attachBase );
 		if ( boltIndex >= 0 && (size_t)boltIndex < ghlInfo.mBltlist.size() && ghlInfo.mBltlist[boltIndex].boneNumber >= 0 )
 		{
-			ok = VK_GetGhoul2BoneCurrentPoseMat( (int)ghlInfo.mModel, &ghlInfo, ghlInfo.mBltlist[boltIndex].boneNumber, g_vkGhoul2LastRenderTime, &bolt );
+			ok = VK_GetGhoul2BoneCurrentPoseMat( (int)ghlInfo.mModel, &ghlInfo, ghlInfo.mBltlist[boltIndex].boneNumber, g_vkGhoul2LastRenderTime, &bolt,
+				hasAttachBase ? &attachBase : nullptr );
 		}
 		else if ( boltIndex >= 0 && (size_t)boltIndex < ghlInfo.mBltlist.size() && ghlInfo.mBltlist[boltIndex].surfaceNumber >= 0 )
 		{
-			ok = VK_GetGhoul2SurfaceBoltMatrix( (int)ghlInfo.mModel, ghlInfo.mBltlist[boltIndex].surfaceNumber, &ghlInfo, g_vkGhoul2LastRenderTime, &bolt );
+			ok = VK_GetGhoul2SurfaceBoltMatrix( (int)ghlInfo.mModel, ghlInfo.mBltlist[boltIndex].surfaceNumber, &ghlInfo, g_vkGhoul2LastRenderTime, &bolt,
+				hasAttachBase ? &attachBase : nullptr );
 		}
 		if ( ok )
 		{
@@ -2397,7 +2415,14 @@ int G2API_GetParentSurface( CGhoul2Info *ghlInfo, const int index ) { (void)ghlI
 qboolean G2API_GetRagBonePos( CGhoul2Info_v &ghoul2, const char *boneName, vec3_t pos, vec3_t entAngles, vec3_t entPos, vec3_t entScale ) { (void)ghoul2; (void)boneName; (void)entAngles; (void)entPos; (void)entScale; VectorClear( pos ); return qfalse; }
 int G2API_GetSurfaceIndex( CGhoul2Info *ghlInfo, const char *surfaceName ) { (void)ghlInfo; (void)surfaceName; return -1; }
 char *G2API_GetSurfaceName( CGhoul2Info *ghlInfo, int surfNumber ) { (void)ghlInfo; (void)surfNumber; return nullptr; }
-int G2API_GetSurfaceRenderStatus( CGhoul2Info *ghlInfo, const char *surfaceName ) { (void)ghlInfo; (void)surfaceName; return -1; }
+int G2API_GetSurfaceRenderStatus( CGhoul2Info *ghlInfo, const char *surfaceName )
+{
+	if ( !ghlInfo || !surfaceName )
+	{
+		return -1;
+	}
+	return VK_GetGhoul2SurfaceRenderStatus( ghlInfo->mModel, ghlInfo->mSlist, surfaceName );
+}
 int G2API_GetTime( int argTime ) { return argTime; }
 // Faithful copy of rd-vanilla's real G2API_GiveMeVectorFromMatrix
 // (G2_API.cpp) - extracts a bolt matrix's origin (translation column) or

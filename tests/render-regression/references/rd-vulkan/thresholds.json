@@ -116,6 +116,19 @@
       "mean": 0.011366666666666667
     }
   },
+  "sp_t3_rift_saber": {
+    "downsample": 4,
+    "limits": {
+      "blob": 70,
+      "frac16": 0.002416666666666667,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 28,
+      "frac16": 0.0009666666666666667,
+      "mean": 0.09313333333333333
+    }
+  },
   "sp_t3_rift_spawn": {
     "downsample": 4,
     "limits": {

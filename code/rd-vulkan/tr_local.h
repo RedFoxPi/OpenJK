@@ -65,6 +65,7 @@ extern cvar_t *r_lodbias;
 // renderer" directly, without re-deriving throwaway prints each time.
 extern cvar_t *r_ghoul2AnimDebug;
 extern cvar_t *r_mapOverBrightBits;
+extern cvar_t *r_dynamiclight;
 
 #define MAX_VK_IMAGES 4096
 // vk.worldDescriptorPool/vk.ghoul2DescriptorPool's maxSets - deliberately a
@@ -260,8 +261,8 @@ struct PolyVertex
 //                (snorm8); top byte: per-draw flags (stage colour sources,
 //                tcGen environment/lightmap, specular - see world.vert)
 //   ambientPacked/directedPacked  a model's light-grid ambient/directed
-//                light (unorm8; ambient alpha = "lit" flag, directed alpha
-//                = lit alpha), or for an unlit pass directedPacked is the
+//                light (unorm8; ambient alpha = "lit" flag and directed
+//                scale A/64, directed alpha = lit alpha), or for an unlit pass directedPacked is the
 //                stage colour.
 struct vkWorldPushConstants_t
 {
@@ -400,6 +401,10 @@ typedef struct
 	uint32_t statsWorldDraws = 0;
 	VkShaderModule worldVertModule = VK_NULL_HANDLE;
 	VkShaderModule worldFragModule = VK_NULL_HANDLE;
+	// dlight.vert/frag, the world's dynamic light pass
+	// (VK_GetWorldStagePipeline's dlight variant).
+	VkShaderModule dlightVertModule = VK_NULL_HANDLE;
+	VkShaderModule dlightFragModule = VK_NULL_HANDLE;
 	VkSampler worldSampler = VK_NULL_HANDLE;
 	// Real `clampmap` addressing - see VK_GetShaderClampMap's own comment
 	// (tr_shader.cpp) and VK_BuildWorldDescriptorSet (tr_world.cpp), the
@@ -586,6 +591,7 @@ void RE_AddRefEntityToScene( const refEntity_t *re );
 // real RE_AddPolyToScene (tr_scene.cpp): callers routinely reuse/free verts
 // right after this call returns.
 void RE_AddPolyToScene( qhandle_t hShader, int numVerts, const polyVert_t *verts );
+void RE_AddLightToScene( const vec3_t org, float intensity, float r, float g, float b );
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd );
 // Draws every poly queued this scene via RE_AddPolyToScene, plus every
 // RT_SPRITE/RT_ORIENTED_QUAD entity queued via RE_AddRefEntityToScene - see
@@ -639,6 +645,19 @@ int VK_BrushModelIndex( const char *name );
 bool VK_BrushModelBounds( qhandle_t handle, float mins[3], float maxs[3] );
 // Scene entities that draw an inline BSP model (tr_model.cpp).
 void VK_GetBrushEntities( std::vector<const refEntity_t *> &out );
+
+// Dynamic lights queued for the current scene by RE_AddLightToScene
+// (tr_model.cpp; cleared with the entities by RE_ClearScene) - rd-vanilla's
+// dlight_t: world-space origin, radius (the `intensity` argument) and colour
+// (0..1). Empty when r_dynamiclight is 0. Read by the entity lighting
+// (VK_SetEntityLightingPush) and the world's dlight pass (tr_world.cpp).
+struct vkDlight_t
+{
+	float origin[3];
+	float radius;
+	float color[3];
+};
+const std::vector<vkDlight_t> &VK_GetSceneDlights( void );
 // Loads (or returns the cached index of, if already loaded with the same
 // skinHandle) the .glm at fileName. skinHandle (from VK_RegisterSkin, or 0
 // for "no skin") selects per-surface texture overrides for models whose own
@@ -659,6 +678,7 @@ int VK_RegisterSkin( const char *name );
 // Returns -1 if not found (unknown name, or modelCacheIndex isn't a real
 // Ghoul2 model - a VulkanStaticModel's empty surfaceNames always misses).
 int VK_FindGhoul2SurfaceIndex( int modelCacheIndex, const char *surfaceName, unsigned int *outBaseFlags );
+int VK_GetGhoul2SurfaceRenderStatus( int modelCacheIndex, const surfaceInfo_v &slist, const char *surfaceName );
 // Bolt support (see VulkanSkeleton's comment in tr_model.cpp) - used by
 // G2API_AddBolt/G2API_GetBoltMatrix below. modelCacheIndex is a
 // VK_LoadGhoul2Model return value (i.e. CGhoul2Info::mModel).
@@ -670,14 +690,23 @@ int VK_FindGhoul2SurfaceIndex( int modelCacheIndex, const char *surfaceName, uns
 // untouched) on any invalid index.
 int VK_FindGhoul2Bone( int modelCacheIndex, const char *boneName );
 bool VK_GetGhoul2BoneBasePoseMat( int modelCacheIndex, int boneIndex, mdxaBone_t *out );
-bool VK_GetGhoul2BoneCurrentPoseMat( int modelCacheIndex, const CGhoul2Info *ghlInfo, int boneIndex, int currentTime, mdxaBone_t *out );
+bool VK_GetGhoul2BoneCurrentPoseMat( int modelCacheIndex, const CGhoul2Info *ghlInfo, int boneIndex, int currentTime, mdxaBone_t *out,
+	const mdxaBone_t *attachBase = nullptr );
 // Surface-bolt counterpart to VK_GetGhoul2BoneCurrentPoseMat, for a bolt
 // whose boltInfo_t has a surfaceNumber instead of a boneNumber - see this
 // function's own comment (tr_model.cpp) for the real formula it ports and
 // why. Returns false (leaving *out untouched) if surfIndex isn't a real
 // G2SURFACEFLAG_ISBOLT surface on this model (VulkanGhoul2Model::
 // tagTriangles has no entry for it) or any other invalid input.
-bool VK_GetGhoul2SurfaceBoltMatrix( int modelCacheIndex, int surfIndex, const CGhoul2Info *ghlInfo, int currentTime, mdxaBone_t *out );
+bool VK_GetGhoul2SurfaceBoltMatrix( int modelCacheIndex, int surfIndex, const CGhoul2Info *ghlInfo, int currentTime, mdxaBone_t *out,
+	const mdxaBone_t *attachBase = nullptr );
+// The pose seed of sub-model subModelIdx of an instance when it is attached
+// to a sibling (G2API_AttachG2Model's mModelBoltLink): that sibling's current
+// bolt matrix (itself following its own attachment). False for the root
+// sub-model, an unattached one, or an unresolvable bolt. Used by both the
+// draw path and G2API_GetBoltMatrix, so a bolt on an attached model (a held
+// saber's *blade1) is where the model is drawn.
+bool VK_GetGhoul2AttachBase( const CGhoul2Info_v &ghoul2, int subModelIdx, int currentTime, mdxaBone_t *out, int depth = 0 );
 // CGhoul2Info::mModelBoltLink's bit-packing (model-to-model attachment,
 // G2API_AttachG2Model/G2API_DetachG2Model in tr_init.cpp, consumed at draw
 // time by VK_DrawGhoul2Entities in tr_model.cpp) - same encoding as
@@ -970,9 +999,10 @@ VkPipeline VK_GetUiStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor d
 // or nullptr for world geometry.
 void VK_StageTexMatrix( const vkShaderStage_t &stage, float timeSeconds, const float *entityTexCoord, float m[6] );
 // A world pipeline for one shader stage's blend/depth/cull state, created
-// on first use and cached (tr_init.cpp).
+// on first use and cached (tr_init.cpp). dlight: dlight.vert/frag with
+// depth-equal testing instead (the world dlight pass, tr_world.cpp).
 VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
-	bool polygonOffset = false );
+	bool polygonOffset = false, bool dlight = false );
 // Cinematics (tr_image.cpp): scratch images, videoMap shaders.
 image_t *VK_GetScratchImage( int client );
 qhandle_t VK_GetScratchHandle( int client );

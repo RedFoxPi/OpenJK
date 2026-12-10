@@ -188,6 +188,9 @@ struct VulkanGhoul2Model
 	// Empty for a VulkanStaticModel (plain .md3, no surface hierarchy).
 	std::vector<std::string> surfaceNames;
 	std::vector<unsigned int> surfaceFlags;
+	// Each surface's parent in the .glm surface hierarchy (-1 for the
+	// root), for G2API_GetSurfaceRenderStatus's NODESCENDANTS walk.
+	std::vector<int> surfaceParents;
 	// Bind-pose "tag triangle" (bindPos + bone weights, no UV) for every
 	// G2SURFACEFLAG_ISBOLT surface, keyed by its original surface index -
 	// see VK_GetGhoul2SurfaceBoltMatrix's own comment for what this drives,
@@ -1049,6 +1052,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	std::vector<std::string> surfaceNames( hdr->numSurfaces );
 	std::vector<std::string> surfaceShaders( hdr->numSurfaces );
 	std::vector<unsigned int> surfaceFlags( hdr->numSurfaces, 0 );
+	std::vector<int> surfaceParents( hdr->numSurfaces, -1 );
 	const mdxmSurfHierarchy_t *surfInfo = (const mdxmSurfHierarchy_t *)( base + hdr->ofsSurfHierarchy );
 	for ( int i = 0; i < hdr->numSurfaces; i++ )
 	{
@@ -1059,6 +1063,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 			surfaceNames[i] = surfName;
 			surfaceShaders[i] = surfInfo->shader;
 			surfaceFlags[i] = surfInfo->flags;
+			surfaceParents[i] = surfInfo->parentIndex;
 		}
 		// Struct is variable-sized (numChildren-dependent childIndexes[]) -
 		// this pointer-arithmetic idiom (offsetting by the address of the
@@ -1277,6 +1282,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	model.skinSource = std::move( skinSource );
 	model.surfaceNames = std::move( surfaceNames );
 	model.surfaceFlags = std::move( surfaceFlags );
+	model.surfaceParents = std::move( surfaceParents );
 	model.tagTriangles = std::move( tagTriangles );
 
 	// Sized for GHOUL2_SKIN_SLOTS_PER_MODEL independent slots - see
@@ -1338,6 +1344,86 @@ int VK_FindGhoul2SurfaceIndex( int modelCacheIndex, const char *surfaceName, uns
 		}
 	}
 	return -1;
+}
+
+bool VK_GetGhoul2AttachBase( const CGhoul2Info_v &ghoul2, int subModelIdx, int currentTime, mdxaBone_t *out, int depth )
+{
+	// rd-vanilla never attaches sub-model 0 (the body); the depth cap only
+	// guards against a malformed attachment cycle.
+	if ( subModelIdx <= 0 || subModelIdx >= ghoul2.size() || ghoul2[subModelIdx].mModelBoltLink == -1 || depth > 4 )
+	{
+		return false;
+	}
+	const int link = ghoul2[subModelIdx].mModelBoltLink;
+	const int boltMod = ( link >> kG2ModelShift ) & kG2ModelAnd;
+	const int boltNum = ( link >> kG2BoltShift ) & kG2BoltAnd;
+	if ( boltMod < 0 || boltMod >= ghoul2.size() || boltMod == subModelIdx )
+	{
+		return false;
+	}
+	const CGhoul2Info &toInstance = ghoul2[boltMod];
+	if ( boltNum < 0 || (size_t)boltNum >= toInstance.mBltlist.size() )
+	{
+		return false;
+	}
+	mdxaBone_t parentBase;
+	const bool hasParentBase = VK_GetGhoul2AttachBase( ghoul2, boltMod, currentTime, &parentBase, depth + 1 );
+	const boltInfo_t &bolt = toInstance.mBltlist[boltNum];
+	if ( bolt.boneNumber >= 0 )
+	{
+		return VK_GetGhoul2BoneCurrentPoseMat( (int)toInstance.mModel, &toInstance, bolt.boneNumber, currentTime, out,
+			hasParentBase ? &parentBase : nullptr );
+	}
+	if ( bolt.surfaceNumber >= 0 )
+	{
+		return VK_GetGhoul2SurfaceBoltMatrix( (int)toInstance.mModel, bolt.surfaceNumber, &toInstance, currentTime, out,
+			hasParentBase ? &parentBase : nullptr );
+	}
+	return false;
+}
+
+// rd-vanilla's G2_IsSurfaceRendered (G2_surfaces.cpp): the surface's flags
+// (its .glm default, or its mSlist override when no ancestor hides it), with
+// G2SURFACEFLAG_OFF added when an ancestor has NODESCENDANTS set; -1 for an
+// unknown surface or model. cgame only draws a held saber's blade (and its
+// light) while this says the hand surface is on (0).
+int VK_GetGhoul2SurfaceRenderStatus( int modelCacheIndex, const surfaceInfo_v &slist, const char *surfaceName )
+{
+	unsigned int flags = 0;
+	const int surfIndex = VK_FindGhoul2SurfaceIndex( modelCacheIndex, surfaceName, &flags );
+	if ( surfIndex < 0 )
+	{
+		return -1;
+	}
+	const VulkanGhoul2Model &model = s_ghoul2Models[modelCacheIndex];
+	auto overrideFlags = [&slist]( int surface, unsigned int *out ) {
+		for ( const surfaceInfo_t &entry : slist )
+		{
+			if ( entry.surface == surface )
+			{
+				*out = (unsigned int)entry.offFlags;
+				return true;
+			}
+		}
+		return false;
+	};
+	int parent = model.surfaceParents.empty() ? -1 : model.surfaceParents[surfIndex];
+	while ( parent >= 0 && (size_t)parent < model.surfaceFlags.size() )
+	{
+		unsigned int parentFlags = model.surfaceFlags[parent];
+		overrideFlags( parent, &parentFlags );
+		if ( parentFlags & G2SURFACEFLAG_NODESCENDANTS )
+		{
+			flags |= G2SURFACEFLAG_OFF;
+			break;
+		}
+		parent = model.surfaceParents[parent];
+	}
+	if ( flags == 0 )
+	{
+		overrideFlags( surfIndex, &flags );
+	}
+	return (int)flags;
 }
 
 // Non-Ghoul2 static models (.md3) - map set pieces (misc_model_static),
@@ -1678,7 +1764,8 @@ static int VK_ResolveGhoul2SkeletonIndex( const VulkanGhoul2Model &model, const 
 // visibly pointed in the wrong direction despite the NPC's own skeleton
 // pose matching rd-vanilla frame-for-frame (confirmed via the G2ANIM debug
 // tool, README.md's character-animation investigation).
-bool VK_GetGhoul2BoneCurrentPoseMat( int modelCacheIndex, const CGhoul2Info *ghlInfo, int boneIndex, int currentTime, mdxaBone_t *out )
+bool VK_GetGhoul2BoneCurrentPoseMat( int modelCacheIndex, const CGhoul2Info *ghlInfo, int boneIndex, int currentTime, mdxaBone_t *out,
+	const mdxaBone_t *attachBase )
 {
 	if ( modelCacheIndex <= 0 || (size_t)modelCacheIndex >= s_ghoul2Models.size() || !ghlInfo || !out )
 	{
@@ -1690,7 +1777,7 @@ bool VK_GetGhoul2BoneCurrentPoseMat( int modelCacheIndex, const CGhoul2Info *ghl
 		return false;
 	}
 	std::vector<mdxaBone_t> pose;
-	VK_ComputeGhoul2Pose( skeletonIndex, ghlInfo, currentTime, pose );
+	VK_ComputeGhoul2Pose( skeletonIndex, ghlInfo, currentTime, pose, attachBase );
 	if ( boneIndex < 0 || (size_t)boneIndex >= pose.size() )
 	{
 		return false;
@@ -1719,7 +1806,8 @@ bool VK_GetGhoul2BoneCurrentPoseMat( int modelCacheIndex, const CGhoul2Info *ghl
 // uses "longest"/"shortest", but `iG2_TRISIDE_LONGEST`/`_SHORTEST`
 // (mdx_format.h) are fixed constants (0 and 2), not a runtime edge-length
 // comparison, so this is a fixed, mechanical formula, not a heuristic.
-bool VK_GetGhoul2SurfaceBoltMatrix( int modelCacheIndex, int surfIndex, const CGhoul2Info *ghlInfo, int currentTime, mdxaBone_t *out )
+bool VK_GetGhoul2SurfaceBoltMatrix( int modelCacheIndex, int surfIndex, const CGhoul2Info *ghlInfo, int currentTime, mdxaBone_t *out,
+	const mdxaBone_t *attachBase )
 {
 	if ( modelCacheIndex <= 0 || (size_t)modelCacheIndex >= s_ghoul2Models.size() || !ghlInfo || !out )
 	{
@@ -1737,7 +1825,7 @@ bool VK_GetGhoul2SurfaceBoltMatrix( int modelCacheIndex, int surfIndex, const CG
 		return false;
 	}
 	std::vector<mdxaBone_t> pose;
-	VK_ComputeGhoul2Pose( skeletonIndex, ghlInfo, currentTime, pose );
+	VK_ComputeGhoul2Pose( skeletonIndex, ghlInfo, currentTime, pose, attachBase );
 
 	float pTri[3][3];
 	for ( int t = 0; t < 3; t++ )
@@ -2848,10 +2936,36 @@ void VK_ShutdownGhoul2Models( bool restarting )
 	if ( vk.ghoul2DescriptorPool ) vkResetDescriptorPool( vk.device, vk.ghoul2DescriptorPool, 0 );
 }
 
+static std::vector<vkDlight_t> s_sceneDlights;
+
 void RE_ClearScene( void )
 {
 	s_sceneEntities.clear();
 	s_scenePolys.clear();
+	s_sceneDlights.clear();
+}
+
+// rd-vanilla's RE_AddLightToScene (tr_scene.cpp): at most MAX_DLIGHTS per
+// scene, non-positive intensities ignored, intensity is the radius.
+void RE_AddLightToScene( const vec3_t org, float intensity, float r, float g, float b )
+{
+	if ( s_sceneDlights.size() >= MAX_DLIGHTS || intensity <= 0.0f )
+	{
+		return;
+	}
+	vkDlight_t dl;
+	VectorCopy( org, dl.origin );
+	dl.radius = intensity;
+	dl.color[0] = r;
+	dl.color[1] = g;
+	dl.color[2] = b;
+	s_sceneDlights.push_back( dl );
+}
+
+const std::vector<vkDlight_t> &VK_GetSceneDlights( void )
+{
+	static const std::vector<vkDlight_t> none;
+	return ( r_dynamiclight && r_dynamiclight->integer ) ? s_sceneDlights : none;
 }
 
 void RE_AddRefEntityToScene( const refEntity_t *re )
@@ -3375,8 +3489,8 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	}
 
 	// RT_SABER_GLOW - every lightsaber blade's soft glow (the blade core
-	// itself is a separate, already-working RT_MODEL/Ghoul2 or world
-	// surface; this is only the additive halo around it). rd-vanilla's real
+	// itself is the RT_LINE entity drawn below; this is only the halo
+	// around it). rd-vanilla's real
 	// RB_SurfaceSaberGlow (tr_surface.cpp) is a short loop of DoSprite calls
 	// (itself just RB_AddQuadStamp with rotation 0, i.e. exactly
 	// VK_EmitQuadStamp with left/up from the *camera's* axes, same as
@@ -3384,12 +3498,13 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	// the tip (ent.saberLength, the same union member as ent.rotation -
 	// see refEntity_t, rd-common/tr_types.h) back to the hilt, growing the
 	// sprite radius slightly each step, plus one final bigger "hilt glow"
-	// sprite at the entity's origin. Both DoSprite and the real code's
-	// GL_Bind/GL_State hardcode tr.whiteImage and additive blending
-	// unconditionally - the entity's own customShader is never resolved or
-	// bound for this reType, so this renderer does the same (vk.whiteImage,
-	// forcedPipeline = vk.polyPipelineAdditive) rather than looking one up
-	// that real vanilla would have ignored anyway.
+	// sprite at the entity's origin. Drawn with the entity's customShader
+	// (gfx/effects/sabers/<colour>_glow: an additive glow texture), like
+	// every reType in R_AddEntitySurfaces' generated-surface bucket
+	// (tr_main.cpp). This used to draw plain white additive quads, which
+	// went unnoticed while the player's blade wasn't drawn at all (see
+	// G2API_GetSurfaceRenderStatus) and showed as a solid white bar once it
+	// was.
 	static int s_debugSaberGlowLogsRemaining = 3;
 	int drawnSaberGlowCount = 0;
 	for ( const refEntity_t &ent : s_sceneEntities )
@@ -3399,6 +3514,11 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			continue;
 		}
 		if ( ent.renderfx & RF_THIRD_PERSON )
+		{
+			continue;
+		}
+		image_t *glowImage = VK_GetImageByHandle( ent.customShader );
+		if ( !glowImage )
 		{
 			continue;
 		}
@@ -3427,7 +3547,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			VectorScale( fd->viewaxis[2], radius, up );
 			uint32_t firstVertex = cursor;
 			VK_EmitQuadStamp( segOrigin, left, up, ent.shaderRGBA, &cursor );
-			VK_DrawPolyRange( cmd, vk.whiteImage, firstVertex, 6, vk.polyPipelineAdditive );
+			VK_DrawPolyRange( cmd, glowImage, firstVertex, 6 );
 			i -= radius * 0.65f;
 			radius += 0.017f;
 		}
@@ -3443,7 +3563,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			VectorScale( fd->viewaxis[2], hiltRadius, up );
 			uint32_t firstVertex = cursor;
 			VK_EmitQuadStamp( ent.origin, left, up, ent.shaderRGBA, &cursor );
-			VK_DrawPolyRange( cmd, vk.whiteImage, firstVertex, 6, vk.polyPipelineAdditive );
+			VK_DrawPolyRange( cmd, glowImage, firstVertex, 6 );
 		}
 		drawnSaberGlowCount++;
 	}
@@ -4318,8 +4438,9 @@ static ModelLight VK_MakeModelLight( const vkWorldPushConstants_t &push, const r
 			const uint32_t v = ( packed >> ( c * 8 ) ) & 0xffu;
 			out |= ( ( v * ent.shaderRGBA[c] + 127u ) / 255u ) << ( c * 8 );
 		}
-		// Ambient keeps its 255 "lit" flag; directed carries the alpha.
-		out |= ( isAmbient ? 0xffu : (uint32_t)ent.shaderRGBA[3] ) << 24;
+		// Ambient keeps its alpha (lit flag and directed scale, see
+		// VK_SetEntityLightingPush); directed carries the entity alpha.
+		out |= isAmbient ? ( packed & 0xff000000u ) : ( (uint32_t)ent.shaderRGBA[3] << 24 );
 		return out;
 	};
 	light.tintAmbient = tint( light.ambient, true );
@@ -4740,38 +4861,15 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			// Model-to-model attachment (G2API_AttachG2Model, tr_init.cpp):
 			// mModelBoltLink, when set, replaces this sub-model's normal
 			// fixed root-rotation seed matrix (s_g2RootRotation) with the
-			// bolted-to sibling sub-model's own *current* bolt matrix -
-			// same dispatch (bone-bolt vs. surface-bolt) and same
-			// kG2ModelShift/kG2BoltShift decode as G2API_GetBoltMatrix
-			// (tr_init.cpp) uses for the equivalent encode. Real
-			// rd-vanilla (tr_ghoul2.cpp's main render dispatch loop) never
-			// does this for sub-model index 0 - the first sub-model is
-			// always the root/body and always uses the fixed seed matrix,
-			// even if some caller mistakenly set its mModelBoltLink.
+			// bolted-to sibling sub-model's own *current* bolt matrix
+			// (VK_GetGhoul2AttachBase, shared with G2API_GetBoltMatrix so a
+			// bolt on the attached model is read where it's drawn). Real
+			// rd-vanilla never does this for sub-model index 0 - the first
+			// sub-model is always the root/body and always uses the fixed
+			// seed matrix, even if some caller mistakenly set its
+			// mModelBoltLink.
 			mdxaBone_t attachBase;
-			bool hasAttachBase = false;
-			if ( subModelIdx != 0 && g2Instance.mModelBoltLink != -1 )
-			{
-				int boltMod = ( g2Instance.mModelBoltLink >> kG2ModelShift ) & kG2ModelAnd;
-				int boltNum = ( g2Instance.mModelBoltLink >> kG2BoltShift ) & kG2BoltAnd;
-				if ( boltMod >= 0 && boltMod < ent.ghoul2->size() )
-				{
-					const CGhoul2Info &toInstance = (*ent.ghoul2)[boltMod];
-					if ( boltNum >= 0 && (size_t)boltNum < toInstance.mBltlist.size() )
-					{
-						if ( toInstance.mBltlist[boltNum].boneNumber >= 0 )
-						{
-							hasAttachBase = VK_GetGhoul2BoneCurrentPoseMat( (int)toInstance.mModel, &toInstance,
-								toInstance.mBltlist[boltNum].boneNumber, currentTime, &attachBase );
-						}
-						else if ( toInstance.mBltlist[boltNum].surfaceNumber >= 0 )
-						{
-							hasAttachBase = VK_GetGhoul2SurfaceBoltMatrix( (int)toInstance.mModel, toInstance.mBltlist[boltNum].surfaceNumber,
-								&toInstance, currentTime, &attachBase );
-						}
-					}
-				}
-			}
+			const bool hasAttachBase = VK_GetGhoul2AttachBase( *ent.ghoul2, subModelIdx, currentTime, &attachBase );
 			// VK_ResolveGhoul2SkeletonIndex: a per-level animation-file
 			// override (G2API_SetAnimIndex - see that function's own
 			// comment, tr_model.cpp) shares this model's own bind pose/

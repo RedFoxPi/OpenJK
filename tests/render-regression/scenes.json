@@ -87,6 +87,15 @@
       "notes": "Force sight on: surfaceparm forcesight symbols drawn, with polygonOffset on an inline model in front of the wall."
     },
     {
+      "id": "sp_t3_rift_saber",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 60, "cg_thirdPersonPitchOffset": 30},
+      "commands": ["helpusobi 1", "setviewpos 2261 6820 2900 270", "give all", "weapon 1", "waittime 5000"],
+      "notes": "Lit saber in the player's hand: the blade placed from the hand-bolted saber model's *blade1 tag, its glow shader (one stage mapping yellow_glow2, not the same-named yellow_glow.tga), and its dynamic light on the floor and the player."
+    },
+    {
       "id": "sp_hoth2_cave",
       "binary": "sp",
       "map": "hoth2",

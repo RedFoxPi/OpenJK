@@ -1060,11 +1060,9 @@ Two more `refEntityType_t` values, both drawn inside the same
 `VK_DrawScenePolys` (still no reason to split them into their own
 functions - see "Sprite and oriented-quad ref entities" above for why).
 
-`RT_SABER_GLOW` is the soft additive halo around a lightsaber blade (the
-blade core itself is a separate, already-working piece of geometry -
-either a Ghoul2 weapon model or, more likely for the blade specifically,
-something outside this renderer's current scope entirely; this is only the
-glow). Copied from rd-vanilla's real `RB_SurfaceSaberGlow`/`DoSprite`
+`RT_SABER_GLOW` is the soft halo around a lightsaber blade (the blade
+core itself is the `RT_LINE` entity cgame adds right after it; this is
+only the glow). Copied from rd-vanilla's real `RB_SurfaceSaberGlow`/`DoSprite`
 (`tr_surface.cpp`): a loop of camera-facing quads (exactly `VK_EmitQuadStamp`
 with the *view's* left/up, i.e. the same math `RT_SPRITE` above already
 uses) marching from the blade tip (`ent.saberLength` - the same union
@@ -1085,14 +1083,16 @@ why there's no strip/fan topology anywhere in this pipeline); winding
 parity from the strip isn't preserved through that expansion because the
 poly pipeline has no backface culling to begin with, so it can't matter.
 
-Both hardcode a plain white texture and additive blending unconditionally
-in the real code (`GL_Bind( tr.whiteImage )` /
-`GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE )`), never resolving the
-entity's own `customShader` at all - so this renderer does the same
-(`vk.whiteImage`, a `forcedPipeline` parameter added to the shared
-`VK_DrawPolyRange` helper that skips the normal blend-mode-from-image
-lookup) rather than resolving and binding a shader real vanilla would have
-ignored anyway.
+`RT_BEAM` hardcodes a plain white texture and additive blending in the
+real code (`GL_Bind( tr.whiteImage )` /
+`GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE )`), so this renderer does
+the same (`vk.whiteImage` and the `forcedPipeline` parameter of
+`VK_DrawPolyRange`). `RT_SABER_GLOW` does not: it goes through the normal
+tess path with the entity's `customShader` (R_AddEntitySurfaces,
+`tr_main.cpp`). This section used to claim both were white; the glow was
+drawn as plain white quads until the player's blade first appeared (see
+"Dynamic lights" for how that surfaced), when it showed as a solid white
+bar.
 
 **A real quirk in rd-vanilla, preserved verbatim, not "fixed":**
 `RB_SurfaceBeam`'s `start_points` are never translated by `ent.origin` (see
@@ -4694,7 +4694,7 @@ vjun1 (warm orange cockpit, whose interior is a static `.md3`) and yavin1
   the flat 150/150 + sun-direction fallback without a grid or for
   `RDF_NOWORLDMODEL` views, the `RF_MORELIGHT` (+96) or minimum (+32)
   ambient add, the ambient clamp, and the light direction moved into
-  entity space. **Dynamic lights are not added.**
+  entity space. Dynamic lights are added too now (see "Dynamic lights").
 - `world.vert` evaluates `RB_CalcDiffuseColor` per vertex. The values
   travel in three previously unused push-constant slots (`fogStart.w`,
   `turb.zw`) as unorm8/snorm8, so `vkWorldPushConstants_t` stays at 144
@@ -4803,7 +4803,7 @@ screenshot timing, not projection or camera input.
 - (The menu mouse cursor is drawn now - see "Menu cursor and script-only
   2D shaders". The animated star field inside the circle is drawn too -
   see "Cinematics and `videoMap`".)
-- Dynamic lights don't affect anything, models included.
+- (Dynamic lights are drawn now - see "Dynamic lights" below.)
 - (Multi-stage shaders are drawn now - see "Multi-stage shaders for world
   geometry" below.)
 - (Saber hilts and other held weapons are drawn in the hand now, and item
@@ -5436,6 +5436,92 @@ view is a new reference scene, `sp_t2_rancor_canyon` (teleport to just
 above the ground; a long fall killed the player or left the camera a
 few pixels off between runs), and all reference scenes pass.
 
+## Dynamic lights
+
+`RE_AddLightToScene` was a stub, so lit sabers, blaster bolts, explosions
+and muzzle flashes lit nothing. Ported from rd-vanilla, with its defaults
+(`r_dynamiclight 1`, `r_dlightStyle 1`):
+
+- **Scene lights** (`tr_model.cpp`): up to `MAX_DLIGHTS` (32) per scene,
+  intensity is the radius, non-positive intensities ignored, cleared with
+  the entities by `RE_ClearScene`. `r_dynamiclight 0` drops them, as in
+  vanilla's `RE_RenderScene`.
+- **Models** (`VK_SetEntityLightingPush`): vanilla's `R_SetupEntityLighting`
+  loop. Each light adds `16 * radius² / distance²` (distance at least 16)
+  of its colour to the directed light and pulls the light direction toward
+  itself. Vanilla clamps only the ambient light; the directed light can go
+  well past 255 and is clamped per vertex after the incidence scaling. The
+  packed unorm8 push constant can't hold that, so the ambient alpha byte
+  now doubles as a directed scale (`A / 64`, 64 = 1x, up to about 4x).
+- **World and inline models** (`dlight.vert`/`dlight.frag`,
+  the `drawDlights` pass in `RE_RenderScene`): vanilla's
+  `ProjectDlightTexture2`. Per triangle vanilla takes the light's distance
+  `fac` from the triangle's plane (skipping triangles facing away or out of
+  range), scales the colour by `1 - fac²/r²`, and projects `gfx/2d/dlight`
+  so it covers the circle where the light's sphere cuts the plane. All of
+  that is linear across a triangle, so the fragment shader computes it per
+  pixel from the plane (normal from `dFdx`/`dFdy` of the position, pointed
+  the way the vertex normal points). The surface's texture comes from
+  vanilla's "dStage" (first opaque image stage without tcMods/tcGen,
+  including a filter-blended texture right after an opaque `$lightmap`,
+  which vanilla's multitexture collapse merges into one stage): texture ×
+  light, blended ONE,ONE. Surfaces without one get DST_COLOR,ONE.
+  Depth-equal, after all opaque surfaces and before the blended ones
+  (equivalent to vanilla drawing it right after each opaque surface).
+  Only opaque surfaces that aren't `SURF_NODLIGHT`/sky, culled per light
+  by the surface bounds; inline models get the light moved into their
+  frame. `gl_Position` is `invariant` in `world.vert` and `dlight.vert`
+  so the depth-equal test matches.
+
+Testing it turned up three older bugs that kept the player's saber, the
+easiest light source to stage, from showing at all:
+
+1. **`G2API_GetSurfaceRenderStatus` was a stub returning -1** ("not
+   rendered"). cgame only draws a held saber's blade, and adds its light,
+   while the hand surface reports on, so the player's blade never appeared.
+   Now a port of `G2_IsSurfaceRendered` (the surface's flags, or its
+   `mSlist` override, with OFF added when an ancestor has NODESCENDANTS),
+   with the surface hierarchy's parent indexes kept at load.
+2. **`G2API_GetBoltMatrix` ignored model-to-model attachment.** The saber
+   is a separate model in the player's Ghoul2 instance, attached to the
+   hand bolt. The draw path posed it from that bolt, but a bolt query on it
+   (`*blade1`, where cgame starts the blade) used the unattached pose: the
+   blade started near the entity origin pointing straight up. Both now use
+   one helper (`VK_GetGhoul2AttachBase`, which also follows an attached
+   parent's own attachment). Logged in cgame on both renderers: the blade's
+   origin and direction now match vanilla to 0.1 units.
+3. **The saber glow drew the wrong image.** See "Saber glow and beam ref
+   entities" for the white quads. With the entity's shader they turned into
+   solid yellow squares: the shader `gfx/effects/sabers/yellow_glow` maps
+   `yellow_glow2.jpg` (soft, black edges), but a file `yellow_glow.tga`
+   (solid yellow, falloff only in alpha) shares the shader's name and
+   registration loaded that. A registered shader with a single drawable
+   image stage now draws that stage's map, with the shader's blend
+   (`RE_RegisterShaderNoMip`). These are kept apart from the image-file
+   cache, since `flares.shader` alone has two shaders mapping each other's
+   files. Multi-stage shaders keep the old lookup: of the 138 shaders whose
+   name is a file but whose first stage maps another, most are world
+   shaders whose first stage is an environment map, where the first stage
+   isn't what vanilla's 2D/sprite path would show.
+
+**Verified** against vanilla in t3_rift with the player's saber lit (new
+reference scene `sp_t3_rift_saber`, side view): same blade, same glow, and
+the light on the floor and the player in the same place and shape. Light
+contribution measured as `r_dynamiclight 1` minus `0` in each renderer: in
+the first view 2439 vs 2555 pixels changed, red sum within 8%; in the side
+view, with cgame's random `+0..3` on the light radius pinned to 1.5 for
+both runs (the light sits ~4 units above the floor, so that term alone
+moves the lit area by ~50%) and the blade masked out (its width is also
+random per frame), within ~10% on red and equal on blue. The new scene
+fails the reference check with `r_dynamiclight 0` (frac16 0.0036 vs 0.0024,
+blob 103 vs 70); all 13 scenes pass. Cost on lavapipe: about +1 ms on the
+saber view (3 extra draws), none measurable on t2_rancor (~12k batches).
+
+Not verified: lights on inline models (no easily staged scene), and fog.
+Vanilla draws the fog pass over a fog volume's dlit surfaces, and leaves
+global GL fog off for the dlight pass; here the dlight pass is unfogged in
+both cases.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -5564,9 +5650,9 @@ been done since, see their sections above):
    `r_overBrightBits` brightens through the display's gamma ramp. Every
    comparison here used headless vanilla, where that never applies, so on a
    real monitor vanilla may look brighter. Needs investigating first.
-3. **No dynamic lights** (`RE_AddLightToScene` is a stub): lit sabers,
-   blaster bolts, explosions and muzzle flashes don't light the world or
-   characters.
+3. (Fixed: dynamic lights light the world and characters - see "Dynamic
+   lights". Still unfogged on fog-volume surfaces; inline models
+   unverified.)
 4. **t3_rift's `textures/rift/env_crystal`** looks purple where vanilla
    shows blue-white (tcGen environment, additive).
 5. **Log noise:** "no drawable surfaces" for some `model.glm` loads with
@@ -5617,11 +5703,9 @@ the same).
   EXP2/gradient-texture falloff curve rd-vanilla's real fog uses (a linear
   distance ramp approximates it instead, same simplification as the base
   global-fog work).
-- Dynamic lighting for world geometry (`AddLightToScene` is a stub) - only
-  the map's precomputed, baked lightmap and (for vertex-lit surfaces, see
-  "Real per-vertex colour" below) baked per-vertex colour apply. No shadows
-  other than what's already baked into those; nothing moves, casts, or
-  receives a dynamic shadow.
+- Shadows: dynamic lights are drawn now (see "Dynamic lights"), but
+  nothing casts or receives a dynamic shadow beyond what's baked into the
+  lightmaps.
 - BSP visibility (PVS) culling. (Back-face culling for world geometry *is*
   implemented now - see "Back-face culling for world geometry" above; the
   history below is kept for why the first attempt was reverted.) Formerly:

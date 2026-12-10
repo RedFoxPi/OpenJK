@@ -246,6 +246,28 @@ struct BrushSubmodel
 };
 static std::vector<BrushSubmodel> s_brushModels;
 
+// Opaque surfaces that dynamic lights can light (RE_RenderScene's drawDlights):
+// rd-vanilla projects dlights onto surfaces whose shader sorts opaque and
+// isn't SURF_NODLIGHT / SURF_SKY (RB_StageIteratorGeneric). One per BSP
+// surface, built at load once the index buffer is in its final order.
+struct WorldDlightSurface
+{
+	uint32_t firstIndex, indexCount;
+	float mins[3], maxs[3];
+	// Blend ONE,ONE with the surface's texture (vanilla's "dStage": the
+	// first opaque image stage without tcMods/tcGen), or DST_COLOR,ONE with
+	// white when it has none; depth-equal, culled like the surface.
+	VkPipeline pipeline;
+	VkDescriptorSet descriptorSet;	// texture (or white) + gfx/2d/dlight
+	bool textured;
+	bool forceSight;
+	int deformGroup;
+};
+static std::vector<WorldDlightSurface> s_dlightSurfaces;
+// s_dlightSurfaces indexes per inline model (0 = the world itself).
+static std::vector<std::vector<uint32_t>> s_dlightSurfacesByModel;
+static image_t *s_dlightImage = nullptr;
+
 // `videoMap` cinematics started for this map's surfaces (video name ->
 // cinematic handle), advanced every frame before the world draws and
 // stopped when the map unloads (VK_ShutdownWorld).
@@ -485,6 +507,9 @@ void VK_ShutdownWorld( void )
 	s_skyLoaded = false;
 	s_worldFlares.clear();
 	s_brushModels.clear();
+	s_dlightSurfaces.clear();
+	s_dlightSurfacesByModel.clear();
+	s_dlightImage = nullptr;
 	s_worldFogs.clear();
 	s_globalFogIndex = -1;
 	// Deliberately does NOT reset the Ghoul2 anim-handle numbering - that
@@ -2102,6 +2127,38 @@ static void VK_DeformWorldGroup( const WorldDeformGroup &group, const refdef_t *
 		fd->viewaxis, fd->time );
 }
 
+// rd-vanilla's dlight "dStage" (ProjectDlightTexture2): the first stage
+// with a non-lightmap image, no tcMods and no environment/fog tcGen, that
+// doesn't blend. Vanilla looks at the stages after CollapseMultitexture, so
+// a `$lightmap` stage followed by a filter-blended texture (one stage there,
+// lightmap and texture in its two bundles) counts too. Null: none.
+static image_t *VK_WorldDlightImage( const std::vector<WorldStagePass> &passes, bool *clamp )
+{
+	for ( size_t k = 0; k < passes.size(); k++ )
+	{
+		const WorldStagePass &pass = passes[k];
+		const vkShaderStage_t &st = *pass.stage;
+		if ( st.mapType != STAGEMAP_IMAGE || pass.frames.empty() || st.tcGenEnvironment || st.tcGenLightmap ||
+			!st.texMods.empty() || st.turbAmplitude != 0.0f || st.scrollS != 0.0f || st.scrollT != 0.0f ||
+			st.scaleS != 1.0f || st.scaleT != 1.0f )
+		{
+			continue;
+		}
+		bool opaque = !pass.blend;
+		if ( !opaque && k == 1 && !passes[0].blend && passes[0].stage->mapType == STAGEMAP_LIGHTMAP )
+		{
+			opaque = ( st.srcBlend == VK_BLEND_FACTOR_DST_COLOR && st.dstBlend == VK_BLEND_FACTOR_ZERO ) ||
+				( st.srcBlend == VK_BLEND_FACTOR_ZERO && st.dstBlend == VK_BLEND_FACTOR_SRC_COLOR );
+		}
+		if ( opaque )
+		{
+			*clamp = st.clamp;
+			return pass.frames[0];
+		}
+	}
+	return nullptr;
+}
+
 // Appends one WorldSurfaceBatch per pass of a multi-stage surface - see
 // WorldSurfaceBatch's multi-stage fields. lightmap is the surface's own
 // lightmap image (s_whiteLightmap without one).
@@ -2413,6 +2470,14 @@ void RE_LoadWorldMap( const char *name )
 	// (R_RecursiveWorldNode); the others are drawn per entity
 	// (R_AddBrushModelSurfaces), moved by the entity's origin and axis.
 	std::vector<int> surfaceModel( (size_t)std::max( numSurfaces, 0 ), 0 );
+	// Per surface (groupId) that dynamic lights can light: its texture for
+	// the dlight pass and draw state (see WorldDlightSurface).
+	struct PendingDlightSurface
+	{
+		image_t *diffuse;
+		bool clamp, twoSided, polygonOffset;
+	};
+	std::unordered_map<int, PendingDlightSurface> pendingDlights;
 	{
 		const dmodel_t *bmodels = (const dmodel_t *)lumpData( LUMP_MODELS );
 		const int numBModels = lumpCount( LUMP_MODELS, sizeof( dmodel_t ) );
@@ -2901,6 +2966,25 @@ void RE_LoadWorldMap( const char *name )
 			s_worldSurfaces[b].bmodel = surfaceModel[i];
 			s_worldSurfaces[b].forceSight = ( shaders[surf.shaderNum].surfaceFlags & SURF_FORCESIGHT ) != 0;
 		}
+		// Dynamic-light candidate (WorldDlightSurface): opaque, lightable.
+		if ( s_worldSurfaces.size() > batchesBefore && s_worldSurfaces[batchesBefore].blendMode == BLEND_OPAQUE &&
+			!( shaders[surf.shaderNum].surfaceFlags & SURF_NODLIGHT ) )
+		{
+			PendingDlightSurface pending = {};
+			if ( multiStage )
+			{
+				pending.diffuse = VK_WorldDlightImage( stagePasses, &pending.clamp );
+			}
+			else if ( !envMap && scrollS == 0.0f && scrollT == 0.0f && scaleS == 1.0f && scaleT == 1.0f &&
+				s_worldSurfaces[batchesBefore].turbAmplitude == 0.0f )
+			{
+				pending.diffuse = img;
+				pending.clamp = VK_GetShaderClampMap( shaders[surf.shaderNum].shader );
+			}
+			pending.twoSided = VK_GetShaderTwoSided( shaders[surf.shaderNum].shader );
+			pending.polygonOffset = VK_GetShaderPolygonOffset( shaders[surf.shaderNum].shader );
+			pendingDlights[i] = pending;
+		}
 		for ( size_t d = deformsBefore; d < s_deformGroups.size(); d++ )
 		{
 			s_deformGroups[d].bmodel = surfaceModel[i];
@@ -2977,6 +3061,41 @@ void RE_LoadWorldMap( const char *name )
 			s_brushModels[m].batches.push_back( (uint32_t)b );
 			numInlineBatches++;
 		}
+	}
+
+	// Dynamic-light surfaces, now that every surface's indexes are where
+	// they stay: one per candidate surface, from its first batch.
+	s_dlightImage = VK_FindImage( "gfx/2d/dlight" );
+	if ( !s_dlightImage )
+	{
+		ri.Printf( PRINT_WARNING, "rd-vulkan: gfx/2d/dlight not found, dynamic lights won't light the world\n" );
+		pendingDlights.clear();
+	}
+	s_dlightSurfacesByModel.assign( std::max<size_t>( s_brushModels.size(), 1 ), std::vector<uint32_t>() );
+	for ( const WorldSurfaceBatch &b : s_worldSurfaces )
+	{
+		auto it = pendingDlights.find( b.groupId );
+		if ( it == pendingDlights.end() )
+		{
+			continue;
+		}
+		const PendingDlightSurface &pending = it->second;
+		WorldDlightSurface d = {};
+		d.firstIndex = b.firstIndex;
+		d.indexCount = b.indexCount;
+		memcpy( d.mins, b.mins, sizeof( d.mins ) );
+		memcpy( d.maxs, b.maxs, sizeof( d.maxs ) );
+		d.textured = pending.diffuse != nullptr;
+		d.pipeline = VK_GetWorldStagePipeline( true, d.textured ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_DST_COLOR,
+			VK_BLEND_FACTOR_ONE, false, !pending.twoSided, pending.polygonOffset, true );
+		d.descriptorSet = VK_GetStageDescriptorSet( d.textured ? pending.diffuse : s_whiteLightmap, s_dlightImage,
+			pending.clamp );
+		d.forceSight = b.forceSight;
+		d.deformGroup = b.deformGroup;
+		const int m = ( b.bmodel > 0 && (size_t)b.bmodel < s_dlightSurfacesByModel.size() ) ? b.bmodel : 0;
+		s_dlightSurfacesByModel[m].push_back( (uint32_t)s_dlightSurfaces.size() );
+		s_dlightSurfaces.push_back( d );
+		pendingDlights.erase( it );		// once per surface
 	}
 
 	// Deformed surfaces' per-frame vertex copies (VK_DeformWorldGroup):
@@ -3916,6 +4035,147 @@ void RE_RenderScene( const refdef_t *fd )
 		}
 	};
 
+	// Dynamic lights on the opaque world and inline models, rd-vanilla's
+	// ProjectDlightTexture2 pass (dlight.vert/frag): drawn once all opaque
+	// surfaces are down, which is equivalent to vanilla drawing it right
+	// after each opaque surface (additive, depth-equal) - the blended
+	// surfaces come later in both. Per light, every lightable surface whose
+	// bounds reach the light's cube (vanilla's per-vertex clip test).
+	auto drawDlights = [&]()
+	{
+		const std::vector<vkDlight_t> &dlights = VK_GetSceneDlights();
+		if ( dlights.empty() || s_dlightSurfaces.empty() )
+		{
+			return;
+		}
+		flushPending();
+		struct
+		{
+			float mvp[16];
+			float lightOrigin[4];
+			float lightColor[4];
+			float camPos[4];
+		} push;
+		static_assert( sizeof( push ) <= sizeof( vkWorldPushConstants_t ), "dlight push must fit the world push range" );
+		const bool forceSightOn = ( fd->rdflags & RDF_ForceSightOn ) != 0;
+		auto drawSurfaces = [&]( const std::vector<uint32_t> &list, const float *modelMvp, const float origin[3],
+			const float camPos[3], const vkDlight_t &dl, bool cullToFrustum )
+		{
+			const float r = dl.radius;
+			bool pushed = false;
+			bool textured = false;
+			for ( uint32_t index : list )
+			{
+				const WorldDlightSurface &surf = s_dlightSurfaces[index];
+				if ( ( surf.forceSight && !forceSightOn ) ||
+					origin[0] + r < surf.mins[0] || origin[0] - r > surf.maxs[0] ||
+					origin[1] + r < surf.mins[1] || origin[1] - r > surf.maxs[1] ||
+					origin[2] + r < surf.mins[2] || origin[2] - r > surf.maxs[2] ||
+					( cullToFrustum && VK_AABBOutsideFrustum( surf.mins, surf.maxs, frustumPlanes ) ) )
+				{
+					continue;
+				}
+				int32_t vertexOffset = 0;
+				const bool deformed = surf.deformGroup >= 0 && s_deformVertexBuffer;
+				if ( deformed )
+				{
+					const WorldDeformGroup &group = s_deformGroups[surf.deformGroup];
+					vertexOffset = (int32_t)group.bufferBase - (int32_t)group.firstVertex;
+				}
+				// Contiguous with the pending draw in the same state: extend.
+				if ( pending.count && pushed && textured == surf.textured && surf.pipeline == vk.lastBoundPipeline &&
+					surf.descriptorSet == boundSet && deformed == deformBufferBound && vertexOffset == pending.vertexOffset &&
+					surf.firstIndex == pending.firstIndex + pending.count )
+				{
+					pending.count += surf.indexCount;
+					continue;
+				}
+				flushPending();
+				if ( surf.pipeline != vk.lastBoundPipeline )
+				{
+					vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, surf.pipeline );
+					vk.lastBoundPipeline = surf.pipeline;
+				}
+				if ( !pushed || textured != surf.textured )
+				{
+					memcpy( push.mvp, modelMvp, sizeof( push.mvp ) );
+					VectorCopy( origin, push.lightOrigin );
+					push.lightOrigin[3] = r;
+					VectorCopy( dl.color, push.lightColor );
+					push.lightColor[3] = surf.textured ? 1.0f : 0.0f;
+					VectorCopy( camPos, push.camPos );
+					push.camPos[3] = 0.0f;
+					vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+						0, sizeof( push ), &push );
+					pushed = true;
+					textured = surf.textured;
+				}
+				if ( surf.descriptorSet != boundSet )
+				{
+					vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
+						0, 1, &surf.descriptorSet, 0, nullptr );
+					boundSet = surf.descriptorSet;
+				}
+				if ( deformed != deformBufferBound )
+				{
+					const VkDeviceSize zero = 0;
+					vkCmdBindVertexBuffers( cmd, 0, 1, deformed ? &s_deformVertexBuffer : &s_worldVertexBuffer, &zero );
+					deformBufferBound = deformed;
+				}
+				pending.firstIndex = surf.firstIndex;
+				pending.count = surf.indexCount;
+				pending.vertexOffset = vertexOffset;
+			}
+			flushPending();
+		};
+		for ( const vkDlight_t &dl : dlights )
+		{
+			drawSurfaces( s_dlightSurfacesByModel[0], mvp, dl.origin, fd->vieworg, dl, true );
+		}
+		// Inline models: the light and camera moved into the model's frame
+		// (vanilla's R_TransformDlights / R_DlightBmodel).
+		for ( const refEntity_t *ent : brushEntities )
+		{
+			const int m = ent->hModel - VK_BRUSH_MODEL_HANDLE_BASE;
+			if ( m <= 0 || (size_t)m >= s_dlightSurfacesByModel.size() || s_dlightSurfacesByModel[m].empty() )
+			{
+				continue;
+			}
+			float model[16] = {};
+			model[0] = ent->axis[0][0]; model[4] = ent->axis[1][0]; model[8] = ent->axis[2][0]; model[12] = ent->origin[0];
+			model[1] = ent->axis[0][1]; model[5] = ent->axis[1][1]; model[9] = ent->axis[2][1]; model[13] = ent->origin[1];
+			model[2] = ent->axis[0][2]; model[6] = ent->axis[1][2]; model[10] = ent->axis[2][2]; model[14] = ent->origin[2];
+			model[15] = 1.0f;
+			float modelMvp[16];
+			VK_MultiplyMatrix( model, mvp, modelMvp );
+			float camLocal[3], d[3];
+			VectorSubtract( fd->vieworg, ent->origin, d );
+			for ( int k = 0; k < 3; k++ )
+			{
+				camLocal[k] = DotProduct( d, ent->axis[k] );
+			}
+			for ( const vkDlight_t &dl : dlights )
+			{
+				float local[3];
+				VectorSubtract( dl.origin, ent->origin, d );
+				for ( int k = 0; k < 3; k++ )
+				{
+					local[k] = DotProduct( d, ent->axis[k] );
+				}
+				drawSurfaces( s_dlightSurfacesByModel[m], modelMvp, local, camLocal, dl, false );
+			}
+		}
+		if ( deformBufferBound )
+		{
+			const VkDeviceSize zero = 0;
+			vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
+			deformBufferBound = false;
+		}
+		// The dlight push overwrote the world push constants: make the next
+		// drawBatch push its own again (no real push is all 0xff bytes).
+		memset( &worldPush, 0xff, sizeof( worldPush ) );
+	};
+
 	bool spritesDrawn = false;
 	for ( const WorldSurfaceBatch &batch : s_worldSurfaces )
 	{
@@ -3931,6 +4191,7 @@ void RE_RenderScene( const refdef_t *fd )
 			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
 			boundSet = VK_NULL_HANDLE;
 			drawBrushEntities( false );
+			drawDlights();
 			spritesDrawn = true;
 		}
 		if ( batch.bmodel )
@@ -3957,6 +4218,7 @@ void RE_RenderScene( const refdef_t *fd )
 		VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
 		boundSet = VK_NULL_HANDLE;
 		drawBrushEntities( false );
+		drawDlights();
 	}
 	drawBrushEntities( true );
 	flushPending();
@@ -4208,6 +4470,33 @@ void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWor
 			ambient[i] = 255.0f;
 		}
 	}
+	// Dynamic lights, rd-vanilla's R_SetupEntityLighting: each adds
+	// DLIGHT_AT_RADIUS * radius^2 / distance^2 (distance at least
+	// DLIGHT_MINIMUM_RADIUS) of its colour to the directed light, and pulls
+	// the light direction toward itself by the same weight - the grid
+	// direction weighted by the grid's directed intensity.
+	const std::vector<vkDlight_t> &dlights = VK_GetSceneDlights();
+	if ( !dlights.empty() )
+	{
+		const float gridWeight = VectorLength( directed );
+		float lightDir[3] = { dir[0] * gridWeight, dir[1] * gridWeight, dir[2] * gridWeight };
+		for ( const vkDlight_t &dl : dlights )
+		{
+			float toLight[3];
+			VectorSubtract( dl.origin, lightOrigin, toLight );
+			float d = VectorNormalize( toLight );
+			const float power = 16.0f * dl.radius * dl.radius; // DLIGHT_AT_RADIUS
+			if ( d < 16.0f ) // DLIGHT_MINIMUM_RADIUS
+			{
+				d = 16.0f;
+			}
+			d = power / ( d * d );
+			VectorMA( directed, d, dl.color, directed );
+			VectorMA( lightDir, d, toLight, lightDir );
+		}
+		VectorNormalize( lightDir );
+		VectorCopy( lightDir, dir );
+	}
 	float localDir[3] = {
 		DotProduct( dir, ent.axis[0] ),
 		DotProduct( dir, ent.axis[1] ),
@@ -4215,10 +4504,22 @@ void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWor
 	};
 	VectorNormalize( localDir );
 
-	// Alpha 255 = "apply lighting" flag (world.vert); see the caller for
-	// surfaces whose shader isn't lightingDiffuse.
-	push.ambientPacked = VK_PackUnorm4x8( ambient[0] / 255.0f, ambient[1] / 255.0f, ambient[2] / 255.0f, 1.0f );
-	push.directedPacked = VK_PackUnorm4x8( directed[0] / 255.0f, directed[1] / 255.0f, directed[2] / 255.0f, 1.0f );
+	// rd-vanilla clamps only the ambient light; the directed light (which
+	// dlights can push far past 255) is clamped per vertex after the
+	// incidence scaling (RB_CalcDiffuseColor). Ambient's alpha byte A is
+	// both the "apply lighting" flag (non-zero, world.vert) and the
+	// directed light's scale, A / 64: 64 for the usual directed <= 255, up
+	// to 255 (about 4x) for brighter light.
+	float directedMax = std::max( directed[0], std::max( directed[1], directed[2] ) );
+	float scaleCode = 64.0f;
+	if ( directedMax > 255.0f )
+	{
+		scaleCode = std::min( 255.0f, ceilf( 64.0f * directedMax / 255.0f ) );
+	}
+	const float directedScale = 255.0f * scaleCode / 64.0f;
+	push.ambientPacked = VK_PackUnorm4x8( ambient[0] / 255.0f, ambient[1] / 255.0f, ambient[2] / 255.0f, scaleCode / 255.0f );
+	push.directedPacked = VK_PackUnorm4x8( std::min( directed[0] / directedScale, 1.0f ), std::min( directed[1] / directedScale, 1.0f ),
+		std::min( directed[2] / directedScale, 1.0f ), 1.0f );
 	push.lightDirPacked = VK_PackSnorm4x8( localDir[0], localDir[1], localDir[2] );
 }
 

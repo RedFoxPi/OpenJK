@@ -347,6 +347,54 @@ void VK_RunVideoForShaderHandle( qhandle_t hShader )
 	}
 }
 
+// Handles of single-stage script shaders registered as their stage's map
+// (RE_RegisterShaderNoMip), by shader name. Kept apart from
+// vk.imagesByName, which maps names to image files: the shader
+// gfx/effects/sabers/yellow_glow draws yellow_glow2.jpg, while a stage
+// elsewhere that maps the file yellow_glow.tga must still get that file.
+static std::unordered_map<std::string, qhandle_t> s_stageMapShaderHandles;
+
+// The image a single-stage script shader draws, when it isn't a file of the
+// shader's own name: what rd-vanilla draws for such a shader whatever files
+// happen to share its name. Null for anything else (several stages, video,
+// generated images, environment mapping, or a stage that maps the shader's
+// own name), which keeps the existing resolution.
+static const char *VK_SingleStageShaderMap( const char *name )
+{
+	const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( name );
+	if ( !stages )
+	{
+		return nullptr;
+	}
+	const vkShaderStage_t *only = nullptr;
+	for ( const vkShaderStage_t &st : *stages )
+	{
+		if ( st.unsupported )
+		{
+			continue;
+		}
+		if ( only )
+		{
+			return nullptr;
+		}
+		only = &st;
+	}
+	if ( !only || only->mapType != STAGEMAP_IMAGE || only->images.size() != 1 || only->tcGenEnvironment || only->tcGenLightmap )
+	{
+		return nullptr;
+	}
+	auto stripExt = []( const std::string &path ) {
+		const size_t dot = path.find_last_of( '.' );
+		const size_t slash = path.find_last_of( '/' );
+		return ( dot != std::string::npos && ( slash == std::string::npos || dot > slash ) ) ? path.substr( 0, dot ) : path;
+	};
+	if ( !Q_stricmp( stripExt( only->images[0] ).c_str(), stripExt( name ).c_str() ) )
+	{
+		return nullptr;
+	}
+	return only->images[0].c_str();
+}
+
 image_t *VK_GetImageByHandle( qhandle_t hShader )
 {
 	return ( hShader > 0 && (size_t)hShader < vk.images.size() ) ? vk.images[hShader] : vk.whiteImage;
@@ -369,6 +417,7 @@ void VK_ShutdownImages( void )
 		s_scratchHandles[i] = 0;
 	}
 	s_videoShaderHandles.clear();
+	s_stageMapShaderHandles.clear();
 	for ( image_t *img : vk.images )
 	{
 		if ( !img ) continue;
@@ -388,6 +437,30 @@ void VK_ShutdownImages( void )
 
 qhandle_t RE_RegisterShaderNoMip( const char *name )
 {
+	if ( !name || !name[0] )
+	{
+		return 0;
+	}
+	auto known = s_stageMapShaderHandles.find( name );
+	if ( known != s_stageMapShaderHandles.end() )
+	{
+		return known->second;
+	}
+	if ( const char *stageMap = VK_SingleStageShaderMap( name ) )
+	{
+		if ( image_t *stageImage = VK_FindImage( stageMap ) )
+		{
+			// Shares the stage image's GPU objects; blends like the shader.
+			image_t *alias = new image_t( *stageImage );
+			alias->name = name;
+			alias->alias = true;
+			alias->blendMode = VK_GetShaderBlendMode( name );
+			const qhandle_t h = (qhandle_t)vk.images.size();
+			vk.images.push_back( alias );
+			s_stageMapShaderHandles[name] = h;
+			return h;
+		}
+	}
 	image_t *img = VK_FindImage( name );
 	if ( !img )
 	{

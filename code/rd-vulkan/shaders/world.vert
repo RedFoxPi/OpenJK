@@ -11,6 +11,9 @@ layout(location = 1) out vec2 fragLightmapUV;
 layout(location = 2) out float fragFogDist;
 layout(location = 3) out vec4 fragColor;
 
+// Matches dlight.vert, whose depth-equal pass redraws these triangles.
+invariant gl_Position;
+
 layout(push_constant) uniform PushConstants {
     mat4 mvp;
     vec4 camPos;   // xyz = camera world position, w = overbright factor (world.frag)
@@ -40,7 +43,8 @@ layout(push_constant) uniform PushConstants {
     // (VK_SetEntityLightingPush, tr_world.cpp): ambient and directed colour,
     // unorm8 rgb. ambientPacked's alpha byte is the on/off flag (0 for world
     // geometry, sky, effects, and model surfaces whose shader isn't
-    // rgbGen lightingDiffuse).
+    // rgbGen lightingDiffuse) and, when non-zero, the directed light's scale
+    // (alpha * 255 / 64).
     uint ambientPacked;
     uint directedPacked;
 } pc;
@@ -122,7 +126,7 @@ void main() {
         }
     }
     vec4 ambient = unpackUnorm4x8( pc.ambientPacked );
-    if ( ambient.a > 0.5 )
+    if ( ambient.a > 0.0 )
     {
         // rd-vanilla's RB_CalcDiffuseColor (tr_shade_calc.cpp): ambient
         // alone for vertices facing away from the light, else ambient plus
@@ -132,7 +136,11 @@ void main() {
         vec3 lit = ambient.rgb;
         if ( incoming > 0.0 )
         {
-            lit = min( ambient.rgb + incoming * unpackUnorm4x8( pc.directedPacked ).rgb, vec3( 1.0 ) );
+            // ambient.a * 255 / 64: the directed light's scale (see
+            // VK_SetEntityLightingPush), 1 unless dynamic lights push it
+            // past what unorm8 holds.
+            vec3 directed = unpackUnorm4x8( pc.directedPacked ).rgb * ( ambient.a * ( 255.0 / 64.0 ) );
+            lit = min( ambient.rgb + incoming * directed, vec3( 1.0 ) );
         }
         // Alpha: 1, or the entity's own alpha for rgbGen
         // lightingDiffuseEntity (VK_TintEntityLight, tr_model.cpp), carried
