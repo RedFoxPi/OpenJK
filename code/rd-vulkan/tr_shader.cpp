@@ -407,6 +407,7 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 		else if ( !Q_stricmp( tok, "animMap" ) || !Q_stricmp( tok, "clampanimMap" ) || !Q_stricmp( tok, "oneshotanimMap" ) )
 		{
 			stage.clamp = Q_stricmp( tok, "animMap" ) != 0;
+			stage.oneShotAnim = !Q_stricmp( tok, "oneshotanimMap" );
 			stage.animFreq = (float)atof( COM_ParseExt( p, qfalse ) );
 			stage.images.clear();
 			for ( ;; )

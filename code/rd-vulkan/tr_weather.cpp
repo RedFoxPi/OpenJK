@@ -747,7 +747,11 @@ void VK_DrawWeatherEffects( const float *mvp, const refdef_t *fd )
 			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
 			vk.lastBoundPipeline = pipeline;
 		}
-		vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( float ) * 16, mvp );
+		{
+			vkPolyPushConstants_t polyPush;
+			VK_PolyPushIdentity( polyPush, mvp );
+			vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( polyPush ), &polyPush );
+		}
 		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineLayout,
 			0, 1, &lastImage->descriptorSet, 0, nullptr );
 		VkDeviceSize offset = (VkDeviceSize)drawStart * sizeof( PolyVertex );

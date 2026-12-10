@@ -5560,6 +5560,53 @@ glow and the star-field video still run on wall-clock time, in vanilla too
 limits there (blob 5) and a missing "NEW" label doesn't (blob 32). All 13
 scenes pass.
 
+## Effects drawn stage by stage (explosions)
+
+Explosions were invisible: only their sparks showed. The FX system draws
+particles as sprites, oriented quads, lines, cylinders and polys, and that
+path drew one image per shader handle. The explosion shaders
+(`gfx/exp/explosion1`, `rocket_explosion`, `slower_rocket_explosion`,
+`explosion3`, `wookie`, `demp2`, ...) exist only as scripts: two additive
+stages that cross-fade (`rgbGen wave sawtooth` / `inversesawtooth`) over
+`oneshotanimMap` frames. A script-only shader registers as a transparent
+placeholder, so they drew nothing. Effect shaders whose name is also a file
+(`gfx/misc/bolt1`, `gfx/effects/shock_ripple`) drew just that file, without
+their other stage, tcMods or blend.
+
+Of the shaders the shipped `.efx` files name: 97 single-stage shaders
+mapping their own name and 28 mapping another file (the case fixed for
+the saber glow), 9 script-only multi-stage, 4 multi-stage with a
+same-named file.
+
+Now any effect surface whose shader has a script is drawn once per stage
+(`VK_DrawPolyStages`, tr_model.cpp), like the 2D path: the stage's image
+(animMap frame from `refdef time - entity shaderTime`, held on the last
+frame for `oneshotanimMap`, which the parser now flags), blend
+(`VK_GetPolyStagePipeline`, cached per blend pair), colour and tcMods. The
+colour and texture matrix travel in new poly push constants
+(`vkPolyPushConstants_t`: mvp + colour + 2x3 matrix + flags), so the same
+vertices are reused for every stage. Colours follow vanilla's
+`ComputeColors`: `rgbGen identity` (the default) is white and ignores the
+particle colour, `vertex`/`entity` use it, const/wave are constants;
+alpha follows the vertex only with `rgbGen vertex` (vanilla skips the alpha
+write there even for an explicit `alphaGen identity`), else 1 unless an
+alphaGen says otherwise.
+
+**Verified** against vanilla with `fx play env/med_explode` in t3_rift at
+900, 1100 and 1400 ms: fireball, smoke and the orange light on the rock in
+both. Particle delays and lifetimes are random, so no two runs match frame
+by frame; mean brightness over the explosion region was 52.6-85.2 across
+two vanilla runs and 58.5-84.2 in Vulkan, averaging 74.6 vs 73.9 over
+the three moments. `env/lbolt1` and `repeater/concussion` (bolt1 on a line,
+shock_ripple on a cylinder) show the same features in both. A reference
+scene for the explosion was tried and dropped: its run-to-run noise
+(blob 233 at 16x16 blocks) is larger than the difference a missing
+explosion makes. All 13 reference scenes pass; recording time with an
+explosion running is ~2 ms, as elsewhere.
+
+Not covered: shaders without a script (vanilla's implicit shader) keep the
+old single-image path, and weather and flares keep their own paths.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render

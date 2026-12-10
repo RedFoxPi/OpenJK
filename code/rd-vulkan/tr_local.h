@@ -238,6 +238,27 @@ struct PolyVertex
 	float color[4];
 };
 
+// Push constants for vk.polyPipelineLayout (poly.vert). Besides the mvp, a
+// per-draw texture matrix (s' = tex0.x s + tex0.y t + tex0.z, t' = tex1.x s
+// + tex1.y t + tex1.z) and colour source, so an entity surface can be drawn
+// once per shader stage from the same vertices (VK_DrawPolyRange,
+// tr_model.cpp). tex0.w flags: 1 rgb from `color` instead of the vertex,
+// 2 alpha likewise. VK_PolyPushIdentity: plain textured, vertex-coloured.
+struct vkPolyPushConstants_t
+{
+	float mvp[16];
+	float color[4];
+	float tex0[4];
+	float tex1[4];
+};
+static inline void VK_PolyPushIdentity( vkPolyPushConstants_t &pc, const float *mvp )
+{
+	memcpy( pc.mvp, mvp, sizeof( pc.mvp ) );
+	pc.color[0] = pc.color[1] = pc.color[2] = pc.color[3] = 1.0f;
+	pc.tex0[0] = 1.0f; pc.tex0[1] = 0.0f; pc.tex0[2] = 0.0f; pc.tex0[3] = 0.0f;
+	pc.tex1[0] = 0.0f; pc.tex1[1] = 1.0f; pc.tex1[2] = 0.0f; pc.tex1[3] = 0.0f;
+}
+
 // Push constants shared by world.vert/world.frag for every draw on
 // vk.worldPipelineLayout (world batches, sky, models). 144 bytes - over the
 // spec's guaranteed 128, which every implementation this renderer was tested
@@ -921,6 +942,7 @@ struct vkShaderStage_t
 	vkStageMap_t mapType = STAGEMAP_IMAGE;
 	std::vector<std::string> images;	// one, or animMap's frames
 	float animFreq = 0.0f;
+	bool oneShotAnim = false;	// oneshotanimMap: hold the last frame, don't loop
 	bool clamp = false;
 	// blendFunc as Vulkan factors (GL names map 1:1); blend false for no
 	// blendFunc or `GL_ONE GL_ZERO`, like rd-vanilla.
@@ -993,6 +1015,7 @@ const std::vector<vkShaderStage_t> *VK_GetShaderStages( const char *name );
 float VK_EvalStageWave( const vkStageWave_t &wave, float timeSeconds );
 // A 2D (UI) pipeline for a shader stage's blend factors (tr_init.cpp).
 VkPipeline VK_GetUiStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst );
+VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst );
 // A stage's affine tcMods composed for this frame, as s' = m[0]s + m[1]t +
 // m[2], t' = m[3]s + m[4]t + m[5] (rd-vanilla's ComputeTexCoords order).
 // entityTexCoord is the entity's shaderTexCoord (tcMod entityTranslate),

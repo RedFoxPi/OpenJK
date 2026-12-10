@@ -2887,8 +2887,15 @@ static void VK_SkinGhoul2Model( VulkanGhoul2Model &model, const std::vector<mdxa
 static std::vector<std::pair<std::string, int>> s_replayGhoul2Models;	// file, skin handle
 static std::vector<std::string> s_replayStaticModels;
 
+// Stage-by-stage entity surfaces (VK_DrawPolyStages, below): this scene's
+// refdef time, and each stage's resolved images - cleared here, since the
+// images go away with a renderer restart.
+static float s_polyTimeSeconds = 0.0f;
+static std::unordered_map<const vkShaderStage_t *, std::vector<image_t *>> s_polyStageImages;
+
 void VK_ShutdownGhoul2Models( bool restarting )
 {
+	s_polyStageImages.clear();
 	s_replayGhoul2Models.clear();
 	s_replayStaticModels.clear();
 	if ( restarting )
@@ -3030,9 +3037,162 @@ void RE_AddPolyToScene( qhandle_t hShader, int numVerts, const polyVert_t *verts
 // (tr_surface.cpp) both hardcode additive blending via GL_State
 // unconditionally, ignoring whatever the entity's own shader/customShader
 // would have specified.
-static void VK_DrawPolyRange( VkCommandBuffer cmd, image_t *img, uint32_t firstVertex, uint32_t vertexCount,
-	VkPipeline forcedPipeline = VK_NULL_HANDLE )
+//
+// A handle whose shader has a script is drawn stage by stage instead
+// (VK_DrawPolyStages): explosions (gfx/exp/explosion1: two additive,
+// cross-fading oneshotanimMap stages) only exist as scripts, so they used
+// to come out as the transparent placeholder RE_RegisterShaderNoMip gives
+// script-only shaders, and effects whose shader shares a file's name drew
+// just that file.
+
+static bool VK_DrawPolyStages( VkCommandBuffer cmd, const image_t *img, uint32_t firstVertex, uint32_t vertexCount, float shaderTime )
 {
+	const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( img->name.c_str() );
+	if ( !stages )
+	{
+		return false;
+	}
+	// rd-vanilla: shader time is the refdef time minus the entity's
+	// shaderTime (FX particles with setShaderTime start their animMaps and
+	// waves at their own spawn time).
+	const float timeSeconds = s_polyTimeSeconds - shaderTime;
+	bool drewAny = false;
+	VkDeviceSize offset = (VkDeviceSize)firstVertex * sizeof( PolyVertex );
+	for ( const vkShaderStage_t &st : *stages )
+	{
+		if ( st.unsupported || st.ss.type != SURFSPRITE_TYPE_NONE || st.mapType == STAGEMAP_VIDEO ||
+			st.mapType == STAGEMAP_LIGHTMAP )
+		{
+			continue;
+		}
+		image_t *stageImage = vk.whiteImage;
+		if ( st.mapType == STAGEMAP_IMAGE )
+		{
+			auto cached = s_polyStageImages.find( &st );
+			if ( cached == s_polyStageImages.end() )
+			{
+				std::vector<image_t *> frames;
+				for ( const std::string &path : st.images )
+				{
+					if ( image_t *frame = VK_FindImage( path.c_str() ) )
+					{
+						frames.push_back( frame );
+					}
+				}
+				cached = s_polyStageImages.emplace( &st, std::move( frames ) ).first;
+			}
+			const std::vector<image_t *> &frames = cached->second;
+			if ( frames.empty() )
+			{
+				continue;
+			}
+			// rd-vanilla's R_BindAnimatedImage: frame = floor(time * freq),
+			// held on the last frame for oneshotanimMap, wrapped otherwise.
+			int frame = 0;
+			if ( frames.size() > 1 && st.animFreq > 0.0f )
+			{
+				frame = (int)floorf( timeSeconds * st.animFreq );
+				if ( frame < 0 )
+				{
+					frame = 0;
+				}
+				frame = st.oneShotAnim ? std::min( frame, (int)frames.size() - 1 ) : frame % (int)frames.size();
+			}
+			stageImage = frames[frame];
+		}
+
+		// Colour, as for 2D stages (VK_DrawQuadStages): identity is white,
+		// vertex (and entity, which the entity paths write into the vertex
+		// colour) takes the vertex colour, const/wave a constant.
+		vkPolyPushConstants_t push;
+		uint32_t flags = 0;
+		push.color[0] = push.color[1] = push.color[2] = push.color[3] = 1.0f;
+		switch ( st.rgbGen )
+		{
+		case STAGECOLOR_VERTEX:
+		case STAGECOLOR_ENTITY:
+			break;
+		case STAGECOLOR_CONST:
+			flags |= 1u;
+			push.color[0] = st.rgbConst[0]; push.color[1] = st.rgbConst[1]; push.color[2] = st.rgbConst[2];
+			break;
+		case STAGECOLOR_WAVE:
+			flags |= 1u;
+			push.color[0] = push.color[1] = push.color[2] = VK_EvalStageWave( st.rgbWave, timeSeconds );
+			break;
+		default:
+			if ( !st.rgbLightingDiffuse )
+			{
+				flags |= 1u;
+			}
+			break;
+		}
+		switch ( st.alphaGen )
+		{
+		case STAGECOLOR_VERTEX:
+		case STAGECOLOR_ENTITY:		// alphaGen entity: written into the vertex alpha
+			break;
+		case STAGECOLOR_CONST:
+			flags |= 2u;
+			push.color[3] = st.alphaConst;
+			break;
+		case STAGECOLOR_WAVE:
+			flags |= 2u;
+			push.color[3] = VK_EvalStageWave( st.alphaWave, timeSeconds );
+			break;
+		default:
+			// alphaGen identity, given or not: rd-vanilla's ComputeColors
+			// leaves rgbGen vertex's alpha alone (identityLight is 1) and
+			// writes 1 for everything else, entity colour included.
+			if ( st.rgbGen != STAGECOLOR_VERTEX )
+			{
+				flags |= 2u;
+			}
+			break;
+		}
+		for ( float &c : push.color )
+		{
+			c = c < 0.0f ? 0.0f : ( c > 1.0f ? 1.0f : c );
+		}
+		float m[6];
+		VK_StageTexMatrix( st, timeSeconds, nullptr, m );
+		push.tex0[0] = m[0]; push.tex0[1] = m[1]; push.tex0[2] = m[2]; push.tex0[3] = (float)flags;
+		push.tex1[0] = m[3]; push.tex1[1] = m[4]; push.tex1[2] = m[5]; push.tex1[3] = 0.0f;
+
+		VkPipeline pipeline = VK_GetPolyStagePipeline( st.blend, st.srcBlend, st.dstBlend );
+		if ( pipeline != vk.lastBoundPipeline )
+		{
+			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
+			vk.lastBoundPipeline = pipeline;
+		}
+		// The mvp (the first 64 bytes) stays as VK_DrawScenePolys pushed it.
+		vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, offsetof( vkPolyPushConstants_t, color ),
+			sizeof( push ) - offsetof( vkPolyPushConstants_t, color ), push.color );
+		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineLayout,
+			0, 1, &stageImage->descriptorSet, 0, nullptr );
+		vkCmdBindVertexBuffers( cmd, 0, 1, &vk.polyVertexBuffer, &offset );
+		vkCmdDraw( cmd, vertexCount, 1, 0, 0 );
+		drewAny = true;
+	}
+	if ( drewAny )
+	{
+		// Back to plain textured, vertex-coloured for the next draw.
+		vkPolyPushConstants_t identity;
+		const float unusedMvp[16] = {};
+		VK_PolyPushIdentity( identity, unusedMvp );
+		vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, offsetof( vkPolyPushConstants_t, color ),
+			sizeof( identity ) - offsetof( vkPolyPushConstants_t, color ), identity.color );
+	}
+	return true;
+}
+
+static void VK_DrawPolyRange( VkCommandBuffer cmd, image_t *img, uint32_t firstVertex, uint32_t vertexCount,
+	VkPipeline forcedPipeline = VK_NULL_HANDLE, float shaderTime = 0.0f )
+{
+	if ( !forcedPipeline && VK_DrawPolyStages( cmd, img, firstVertex, vertexCount, shaderTime ) )
+	{
+		return;
+	}
 	VkPipeline pipeline = forcedPipeline;
 	if ( !pipeline )
 	{
@@ -3333,6 +3493,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	}
 
 	VkCommandBuffer cmd = vk.activeCommandBuffer;
+	s_polyTimeSeconds = (float)fd->time * 0.001f;
 
 	// mvp is the same for every poly/sprite this scene (world-space
 	// geometry, no per-entity model matrix like Ghoul2's) - push once
@@ -3340,7 +3501,11 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	// pipeline is bound at push time, only to the layout used by the
 	// eventual draw call, and every variant below shares
 	// vk.polyPipelineLayout.
-	vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( float ) * 16, mvp );
+	{
+		vkPolyPushConstants_t polyPush;
+		VK_PolyPushIdentity( polyPush, mvp );
+		vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( polyPush ), &polyPush );
+	}
 
 	// Reset once per scene, not once per poly/sprite - see POLY_VERTEX_
 	// BUFFER_CAPACITY's comment (tr_local.h): unlike the UI path's
@@ -3502,7 +3667,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 
 		uint32_t firstVertex = cursor;
 		VK_EmitQuadStamp( ent.origin, left, up, ent.shaderRGBA, &cursor );
-		VK_DrawPolyRange( cmd, img, firstVertex, 6 );
+		VK_DrawPolyRange( cmd, img, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
 		drawnSpriteCount++;
 	}
 
@@ -3572,7 +3737,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			VectorScale( fd->viewaxis[2], radius, up );
 			uint32_t firstVertex = cursor;
 			VK_EmitQuadStamp( segOrigin, left, up, ent.shaderRGBA, &cursor );
-			VK_DrawPolyRange( cmd, glowImage, firstVertex, 6 );
+			VK_DrawPolyRange( cmd, glowImage, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
 			i -= radius * 0.65f;
 			radius += 0.017f;
 		}
@@ -3588,7 +3753,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			VectorScale( fd->viewaxis[2], hiltRadius, up );
 			uint32_t firstVertex = cursor;
 			VK_EmitQuadStamp( ent.origin, left, up, ent.shaderRGBA, &cursor );
-			VK_DrawPolyRange( cmd, glowImage, firstVertex, 6 );
+			VK_DrawPolyRange( cmd, glowImage, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
 		}
 		drawnSaberGlowCount++;
 	}
@@ -3785,7 +3950,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			out[i].color[3] = ent.shaderRGBA[3] / 255.0f;
 		}
 
-		VK_DrawPolyRange( cmd, img, cursor, 6 );
+		VK_DrawPolyRange( cmd, img, cursor, 6, VK_NULL_HANDLE, ent.shaderTime );
 		cursor += 6;
 		drawnLineCount++;
 	}
@@ -3945,7 +4110,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			out[i].color[3] = ent.shaderRGBA[3] / 255.0f;
 		}
 
-		VK_DrawPolyRange( cmd, img, cursor, (uint32_t)numOutVerts );
+		VK_DrawPolyRange( cmd, img, cursor, (uint32_t)numOutVerts, VK_NULL_HANDLE, ent.shaderTime );
 		cursor += (uint32_t)numOutVerts;
 		drawnCylinderCount++;
 	}
@@ -4174,7 +4339,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 					out[v].color[3] = ent.shaderRGBA[3] / 255.0f;
 				}
 				cursor += 6;
-				VK_DrawPolyRange( cmd, img, firstVertex, 6 );
+				VK_DrawPolyRange( cmd, img, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
 
 				oldPt[0] = pt[0]; oldPt[1] = pt[1];
 				oldPt2[0] = pt2[0]; oldPt2[1] = pt2[1];
@@ -4312,7 +4477,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 					out[v].color[3] = ent.shaderRGBA[3] / 255.0f;
 				}
 				cursor += 6;
-				VK_DrawPolyRange( cmd, img, firstVertex, 6 );
+				VK_DrawPolyRange( cmd, img, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
 
 				VectorCopy( pt, oldPt );
 				VectorCopy( pt2, oldPt2 );

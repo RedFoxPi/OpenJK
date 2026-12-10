@@ -19,10 +19,18 @@ layout(location = 1) out vec4 fragColor;
 
 layout(push_constant) uniform PushConstants {
     mat4 mvp;
+    // Per-draw stage state (vkPolyPushConstants_t, tr_local.h): a constant
+    // colour, and a 2x3 texture matrix in tex0.xyz / tex1.xyz; tex0.w
+    // flags: 1 = rgb from `color`, 2 = alpha from `color` (else the vertex).
+    vec4 color;
+    vec4 tex0;
+    vec4 tex1;
 } pc;
 
 void main() {
     gl_Position = pc.mvp * vec4(inPos, 1.0);
-    fragUV = inUV;
-    fragColor = inColor;
+    fragUV = vec2( dot( pc.tex0.xyz, vec3( inUV, 1.0 ) ), dot( pc.tex1.xyz, vec3( inUV, 1.0 ) ) );
+    uint flags = uint( pc.tex0.w );
+    fragColor = vec4( ( flags & 1u ) != 0u ? pc.color.rgb : inColor.rgb,
+                      ( flags & 2u ) != 0u ? pc.color.a : inColor.a );
 }

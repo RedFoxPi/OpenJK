@@ -1354,35 +1354,22 @@ VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFacto
 #include "poly_vert_spv.h"
 #include "poly_frag_spv.h"
 
-static void VK_CreatePolyPipeline( void )
+// Poly pipelines (runtime polys, sprites and other generated entity
+// surfaces, weather, flares): one fixed state, varying only in blending.
+// The shader modules stay alive for VK_GetPolyStagePipeline.
+static VkShaderModule s_polyVertModule = VK_NULL_HANDLE, s_polyFragModule = VK_NULL_HANDLE;
+static std::unordered_map<uint32_t, VkPipeline> s_polyStagePipelines;
+
+static VkPipeline VK_BuildPolyPipeline( const VkPipelineColorBlendAttachmentState &blendAttachment )
 {
-	// Reuses vk.uiDescriptorSetLayout/vk.uiSampler (one plain texture, no
-	// lightmap) rather than allocating a third descriptor set layout/pool -
-	// see vkGlobals_t::polyPipelineLayout's comment. Must run after
-	// VK_CreateUiPipeline, which is where that layout is actually created.
-	VkPushConstantRange pushRange = {};
-	pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-	pushRange.offset = 0;
-	pushRange.size = sizeof( float ) * 16; // mat4 mvp only - see poly.vert
-
-	VkPipelineLayoutCreateInfo plInfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-	plInfo.setLayoutCount = 1;
-	plInfo.pSetLayouts = &vk.uiDescriptorSetLayout;
-	plInfo.pushConstantRangeCount = 1;
-	plInfo.pPushConstantRanges = &pushRange;
-	VK_Check( vkCreatePipelineLayout( vk.device, &plInfo, nullptr, &vk.polyPipelineLayout ), "vkCreatePipelineLayout (poly)" );
-
-	VkShaderModule vertModule = VK_CreateShaderModule( poly_vert_spv, sizeof( poly_vert_spv ) );
-	VkShaderModule fragModule = VK_CreateShaderModule( poly_frag_spv, sizeof( poly_frag_spv ) );
-
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	stages[0].module = vertModule;
+	stages[0].module = s_polyVertModule;
 	stages[0].pName = "main";
 	stages[1] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-	stages[1].module = fragModule;
+	stages[1].module = s_polyFragModule;
 	stages[1].pName = "main";
 
 	VkVertexInputBindingDescription binding = { 0, sizeof( PolyVertex ), VK_VERTEX_INPUT_RATE_VERTEX };
@@ -1424,6 +1411,87 @@ static void VK_CreatePolyPipeline( void )
 	depthStencil.depthWriteEnable = VK_FALSE;
 	depthStencil.depthCompareOp = VK_COMPARE_OP_LESS;
 
+	VkPipelineColorBlendStateCreateInfo colorBlend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+	colorBlend.attachmentCount = 1;
+	colorBlend.pAttachments = &blendAttachment;
+
+	VkDynamicState dynStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo dynState = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+	dynState.dynamicStateCount = 2;
+	dynState.pDynamicStates = dynStates;
+
+	VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+	info.stageCount = 2;
+	info.pStages = stages;
+	info.pVertexInputState = &vertexInput;
+	info.pInputAssemblyState = &inputAssembly;
+	info.pViewportState = &viewportState;
+	info.pRasterizationState = &raster;
+	info.pMultisampleState = &multisample;
+	info.pDepthStencilState = &depthStencil;
+	info.pColorBlendState = &colorBlend;
+	info.pDynamicState = &dynState;
+	info.layout = vk.polyPipelineLayout;
+	info.renderPass = vk.renderPass;
+	info.subpass = 0;
+
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	VK_Check( vkCreateGraphicsPipelines( vk.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline ), "vkCreateGraphicsPipelines (poly)" );
+	return pipeline;
+}
+
+// A poly pipeline for one shader stage's blend factors (glBlendFunc's apply
+// to colour and alpha alike), created on first use and cached - for
+// entity surfaces drawn stage by stage (VK_DrawPolyRange, tr_model.cpp).
+VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst )
+{
+	if ( !blend )
+	{
+		src = VK_BLEND_FACTOR_ONE;
+		dst = VK_BLEND_FACTOR_ZERO;
+	}
+	const uint32_t key = ( blend ? 1u : 0u ) | ( (uint32_t)src << 8 ) | ( (uint32_t)dst << 16 );
+	auto it = s_polyStagePipelines.find( key );
+	if ( it != s_polyStagePipelines.end() )
+	{
+		return it->second;
+	}
+	VkPipelineColorBlendAttachmentState blendAttachment = {};
+	blendAttachment.blendEnable = blend ? VK_TRUE : VK_FALSE;
+	blendAttachment.srcColorBlendFactor = src;
+	blendAttachment.dstColorBlendFactor = dst;
+	blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+	blendAttachment.srcAlphaBlendFactor = src;
+	blendAttachment.dstAlphaBlendFactor = dst;
+	blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+	blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	VkPipeline pipeline = VK_BuildPolyPipeline( blendAttachment );
+	s_polyStagePipelines[key] = pipeline;
+	return pipeline;
+}
+
+static void VK_CreatePolyPipeline( void )
+{
+	// Reuses vk.uiDescriptorSetLayout/vk.uiSampler (one plain texture, no
+	// lightmap) rather than allocating a third descriptor set layout/pool -
+	// see vkGlobals_t::polyPipelineLayout's comment. Must run after
+	// VK_CreateUiPipeline, which is where that layout is actually created.
+	VkPushConstantRange pushRange = {};
+	pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+	pushRange.offset = 0;
+	pushRange.size = sizeof( vkPolyPushConstants_t ); // see poly.vert
+
+	VkPipelineLayoutCreateInfo plInfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	plInfo.setLayoutCount = 1;
+	plInfo.pSetLayouts = &vk.uiDescriptorSetLayout;
+	plInfo.pushConstantRangeCount = 1;
+	plInfo.pPushConstantRanges = &pushRange;
+	VK_Check( vkCreatePipelineLayout( vk.device, &plInfo, nullptr, &vk.polyPipelineLayout ), "vkCreatePipelineLayout (poly)" );
+
+	s_polyVertModule = VK_CreateShaderModule( poly_vert_spv, sizeof( poly_vert_spv ) );
+	s_polyFragModule = VK_CreateShaderModule( poly_frag_spv, sizeof( poly_frag_spv ) );
+
 	// Same three blend-mode variants as VK_CreateUiPipeline (vkBlendMode_t) -
 	// see that function for the real blend-factor values, copied verbatim
 	// rather than rederived.
@@ -1447,51 +1515,9 @@ static void VK_CreatePolyPipeline( void )
 	VkPipelineColorBlendAttachmentState blendOpaque = blendAlpha;
 	blendOpaque.blendEnable = VK_FALSE;
 
-	VkPipelineColorBlendStateCreateInfo colorBlendAlpha = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
-	colorBlendAlpha.attachmentCount = 1;
-	colorBlendAlpha.pAttachments = &blendAlpha;
-
-	VkPipelineColorBlendStateCreateInfo colorBlendAdditive = colorBlendAlpha;
-	colorBlendAdditive.pAttachments = &blendAdditive;
-
-	VkPipelineColorBlendStateCreateInfo colorBlendOpaque = colorBlendAlpha;
-	colorBlendOpaque.pAttachments = &blendOpaque;
-
-	VkDynamicState dynStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
-	VkPipelineDynamicStateCreateInfo dynState = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-	dynState.dynamicStateCount = 2;
-	dynState.pDynamicStates = dynStates;
-
-	VkGraphicsPipelineCreateInfo pipeInfos[3] = {};
-	pipeInfos[0] = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
-	pipeInfos[0].stageCount = 2;
-	pipeInfos[0].pStages = stages;
-	pipeInfos[0].pVertexInputState = &vertexInput;
-	pipeInfos[0].pInputAssemblyState = &inputAssembly;
-	pipeInfos[0].pViewportState = &viewportState;
-	pipeInfos[0].pRasterizationState = &raster;
-	pipeInfos[0].pMultisampleState = &multisample;
-	pipeInfos[0].pDepthStencilState = &depthStencil;
-	pipeInfos[0].pColorBlendState = &colorBlendAlpha;
-	pipeInfos[0].pDynamicState = &dynState;
-	pipeInfos[0].layout = vk.polyPipelineLayout;
-	pipeInfos[0].renderPass = vk.renderPass;
-	pipeInfos[0].subpass = 0;
-
-	pipeInfos[1] = pipeInfos[0];
-	pipeInfos[1].pColorBlendState = &colorBlendAdditive;
-
-	pipeInfos[2] = pipeInfos[0];
-	pipeInfos[2].pColorBlendState = &colorBlendOpaque;
-
-	VkPipeline pipelines[3] = {};
-	VK_Check( vkCreateGraphicsPipelines( vk.device, VK_NULL_HANDLE, 3, pipeInfos, nullptr, pipelines ), "vkCreateGraphicsPipelines (poly)" );
-	vk.polyPipeline = pipelines[0];
-	vk.polyPipelineAdditive = pipelines[1];
-	vk.polyPipelineOpaque = pipelines[2];
-
-	vkDestroyShaderModule( vk.device, vertModule, nullptr );
-	vkDestroyShaderModule( vk.device, fragModule, nullptr );
+	vk.polyPipeline = VK_BuildPolyPipeline( blendAlpha );
+	vk.polyPipelineAdditive = VK_BuildPolyPipeline( blendAdditive );
+	vk.polyPipelineOpaque = VK_BuildPolyPipeline( blendOpaque );
 
 	VK_CreateStreamBuffers( vk.polyStream, sizeof( PolyVertex ) * POLY_VERTEX_BUFFER_CAPACITY );
 
@@ -1662,6 +1688,13 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	if ( vk.polyPipeline ) vkDestroyPipeline( vk.device, vk.polyPipeline, nullptr );
 	if ( vk.polyPipelineAdditive ) vkDestroyPipeline( vk.device, vk.polyPipelineAdditive, nullptr );
 	if ( vk.polyPipelineOpaque ) vkDestroyPipeline( vk.device, vk.polyPipelineOpaque, nullptr );
+	for ( auto &entry : s_polyStagePipelines )
+	{
+		vkDestroyPipeline( vk.device, entry.second, nullptr );
+	}
+	s_polyStagePipelines.clear();
+	if ( s_polyVertModule ) { vkDestroyShaderModule( vk.device, s_polyVertModule, nullptr ); s_polyVertModule = VK_NULL_HANDLE; }
+	if ( s_polyFragModule ) { vkDestroyShaderModule( vk.device, s_polyFragModule, nullptr ); s_polyFragModule = VK_NULL_HANDLE; }
 	if ( vk.polyPipelineLayout ) vkDestroyPipelineLayout( vk.device, vk.polyPipelineLayout, nullptr );
 	VK_DestroyStreamBuffers( vk.polyStream );
 	VK_DestroyStreamBuffers( vk.weatherStream );
