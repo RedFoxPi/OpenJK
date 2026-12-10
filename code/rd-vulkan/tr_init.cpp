@@ -713,6 +713,98 @@ struct UiVertex
 	float uv[2];
 };
 
+static VkShaderModule s_uiVertModule = VK_NULL_HANDLE, s_uiFragModule = VK_NULL_HANDLE;
+static std::map<std::pair<VkBlendFactor, VkBlendFactor>, VkPipeline> s_uiStagePipelines;
+
+// A 2D pipeline for one shader stage's blend factors, created on first use
+// and cached - script shaders drawn in 2D (the menu cursor) have stages
+// with any blendFunc, not just the three fixed UI pipelines' modes.
+VkPipeline VK_GetUiStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst )
+{
+	if ( !blend )
+	{
+		return vk.uiPipelineOpaque;
+	}
+	const auto key = std::make_pair( src, dst );
+	auto it = s_uiStagePipelines.find( key );
+	if ( it != s_uiStagePipelines.end() )
+	{
+		return it->second;
+	}
+
+	VkPipelineShaderStageCreateInfo stages[2] = {};
+	stages[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = s_uiVertModule;
+	stages[0].pName = "main";
+	stages[1] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = s_uiFragModule;
+	stages[1].pName = "main";
+
+	VkVertexInputBindingDescription binding = { 0, sizeof( float ) * 4, VK_VERTEX_INPUT_RATE_VERTEX };
+	VkVertexInputAttributeDescription attrs[2] = {
+		{ 0, 0, VK_FORMAT_R32G32_SFLOAT, 0 },
+		{ 1, 0, VK_FORMAT_R32G32_SFLOAT, sizeof( float ) * 2 },
+	};
+	VkPipelineVertexInputStateCreateInfo vertexInput = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+	vertexInput.vertexBindingDescriptionCount = 1;
+	vertexInput.pVertexBindingDescriptions = &binding;
+	vertexInput.vertexAttributeDescriptionCount = 2;
+	vertexInput.pVertexAttributeDescriptions = attrs;
+
+	VkPipelineInputAssemblyStateCreateInfo inputAssembly = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+	inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	VkPipelineViewportStateCreateInfo viewportState = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+	viewportState.viewportCount = 1;
+	viewportState.scissorCount = 1;
+	VkPipelineRasterizationStateCreateInfo raster = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+	raster.polygonMode = VK_POLYGON_MODE_FILL;
+	raster.cullMode = VK_CULL_MODE_NONE;
+	raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	raster.lineWidth = 1.0f;
+	VkPipelineMultisampleStateCreateInfo multisample = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+	multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	VkPipelineColorBlendAttachmentState blendAttachment = {};
+	blendAttachment.blendEnable = VK_TRUE;
+	blendAttachment.srcColorBlendFactor = src;
+	blendAttachment.dstColorBlendFactor = dst;
+	blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+	blendAttachment.srcAlphaBlendFactor = src;
+	blendAttachment.dstAlphaBlendFactor = dst;
+	blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+	blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	VkPipelineColorBlendStateCreateInfo colorBlend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+	colorBlend.attachmentCount = 1;
+	colorBlend.pAttachments = &blendAttachment;
+
+	VkDynamicState dynStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo dynState = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+	dynState.dynamicStateCount = 2;
+	dynState.pDynamicStates = dynStates;
+
+	VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+	info.stageCount = 2;
+	info.pStages = stages;
+	info.pVertexInputState = &vertexInput;
+	info.pInputAssemblyState = &inputAssembly;
+	info.pViewportState = &viewportState;
+	info.pRasterizationState = &raster;
+	info.pMultisampleState = &multisample;
+	info.pColorBlendState = &colorBlend;
+	info.pDynamicState = &dynState;
+	info.layout = vk.uiPipelineLayout;
+	info.renderPass = vk.renderPass;
+	info.subpass = 0;
+
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	VK_Check( vkCreateGraphicsPipelines( vk.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline ), "vkCreateGraphicsPipelines" );
+	s_uiStagePipelines[key] = pipeline;
+	return pipeline;
+}
+
 static void VK_CreateUiPipeline( void )
 {
 	VkDescriptorSetLayoutBinding samplerBinding = {};
@@ -853,8 +945,9 @@ static void VK_CreateUiPipeline( void )
 	vk.uiPipelineOpaque = pipelines[2];
 	vk.uiPipelineAdditive = pipelines[1];
 
-	vkDestroyShaderModule( vk.device, vertModule, nullptr );
-	vkDestroyShaderModule( vk.device, fragModule, nullptr );
+	// Kept for VK_GetUiStagePipeline; destroyed in the shutdown path.
+	s_uiVertModule = vertModule;
+	s_uiFragModule = fragModule;
 
 	VkSamplerCreateInfo samplerInfo = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
 	samplerInfo.magFilter = VK_FILTER_LINEAR;
@@ -1570,6 +1663,13 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	VK_SelectFrameStreamBuffers( 0 );
 	if ( vk.uiSampler ) vkDestroySampler( vk.device, vk.uiSampler, nullptr );
 	if ( vk.uiPipeline ) vkDestroyPipeline( vk.device, vk.uiPipeline, nullptr );
+	for ( auto &entry : s_uiStagePipelines )
+	{
+		vkDestroyPipeline( vk.device, entry.second, nullptr );
+	}
+	s_uiStagePipelines.clear();
+	if ( s_uiVertModule ) { vkDestroyShaderModule( vk.device, s_uiVertModule, nullptr ); s_uiVertModule = VK_NULL_HANDLE; }
+	if ( s_uiFragModule ) { vkDestroyShaderModule( vk.device, s_uiFragModule, nullptr ); s_uiFragModule = VK_NULL_HANDLE; }
 	if ( vk.uiPipelineAdditive ) vkDestroyPipeline( vk.device, vk.uiPipelineAdditive, nullptr );
 	if ( vk.uiPipelineOpaque ) vkDestroyPipeline( vk.device, vk.uiPipelineOpaque, nullptr );
 	if ( vk.uiPipelineLayout ) vkDestroyPipelineLayout( vk.device, vk.uiPipelineLayout, nullptr );

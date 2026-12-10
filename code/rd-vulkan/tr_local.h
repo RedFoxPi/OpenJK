@@ -961,6 +961,8 @@ void VK_ApplyVertexDeforms( const std::vector<vkDeform_t> &deforms, WorldVertex 
 const std::vector<vkShaderStage_t> *VK_GetShaderStages( const char *name );
 // Evaluates a shader wave (rd-vanilla's EvalWaveForm, tr_shade_calc.cpp).
 float VK_EvalStageWave( const vkStageWave_t &wave, float timeSeconds );
+// A 2D (UI) pipeline for a shader stage's blend factors (tr_init.cpp).
+VkPipeline VK_GetUiStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst );
 // A stage's affine tcMods composed for this frame, as s' = m[0]s + m[1]t +
 // m[2], t' = m[3]s + m[4]t + m[5] (rd-vanilla's ComputeTexCoords order).
 // entityTexCoord is the entity's shaderTexCoord (tcMod entityTranslate),

@@ -132,6 +132,12 @@ failure in a single scene can still be a capture flake (a view that
 hadn't fully settled once). Re-run `check` before investigating; a real
 regression fails again, in the same place.
 
+**Re-blessing one scene.** `bless` keeps the references and limits of
+scenes not in the runs it's given. To re-bless only `sp_menu`, capture it
+three times (`run_capture.sh rd-vulkan <stage> <basepath> <home> <out> sp_menu`
+into three output directories) and run `reference.py bless --refs
+references/rd-vulkan --runs <out1> <out2> <out3>`.
+
 **When to bless.** Only after a rendering change that is meant to be
 visible, and has been reviewed as correct (for example against vanilla
 with `render_regression_diff`). Commit the new PNGs together with the

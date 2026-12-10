@@ -144,7 +144,10 @@ def bless(args) -> int:
         print("warning: one run only - no noise measurement, the floors become the limits", file=sys.stderr)
     args.refs.mkdir(parents=True, exist_ok=True)
 
-    thresholds = {}
+    # Scenes not in these runs keep their references and limits, so a
+    # single scene can be re-blessed after a change that only affects it.
+    thresholds_path = args.refs / THRESHOLDS_FILE
+    thresholds = json.loads(thresholds_path.read_text()) if thresholds_path.is_file() else {}
     print(f"{'scene':26s} {'noise mean':>10s} {'frac16':>8s} {'blob':>5s}   ->  limits")
     for scene in scenes:
         downsample = overrides.get(scene, DOWNSAMPLE)

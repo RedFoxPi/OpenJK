@@ -4800,8 +4800,9 @@ screenshot timing, not projection or camera input.
 
 ### Still different (known, not fixed here)
 
-- Menu: the mouse cursor is not drawn. (The animated star field inside
-  the circle is drawn now - see "Cinematics and `videoMap`".)
+- (The menu mouse cursor is drawn now - see "Menu cursor and script-only
+  2D shaders". The animated star field inside the circle is drawn too -
+  see "Cinematics and `videoMap`".)
 - Dynamic lights don't affect anything, models included.
 - (Multi-stage shaders are drawn now - see "Multi-stage shaders for world
   geometry" below.)
@@ -5362,6 +5363,49 @@ of every frame (shifts screenshots by one frame, so the references would
 need a re-bless); separate no-discard pipelines for early depth on real
 GPUs; and pixel cost on foliage-heavy yavin1.
 
+## Menu cursor and script-only 2D shaders
+
+The menu mouse cursor wasn't drawn. The menus register it as `cursor`
+(`ui/*.menu`), a shader defined only in `shaders/ui.shader`, with no image
+of that name (abridged, one line per stage):
+
+```
+cursor
+{
+    { clampmap gfx/menus/cursor1   blendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA }
+    { clampmap gfx/menus/cursor2   blendFunc GL_ONE GL_ONE   rgbGen wave sin 0.5 0.35 0 0.6 }
+}
+```
+
+The 2D path drew one image per shader handle, with the first stage's blend
+mode. A script-only shader got an alias of the transparent image (added
+for entity shells, see "Entity shells"), so it drew nothing; before that
+its handle was 0. Other script-only UI and HUD shaders had the same
+problem.
+
+Now `VK_DrawQuad` draws such a handle's stages in order
+(`VK_DrawQuadStages`), using rd-vanilla's 2D rules:
+- each stage uses its own image (animMap frames included) and blend
+  factors, through a UI pipeline cached per blend-factor pair
+  (`VK_GetUiStagePipeline`);
+- the vertex colour is the `SetColor` colour. `rgbGen identity` (also the
+  default) ignores it, `vertex` uses it, `const` and `wave` use their
+  value. Alpha is 1 unless an `alphaGen` says otherwise, or `rgbGen
+  vertex` without an `alphaGen` brings vertex alpha along;
+- affine tcMods (scroll, scale, rotate, stretch, transform) are applied to
+  the quad's UVs on the CPU;
+- shader time is wall-clock time, as in rd-vanilla's `RB_SetGL2D`.
+
+Shaders that have an image of their own name keep the single-image path.
+
+**Verified** against vanilla: in the main menu the cursor appears with the
+same shape, colour, glow and position. The hoth2 HUD (`cg_draw2D 1`)
+matches vanilla, crosshair included. All 11 reference scenes pass; the
+`sp_menu` reference was re-blessed for the new cursor (three runs; the
+glow pulses on wall-clock time but stays under the per-pixel threshold).
+`reference.py bless` now keeps the references and limits of scenes not in
+the runs it's given, so a single scene can be re-blessed.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -5478,6 +5522,34 @@ GPUs; and pixel cost on foliage-heavy yavin1.
   behavior for it).
 
 ## What's not implemented yet (safe no-ops, won't crash, won't draw)
+
+**Current open points** (as of the draw-batching work; the entries after
+this list are a historical log, partly superseded - multi-stage shaders,
+cinematics, deforms, inline models, held weapons and fog curves have all
+been done since, see their sections above):
+
+1. **Skies on most maps are a flat colour.** `skyparms` isn't parsed: the
+   sky image names are guessed from the shader name. That finds yavin's and
+   academy's skies, but not t2_rancor's (NarKreeta), t3_rift's
+   (artus_light), kor1's, taspir1's or hoth2's (hidden by fog there).
+2. **Possible brightness gap on real displays.** rd-vanilla's
+   `r_overBrightBits` brightens through the display's gamma ramp. Every
+   comparison here used headless vanilla, where that never applies, so on a
+   real monitor vanilla may look brighter. Needs investigating first.
+3. **No dynamic lights** (`RE_AddLightToScene` is a stub): lit sabers,
+   blaster bolts, explosions and muzzle flashes don't light the world or
+   characters.
+4. **t3_rift's `textures/rift/env_crystal`** looks purple where vanilla
+   shows blue-white (tcGen environment, additive).
+5. **Log noise:** "no drawable surfaces" for some `model.glm` loads with
+   skin 0, and failed model loads aren't negatively cached.
+6. **Performance follow-ups:** batching or instancing MD3 props; copying
+   the swapchain to the readback image only when a screenshot is pending;
+   PVS culling (see "Performance: profiling and first optimizations").
+
+Not planned: the "effect" surface-sprite type and oriented sprites (unused
+by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does
+the same).
 
 - Ghoul2 skeletal animation is live now (see "Live animation"/"Full
   `G2_TimingModel` port" above: `G2API_SetBoneAnim`/`GetBoneAnim`/etc

@@ -60,6 +60,104 @@ void RE_SetColor( const float *rgba )
 // Corners are wound 0-1-2-3 (the same order RE_StretchPic always used) -
 // harmless regardless of actual winding, since every 2D pipeline draws with
 // VK_CULL_MODE_NONE (see VK_CreateUIPipeline's comment, tr_init.cpp).
+// Draws a 2D quad once per stage of a script shader. Colours follow
+// rd-vanilla's 2D rules: the vertex colour is the SetColor colour, `rgbGen
+// identity` (the default) ignores it, alpha is 1 unless alphaGen says
+// otherwise or `rgbGen vertex` brings vertex alpha along. Affine tcMods
+// are applied to the UVs here; shader time is wall-clock time, as in
+// rd-vanilla's RB_SetGL2D.
+static void VK_DrawQuadStages( const float corners[4][4], const std::vector<vkShaderStage_t> &stages )
+{
+	VkCommandBuffer cmd = vk.activeCommandBuffer;
+	const float timeSeconds = ri.Milliseconds() * 0.001f;
+	for ( const vkShaderStage_t &st : stages )
+	{
+		if ( st.unsupported || st.ss.type != SURFSPRITE_TYPE_NONE || st.mapType == STAGEMAP_VIDEO ||
+			st.mapType == STAGEMAP_LIGHTMAP )
+		{
+			continue;
+		}
+		image_t *stageImage = vk.whiteImage;
+		if ( st.mapType == STAGEMAP_IMAGE )
+		{
+			if ( st.images.empty() )
+			{
+				continue;
+			}
+			size_t frame = 0;
+			if ( st.images.size() > 1 && st.animFreq > 0.0f )
+			{
+				frame = (size_t)( timeSeconds * st.animFreq ) % st.images.size();
+			}
+			stageImage = VK_FindImage( st.images[frame].c_str() );
+			if ( !stageImage )
+			{
+				continue;
+			}
+		}
+		if ( s_uiVertexCursor + 6 > UI_VERTEX_BUFFER_CAPACITY * 6 )
+		{
+			return;
+		}
+
+		float color[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		switch ( st.rgbGen )
+		{
+		case STAGECOLOR_VERTEX: color[0] = vk.drawColor[0]; color[1] = vk.drawColor[1]; color[2] = vk.drawColor[2]; break;
+		case STAGECOLOR_CONST: color[0] = st.rgbConst[0]; color[1] = st.rgbConst[1]; color[2] = st.rgbConst[2]; break;
+		case STAGECOLOR_WAVE: color[0] = color[1] = color[2] = VK_EvalStageWave( st.rgbWave, timeSeconds ); break;
+		default: break;
+		}
+		switch ( st.alphaGen )
+		{
+		case STAGECOLOR_VERTEX: color[3] = vk.drawColor[3]; break;
+		case STAGECOLOR_CONST: color[3] = st.alphaConst; break;
+		case STAGECOLOR_WAVE: color[3] = VK_EvalStageWave( st.alphaWave, timeSeconds ); break;
+		default:
+			if ( !st.alphaGenExplicit && st.rgbGen == STAGECOLOR_VERTEX )
+			{
+				color[3] = vk.drawColor[3];
+			}
+			break;
+		}
+		for ( float &c : color )
+		{
+			c = c < 0.0f ? 0.0f : ( c > 1.0f ? 1.0f : c );
+		}
+
+		float m[6];
+		VK_StageTexMatrix( st, timeSeconds, nullptr, m );
+		UiVertex quad[4];
+		for ( int i = 0; i < 4; i++ )
+		{
+			const float u = corners[i][2], v = corners[i][3];
+			quad[i] = { { corners[i][0], corners[i][1] }, { m[0] * u + m[1] * v + m[2], m[3] * u + m[4] * v + m[5] } };
+		}
+		UiVertex *verts = (UiVertex *)vk.uiVertexBufferMapped + s_uiVertexCursor;
+		verts[0] = quad[0]; verts[1] = quad[1]; verts[2] = quad[2];
+		verts[3] = quad[0]; verts[4] = quad[2]; verts[5] = quad[3];
+
+		VkPipeline pipeline = VK_GetUiStagePipeline( st.blend, st.srcBlend, st.dstBlend );
+		if ( pipeline != vk.lastBoundPipeline )
+		{
+			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
+			vk.lastBoundPipeline = pipeline;
+		}
+		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.uiPipelineLayout,
+			0, 1, &stageImage->descriptorSet, 0, nullptr );
+		vkPushConstants_t pc;
+		pc.viewportSize[0] = 640.0f;
+		pc.viewportSize[1] = 480.0f;
+		memcpy( pc.color, color, sizeof( pc.color ) );
+		vkCmdPushConstants( cmd, vk.uiPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+			0, sizeof( pc ), &pc );
+		VkDeviceSize offset = s_uiVertexCursor * sizeof( UiVertex );
+		vkCmdBindVertexBuffers( cmd, 0, 1, &vk.uiVertexBuffer, &offset );
+		vkCmdDraw( cmd, 6, 1, 0, 0 );
+		s_uiVertexCursor += 6;
+	}
+}
+
 void VK_DrawQuad( float x0, float y0, float u0, float v0,
 	float x1, float y1, float u1, float v1,
 	float x2, float y2, float u2, float v2,
@@ -77,6 +175,18 @@ void VK_DrawQuad( float x0, float y0, float u0, float v0,
 	image_t *img = VK_GetImageByHandle( hShader );
 	if ( !img )
 	{
+		return;
+	}
+	// A script-only shader (no image of its own name - the menu cursor,
+	// `cursor` in ui.shader: an alpha-blended arrow plus a pulsing additive
+	// glow) draws its stages, like rd-vanilla's 2D tess.
+	if ( img->alias )
+	{
+		if ( const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( img->name.c_str() ) )
+		{
+			const float corners[4][4] = { { x0, y0, u0, v0 }, { x1, y1, u1, v1 }, { x2, y2, u2, v2 }, { x3, y3, u3, v3 } };
+			VK_DrawQuadStages( corners, *stages );
+		}
 		return;
 	}
 
