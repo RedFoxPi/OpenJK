@@ -52,7 +52,7 @@
     }
   },
   "sp_menu": {
-    "downsample": 4,
+    "downsample": 8,
     "limits": {
       "blob": 12,
       "frac16": 0.002,
@@ -61,7 +61,7 @@
     "noise": {
       "blob": 0,
       "frac16": 0.0,
-      "mean": 0.0004333333333333333
+      "mean": 0.0104
     }
   },
   "sp_t2_rancor_canyon": {
@@ -80,14 +80,14 @@
   "sp_t2_rancor_protect": {
     "downsample": 16,
     "limits": {
-      "blob": 55,
+      "blob": 85,
       "frac16": 0.06973684210526315,
-      "mean": 2.9736842105263155
+      "mean": 2.9539473684210527
     },
     "noise": {
-      "blob": 22,
+      "blob": 34,
       "frac16": 0.027894736842105264,
-      "mean": 1.1894736842105262
+      "mean": 1.181578947368421
     }
   },
   "sp_t2_rancor_spawn": {
@@ -113,7 +113,7 @@
     "noise": {
       "blob": 0,
       "frac16": 0.0,
-      "mean": 0.011366666666666667
+      "mean": 0.011766666666666667
     }
   },
   "sp_t3_rift_saber": {
@@ -139,7 +139,7 @@
     "noise": {
       "blob": 0,
       "frac16": 0.0,
-      "mean": 0.004166666666666667
+      "mean": 0.0036666666666666666
     }
   },
   "sp_vjun1_spawn": {

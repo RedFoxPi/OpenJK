@@ -7,7 +7,9 @@
       "binary": "sp",
       "map": null,
       "wait_frames": 60,
-      "notes": "SP main menu. No map load. Exercises 2D/UI rendering, font rendering, menu shaders - independent of any BSP/world content."
+      "extra_set": {"fixedtime": 16},
+      "reference_downsample": 8,
+      "notes": "SP main menu. No map load. Exercises 2D/UI rendering, font rendering, menu shaders - independent of any BSP/world content. fixedtime makes the 60 frames always 960 ms of menu time, which pins the menu items' own animation (the highlight pulse on NEW failed the scene now and then in full runs). The cursor glow and the star-field video still run on wall-clock time (2D shader time is ri.Milliseconds in vanilla too, and cinematics use Sys_Milliseconds), so the reference check compares 8x8 blocks: a different cursor-glow phase stays under the limits there (blob 5), a missing NEW label does not (blob 32)."
     },
     {
       "id": "sp_academy1_spawn",

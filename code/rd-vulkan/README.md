@@ -5522,6 +5522,44 @@ Vanilla draws the fog pass over a fog volume's dlit surfaces, and leaves
 global GL fog off for the dlight pass; here the dlight pass is unfogged in
 both cases.
 
+## Single-stage shaders on models (t3_rift's crystals)
+
+t3_rift's wall crystal lamps (`crystal_wall_lamp.md3`, a
+`misc_model_static`) showed dark purple stripes where vanilla shows a
+bright blue-white glow. Their surface shader, `textures/rift/env_crystal`,
+is one additive, environment-mapped stage of `env_crystal_2`. Model
+surfaces only took the stage path for shaders with two or more stages
+(or constant/wave colours); everything else fell back to the plain path:
+the file named like the shader (`env_crystal.jpg`), opaque, plain UVs,
+lit. A single stage now takes the stage path too when it blends, uses
+`tcGen environment` or tcMods, or maps a file other than the shader's own
+name (`VK_BuildModelSurfacePasses`).
+
+That made the crystal additive but saturated white: model stage passes
+were drawn without back-face culling, so the closed crystal's back faces
+added their light as well. Blended model passes are now culled like
+vanilla (unless the shader is `cull none`/`twosided`); opaque ones stay
+unculled as before.
+
+**Verified** against vanilla: mean error over the crystal 59 -> 10 (RGB
+132/168/203 vanilla, 146/177/208 now, 87/103/165 before), and the whole
+`sp_t3_rift_spawn` / `_forcesight` frames moved closer (mean error 2.24 ->
+1.98 and 2.48 -> 2.23). The culling also affects the force-protect shell
+(an additive `customShader` on the player): its brightness moved toward
+vanilla (green mean over the shell 92.4 before, 80.5 now, vanilla 77.6).
+Those three references were re-blessed.
+
+The same full runs showed `sp_menu` failing now and then (blob 27-28 vs
+12) while isolated runs matched exactly. It was the only scene without
+`fixedtime`, so how much menu time passed in its 60 frames depended on
+load (the "NEW" highlight pulse). It sets `fixedtime 16` now. The cursor
+glow and the star-field video still run on wall-clock time, in vanilla too
+(2D shader time is `ri.Milliseconds()` in `RB_SetGL2D`, cinematics use
+`Sys_Milliseconds`), so the scene compares 8x8 blocks
+(`reference_downsample` 8): a different cursor phase stays under the
+limits there (blob 5) and a missing "NEW" label doesn't (blob 32). All 13
+scenes pass.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -5653,8 +5691,7 @@ been done since, see their sections above):
 3. (Fixed: dynamic lights light the world and characters - see "Dynamic
    lights". Still unfogged on fog-volume surfaces; inline models
    unverified.)
-4. **t3_rift's `textures/rift/env_crystal`** looks purple where vanilla
-   shows blue-white (tcGen environment, additive).
+4. (Fixed: t3_rift's crystals - see "Single-stage shaders on models".)
 5. **Log noise:** "no drawable surfaces" for some `model.glm` loads with
    skin 0, and failed model loads aren't negatively cached.
 6. **Performance follow-ups:** batching or instancing MD3 props; copying

@@ -910,7 +910,12 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 		{
 			pass.animFrames.clear();
 		}
-		pass.pipeline = VK_GetWorldStagePipeline( st.blend, st.srcBlend, st.dstBlend, !st.blend || st.depthWrite, false,
+		// Blended passes are back-face culled like vanilla (unless the
+		// shader is `cull none`/`twosided`): an additive crystal's back
+		// faces would otherwise add their light too. Opaque passes stay
+		// unculled, as every other model draw here is.
+		const bool culled = st.blend && !VK_GetShaderTwoSided( shaderName );
+		pass.pipeline = VK_GetWorldStagePipeline( st.blend, st.srcBlend, st.dstBlend, !st.blend || st.depthWrite, culled,
 			VK_GetShaderPolygonOffset( shaderName ) );
 		pass.stage = &st;
 		pass.entityLit = st.rgbLightingDiffuse;
@@ -978,19 +983,39 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 }
 
 // Stage passes for a model surface's shader: every multi-stage shader, and
-// a single-stage one whose colour isn't the implicit lit/identity one -
-// `rgbGen const` / `wave` or `alphaGen const` / `wave`. hoth2's cave props
-// (cave1_b.md3, textures/hoth/snow_01_b: `rgbGen const ( 0.435 ... )`)
-// were drawn lit at full brightness instead of vanilla's dark grey.
+// a single-stage one the plain textured path (the image named like the
+// shader, opaque, plain UVs) can't draw:
+// - colour that isn't the implicit lit/identity one - `rgbGen const` /
+//   `wave` or `alphaGen const` / `wave`. hoth2's cave props (cave1_b.md3,
+//   textures/hoth/snow_01_b: `rgbGen const ( 0.435 ... )`) were drawn lit at
+//   full brightness instead of vanilla's dark grey.
+// - blending, `tcGen environment` or tcMods, or a stage map that isn't the
+//   file of the shader's own name. t3_rift's wall crystal lamps
+//   (crystal_wall_lamp.md3, textures/rift/env_crystal: one additive,
+//   environment-mapped stage of env_crystal_2) were drawn as the opaque,
+//   plainly mapped env_crystal.jpg - dark purple stripes where vanilla
+//   shows a bright blue-white glow.
 static void VK_BuildModelSurfacePasses( const char *shaderName, std::vector<ModelStagePass> &passes )
 {
 	size_t minPasses = 2;
 	if ( const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( shaderName ) )
 	{
+		auto stripExt = []( const std::string &path ) {
+			const size_t dot = path.find_last_of( '.' );
+			const size_t slash = path.find_last_of( '/' );
+			return ( dot != std::string::npos && ( slash == std::string::npos || dot > slash ) ) ? path.substr( 0, dot ) : path;
+		};
 		for ( const vkShaderStage_t &st : *stages )
 		{
-			if ( !st.unsupported && ( st.rgbGen == STAGECOLOR_CONST || st.rgbGen == STAGECOLOR_WAVE ||
-				st.alphaGen == STAGECOLOR_CONST || st.alphaGen == STAGECOLOR_WAVE ) )
+			if ( st.unsupported )
+			{
+				continue;
+			}
+			const bool otherMap = st.mapType == STAGEMAP_IMAGE && !st.images.empty() &&
+				Q_stricmp( stripExt( st.images[0] ).c_str(), stripExt( shaderName ).c_str() ) != 0;
+			if ( st.rgbGen == STAGECOLOR_CONST || st.rgbGen == STAGECOLOR_WAVE ||
+				st.alphaGen == STAGECOLOR_CONST || st.alphaGen == STAGECOLOR_WAVE ||
+				st.blend || st.tcGenEnvironment || !st.texMods.empty() || st.turbAmplitude != 0.0f || otherMap )
 			{
 				minPasses = 1;
 			}
