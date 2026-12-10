@@ -5406,6 +5406,36 @@ glow pulses on wall-clock time but stays under the per-pixel threshold).
 `reference.py bless` now keeps the references and limits of scenes not in
 the runs it's given, so a single scene can be re-blessed.
 
+## Sky boxes from `skyParms`
+
+Most maps drew their sky as a flat fog-coloured fill. The sky loader used
+the sky shader's own name as the face basename (`<name>_rt`, `_lf`, `_bk`,
+`_ft`, `_up`, `_dn`). That only works when `skyParms` names the same
+images, as yavin's does. Most sky shaders point elsewhere:
+
+| shader (map) | `skyParms` farbox |
+|---|---|
+| `textures/skies/NarKreeta` (t2_rancor) | `textures/skies/korb` |
+| `textures/skies/artus_light` (t3_rift) | `textures/skies/desert` |
+| `textures/skies/korriban` (kor1) | `textures/skies/dos` |
+| `textures/skies/yavin` (yavin1, academy1) | `textures/skies/yavin` |
+| `textures/skies/hoth`, `taspir1` | `-` (no box) |
+
+The shader scanner now reads the shader-level `skyParms <farbox>
+<cloudheight> <innerbox>` line (`VK_GetShaderSkyBox`), and the map loader
+uses the farbox when one is given. `-` means no box: the fog-coloured fill
+stays (matching what vanilla shows on hoth2), now without a bogus "face
+not found" warning. Shaders without `skyParms` keep using their own name.
+Cloud layers (`cloudheight` with stages) and inner boxes are still not
+drawn; none of the sky shaders checked here use them.
+
+**Verified** against vanilla in t2_rancor's canyon: same sky texture above
+the cliffs, median brightness ratio 1.000 over the frame. The logs now
+show `korb`, `desert` and `dos` loading on t2_rancor, t3_rift and kor1. The
+view is a new reference scene, `sp_t2_rancor_canyon` (teleport to just
+above the ground; a long fall killed the player or left the camera a
+few pixels off between runs), and all reference scenes pass.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -5528,10 +5558,8 @@ this list are a historical log, partly superseded - multi-stage shaders,
 cinematics, deforms, inline models, held weapons and fog curves have all
 been done since, see their sections above):
 
-1. **Skies on most maps are a flat colour.** `skyparms` isn't parsed: the
-   sky image names are guessed from the shader name. That finds yavin's and
-   academy's skies, but not t2_rancor's (NarKreeta), t3_rift's
-   (artus_light), kor1's, taspir1's or hoth2's (hidden by fog there).
+1. (Fixed: skies use the shader's `skyParms` farbox now - see "Sky boxes
+   from `skyParms`".)
 2. **Possible brightness gap on real displays.** rd-vanilla's
    `r_overBrightBits` brightens through the display's gamma ramp. Every
    comparison here used headless vanilla, where that never applies, so on a
@@ -5546,6 +5574,10 @@ been done since, see their sections above):
 6. **Performance follow-ups:** batching or instancing MD3 props; copying
    the swapchain to the readback image only when a screenshot is pending;
    PVS culling (see "Performance: profiling and first optimizations").
+7. **Surface-sprite grass, unconfirmed:** one t2_rancor comparison shot
+   showed denser, greener grass than vanilla, but the players stood in
+   different places; the `sp_t2_rancor_canyon` view matches vanilla. Worth a
+   closer look at sprite distance fading.
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does

@@ -702,8 +702,9 @@ static void VK_LoadSky( const char *baseName )
 	};
 
 	image_t *faces[6];
-	bool allFacesFound = true;
-	for ( int i = 0; i < 6; i++ )
+	// skyParms farbox "-": no box at all (fog-coloured fallback below).
+	bool allFacesFound = strcmp( baseName, "-" ) != 0;
+	for ( int i = 0; allFacesFound && i < 6; i++ )
 	{
 		char faceName[MAX_QPATH];
 		Com_sprintf( faceName, sizeof( faceName ), "%s_%s", baseName, suffixes[i] );
@@ -2361,18 +2362,18 @@ void RE_LoadWorldMap( const char *name )
 		lumpData( LUMP_LIGHTARRAY ), header->lumps[LUMP_LIGHTARRAY].filelen,
 		lumpData( LUMP_MODELS ), header->lumps[LUMP_MODELS].filelen );
 
-	// This renderer doesn't parse .shader `skyparms` (see README.md's notes
-	// on .shader script scope), so it uses the sky-flagged shader's own name
-	// as the skybox basename directly - matches the common case (e.g.
-	// academy1's textures/skies/yavin, whose _rt/_lf/.../_dn faces are named
-	// after the shader itself with no skyparms override needed) but would
-	// miss a level whose .shader script points skyparms at a differently-
-	// named basename. First sky shader found wins; a BSP normally has one.
+	// The skybox faces are the sky shader's `skyParms` farbox basename
+	// (t2_rancor's textures/skies/NarKreeta -> textures/skies/korb), or the
+	// shader's own name when it has no skyParms line. A farbox of "-" means
+	// no box (hoth, taspir1): VK_LoadSky then finds no faces and fills with
+	// the fog colour, like the cleared background rd-vanilla shows there.
+	// First sky shader found wins; a BSP normally has one.
 	for ( int i = 0; i < numShaders; i++ )
 	{
 		if ( shaders[i].surfaceFlags & SURF_SKY )
 		{
-			VK_LoadSky( shaders[i].shader );
+			const char *box = VK_GetShaderSkyBox( shaders[i].shader );
+			VK_LoadSky( box && box[0] ? box : shaders[i].shader );
 			break;
 		}
 	}

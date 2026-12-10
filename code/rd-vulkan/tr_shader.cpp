@@ -257,6 +257,10 @@ static std::unordered_map<std::string, bool> s_shaderDepthWrite;
 // (`cull none`/`twosided`/`disable`) - see VK_GetShaderTwoSided.
 static std::unordered_map<std::string, bool> s_shaderTwoSided;
 
+// Shader-level `skyParms <farbox> <cloudheight> <innerbox>`: the farbox
+// basename ("-" for none) - see VK_GetShaderSkyBox.
+static std::unordered_map<std::string, std::string> s_shaderSkyBox;
+
 // Shaders with the shader-level `polygonOffset` keyword (decals, wall
 // symbols) - see VK_GetShaderPolygonOffset.
 static std::unordered_map<std::string, bool> s_shaderPolygonOffset;
@@ -980,6 +984,8 @@ static void ParseShaderFile( const char *text )
 		bool depthWriteKeyword = false;
 		bool twoSided = false;
 		bool polygonOffset = false;
+		std::string skyBox;
+		bool haveSkyBox = false;
 
 		while ( depth > 0 )
 		{
@@ -1020,6 +1026,15 @@ static void ParseShaderFile( const char *text )
 			if ( depth == 1 && !Q_stricmp( tok, "polygonOffset" ) )
 			{
 				polygonOffset = true;
+				continue;
+			}
+
+			if ( depth == 1 && !Q_stricmp( tok, "skyParms" ) )
+			{
+				skyBox = COM_ParseExt( &p, qfalse );
+				haveSkyBox = true;
+				COM_ParseExt( &p, qfalse );	// cloud height
+				COM_ParseExt( &p, qfalse );	// inner box
 				continue;
 			}
 
@@ -1350,6 +1365,10 @@ static void ParseShaderFile( const char *text )
 		if ( polygonOffset && s_shaderPolygonOffset.find( name ) == s_shaderPolygonOffset.end() )
 		{
 			s_shaderPolygonOffset[name] = true;
+		}
+		if ( haveSkyBox && s_shaderSkyBox.find( name ) == s_shaderSkyBox.end() )
+		{
+			s_shaderSkyBox[name] = skyBox;
 		}
 		if ( s_shaderRgbLighting.find( name ) == s_shaderRgbLighting.end() )
 		{
@@ -1719,6 +1738,19 @@ int VK_GetShaderAlphaFunc( const char *name )
 // rd-vanilla draws these with glPolygonOffset( r_offsetfactor -1,
 // r_offsetunits -2 ), pulling them in front of the coplanar surface they
 // decorate (VK_GetWorldStagePipeline's polygonOffset variant).
+// The `skyParms` farbox basename of a sky shader ("-" when it has none), or
+// nullptr when the shader has no skyParms line. Like rd-vanilla's
+// ParseSkyParms, the six faces are <farbox>_rt, _lf, _bk, _ft, _up, _dn -
+// t2_rancor's textures/skies/NarKreeta uses textures/skies/korb, so the
+// shader's own name doesn't find them.
+const char *VK_GetShaderSkyBox( const char *name )
+{
+	VK_LoadShaderScripts();
+
+	auto it = s_shaderSkyBox.find( VK_StripShaderNameExtension( name ) );
+	return it != s_shaderSkyBox.end() ? it->second.c_str() : nullptr;
+}
+
 bool VK_GetShaderPolygonOffset( const char *name )
 {
 	VK_LoadShaderScripts();

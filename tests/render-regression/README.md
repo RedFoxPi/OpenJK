@@ -156,8 +156,9 @@ rotating inline model), `sp_t2_rancor_protect` (force-protect shell:
 entity custom shader with vertex deforms), `sp_t3_rift_spawn` (world
 deforms, inline models), `sp_t3_rift_forcesight` (forcesight surfaces,
 polygonOffset), `sp_hoth2_cave` (EXP2 fog over MD3 props with
-`rgbGen const`, item pickups) and `sp_kor1_intro` (NPCs with attached
-saber hilts). A scene's optional `commands` list runs console commands
+`rgbGen const`, item pickups), `sp_kor1_intro` (NPCs with attached
+saber hilts) and `sp_t2_rancor_canyon` (skybox from `skyParms`, surface
+sprites). A scene's optional `commands` list runs console commands
 after its settle wait and before the screenshot.
 
 ## Manual usage (what the targets above do under the hood)

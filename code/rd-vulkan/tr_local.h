@@ -818,6 +818,7 @@ bool VK_GetShaderDepthWrite( const char *name );
 // Shader-level `cull none`/`twosided`/`disable` (tr_shader.cpp).
 bool VK_GetShaderTwoSided( const char *name );
 bool VK_GetShaderPolygonOffset( const char *name );
+const char *VK_GetShaderSkyBox( const char *name );
 
 // One stage of a shader script, parsed in full (VK_GetShaderStages,
 // tr_shader.cpp) for multi-stage world rendering - see README.md's

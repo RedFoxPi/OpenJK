@@ -64,6 +64,19 @@
       "mean": 0.0004333333333333333
     }
   },
+  "sp_t2_rancor_canyon": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 2,
+      "frac16": 6.666666666666667e-05,
+      "mean": 0.06023333333333333
+    }
+  },
   "sp_t2_rancor_protect": {
     "downsample": 16,
     "limits": {

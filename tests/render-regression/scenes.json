@@ -50,6 +50,15 @@
       "notes": "Heavy BSP (20k draw batches): rotating fan (BSP inline model, func_rotating), multi-stage shaders, light shafts, Ghoul2 player."
     },
     {
+      "id": "sp_t2_rancor_canyon",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0},
+      "commands": ["helpusobi 1", "setviewpos -958 -1006 500 0", "waittime 3000"],
+      "notes": "Outdoor canyon: the skybox above the cliffs (textures/skies/NarKreeta, whose skyParms farbox is textures/skies/korb), surface-sprite grass and bushes."
+    },
+    {
       "id": "sp_t2_rancor_protect",
       "binary": "sp",
       "map": "t2_rancor",
