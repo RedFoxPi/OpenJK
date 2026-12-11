@@ -12,6 +12,75 @@ before assuming any particular scene will render correctly - and see
 "Verified state" below for what's actually been run and checked, as opposed
 to just compiled.
 
+## Building and running
+
+The renderer is off by default (`BuildSPRdVulkan`), and it needs
+`glslangValidator` to compile its shaders: without it CMake only prints
+"glslangValidator not found - skipping rd-vulkan" and builds everything
+else.
+
+**Linux** (Ubuntu/Debian package names):
+
+```bash
+# dependencies
+sudo apt install build-essential cmake ninja-build git \
+    libsdl2-dev libvulkan-dev glslang-tools \
+    zlib1g-dev libpng-dev libjpeg-dev libopenal-dev \
+    mesa-vulkan-drivers vulkan-tools   # or your GPU vendor's Vulkan driver
+
+# configure, build and install, from the repository root
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DBuildSPRdVulkan=ON -DCMAKE_INSTALL_PREFIX="$HOME/openjk-install"
+cmake --build build
+cmake --install build
+```
+
+`vulkaninfo --summary` should list your GPU. The install puts everything
+into `$HOME/openjk-install/JediAcademy/`: `openjk_sp.x86_64`,
+`rd-vulkan_x86_64.so`, `rdsp-vanilla_x86_64.so` and, for SP, the game
+library `OpenJK/jagamex86_64.so`.
+
+**Running.** Copy (or symlink) your own `assets0.pk3` ... `assets3.pk3`
+from Jedi Academy's `GameData/base/` into `JediAcademy/base/`, then start
+the game from that folder - the default base path is the current
+directory:
+
+```bash
+cd ~/openjk-install/JediAcademy
+./openjk_sp.x86_64 +set cl_renderer rd-vulkan
+```
+
+`cl_renderer` is saved in the config, so it is needed once;
+`+set cl_renderer rdsp-vanilla` switches back to the original renderer.
+Don't point `fs_basepath` at the original game folder instead: the engine
+then looks for `jagamex86_64.so` only there and in the home path, and stops
+with "Failed to load jagame library". (The "Sys_LoadSPGameDll(...) failed"
+lines in the log before it finds `./OpenJK/jagamex86_64.so` are its normal
+search order.) This was checked by installing the build into an empty
+prefix and loading academy1 both ways.
+
+**Windows** (not tested here): install the Vulkan SDK from LunarG first -
+it provides the Vulkan headers and `glslangValidator`, and CMake finds them
+through the `VULKAN_SDK` variable it sets; SDL2 is bundled. Then, from a
+Visual Studio developer prompt:
+
+```bat
+cmake -S . -B build -DBuildSPRdVulkan=ON -DCMAKE_INSTALL_PREFIX=%USERPROFILE%\openjk-install
+cmake --build build --config Release
+cmake --install build --config Release
+```
+
+**Reference test** (optional): configure with
+`-DRenderRegressionBasepath=/path/to/GameData` (the folder that contains
+`base/assets0.pk3`) and run
+`cmake --build build --target render_regression_vulkan_check`. It also
+needs `xvfb-run` (package `xvfb`) and a Python with Pillow (set
+`-DRenderRegressionPython=/path/to/python` if the system one lacks it); see
+`tests/render-regression/README.md`. The references were captured with
+Mesa's software Vulkan driver (lavapipe), which the check uses by default
+when it is installed; on a GPU driver small rounding differences are
+expected.
+
 ## Verified state
 
 Run against the real game's `sp_menu` scene, headlessly, under Xvfb + Mesa's
