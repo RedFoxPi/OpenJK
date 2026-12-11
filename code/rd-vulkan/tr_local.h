@@ -693,6 +693,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle );
 // VulkanSkin in tr_model.cpp), returns a handle usable as VK_LoadGhoul2Model's
 // skinHandle. Called from RE_RegisterSkin below.
 int VK_RegisterSkin( const char *name );
+bool VK_GetSkinOffSurfaces( int skinHandle, std::vector<std::string> &out );
 // Resolves a Ghoul2 surface name to its original mdxmSurfHierarchy_t index
 // (case-insensitive, matching real G2_IsSurfaceLegal - tr_model.cpp for the
 // only caller, G2API_SetSurfaceOnOff, tr_init.cpp) and, if found, writes
@@ -701,6 +702,11 @@ int VK_RegisterSkin( const char *name );
 // Ghoul2 model - a VulkanStaticModel's empty surfaceNames always misses).
 int VK_FindGhoul2SurfaceIndex( int modelCacheIndex, const char *surfaceName, unsigned int *outBaseFlags );
 int VK_GetGhoul2SurfaceRenderStatus( int modelCacheIndex, const surfaceInfo_v &slist, const char *surfaceName );
+// rd-vanilla's G2API_CollisionDetect (tr_model.cpp): traces the ray against
+// every collidable model's skinned mesh and fills collRecMap, sorted by
+// distance.
+void VK_Ghoul2CollisionDetect( CCollisionRecord *collRecMap, CGhoul2Info_v &ghoul2, const vec3_t angles, const vec3_t position,
+	int frameNumber, int entNum, const vec3_t rayStart, const vec3_t rayEnd, const vec3_t scale, EG2_Collision traceType, int useLod, float fRadius );
 // Bolt support (see VulkanSkeleton's comment in tr_model.cpp) - used by
 // G2API_AddBolt/G2API_GetBoltMatrix below. modelCacheIndex is a
 // VK_LoadGhoul2Model return value (i.e. CGhoul2Info::mModel).

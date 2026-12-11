@@ -601,6 +601,9 @@ static std::unordered_map<std::string, int> s_ghoul2ModelsByKey;
 struct VulkanSkin
 {
 	std::unordered_map<std::string, std::string> surfaceShaders; // lowercased surface name -> shader path
+	// Every line in file order, duplicates kept, like rd-vanilla's
+	// skin_t::surfaces - G2API_SetSkin walks these (VK_GetSkinOffSurfaces).
+	std::vector<std::pair<std::string, std::string>> entries;
 };
 // Index 0 reserved as "no skin" (empty map - every surface falls back to its
 // own embedded mdxmSurfHierarchy_t::shader, unchanged behavior for models
@@ -680,6 +683,7 @@ static bool VK_ParseSkinFile( const char *fileName, VulkanSkin &skin )
 				if ( !surfName.empty() && !shaderName.empty() && surfName.compare( 0, 4, "tag_" ) != 0 )
 				{
 					skin.surfaceShaders[surfName] = shaderName;
+					skin.entries.emplace_back( surfName, shaderName );
 				}
 			}
 
@@ -719,6 +723,25 @@ static bool VK_SplitCompositeSkinName( const std::string &name, std::string &hea
 	head = base + name.substr( bar1 + 1, bar2 - bar1 - 1 ) + ".skin";
 	torso = base + name.substr( bar2 + 1, bar3 - bar2 - 1 ) + ".skin";
 	lower = base + name.substr( bar3 + 1 ) + ".skin";
+	return true;
+}
+
+// The surfaces a skin maps to "*off", for G2API_SetSkin (rd-vanilla's
+// G2API_SetSurfaceOnOffFromSkin). False for no/unknown skin.
+bool VK_GetSkinOffSurfaces( int skinHandle, std::vector<std::string> &out )
+{
+	out.clear();
+	if ( skinHandle <= 0 || (size_t)skinHandle >= s_skins.size() )
+	{
+		return false;
+	}
+	for ( const auto &entry : s_skins[skinHandle].entries )
+	{
+		if ( entry.second == "*off" )
+		{
+			out.push_back( entry.first );
+		}
+	}
 	return true;
 }
 
@@ -1760,11 +1783,11 @@ bool VK_GetGhoul2BoneBasePoseMat( int modelCacheIndex, int boneIndex, mdxaBone_t
 // never explicitly precached at all (most non-"_humanoid" models), or the
 // offset doesn't resolve to a loaded skeleton (points past whatever was
 // actually registered).
-static int VK_ResolveGhoul2SkeletonIndex( const VulkanGhoul2Model &model, const CGhoul2Info *ghlInfo )
+static int VK_ResolveSkeletonIndexFor( const std::string &baseAnimName, int defaultSkeletonIndex, const CGhoul2Info *ghlInfo )
 {
 	if ( ghlInfo && ghlInfo->animModelIndexOffset != 0 )
 	{
-		int baseHandle = VK_FindGhoul2AnimHandle( model.baseAnimName.c_str() );
+		int baseHandle = VK_FindGhoul2AnimHandle( baseAnimName.c_str() );
 		if ( baseHandle > 0 )
 		{
 			int altSkeletonIndex = VK_Ghoul2AnimHandleSkeletonIndex( baseHandle + ghlInfo->animModelIndexOffset );
@@ -1774,7 +1797,12 @@ static int VK_ResolveGhoul2SkeletonIndex( const VulkanGhoul2Model &model, const 
 			}
 		}
 	}
-	return model.skeletonIndex;
+	return defaultSkeletonIndex;
+}
+
+static int VK_ResolveGhoul2SkeletonIndex( const VulkanGhoul2Model &model, const CGhoul2Info *ghlInfo )
+{
+	return VK_ResolveSkeletonIndexFor( model.baseAnimName, model.skeletonIndex, ghlInfo );
 }
 
 // Same contract as VK_GetGhoul2BoneBasePoseMat, but the bone's *currently
@@ -1789,6 +1817,7 @@ static int VK_ResolveGhoul2SkeletonIndex( const VulkanGhoul2Model &model, const 
 // visibly pointed in the wrong direction despite the NPC's own skeleton
 // pose matching rd-vanilla frame-for-frame (confirmed via the G2ANIM debug
 // tool, README.md's character-animation investigation).
+static void VK_Multiply3x4Matrix( mdxaBone_t *out, const mdxaBone_t *b, const mdxaBone_t *a );
 bool VK_GetGhoul2BoneCurrentPoseMat( int modelCacheIndex, const CGhoul2Info *ghlInfo, int boneIndex, int currentTime, mdxaBone_t *out,
 	const mdxaBone_t *attachBase )
 {
@@ -1803,11 +1832,15 @@ bool VK_GetGhoul2BoneCurrentPoseMat( int modelCacheIndex, const CGhoul2Info *ghl
 	}
 	std::vector<mdxaBone_t> pose;
 	VK_ComputeGhoul2Pose( skeletonIndex, ghlInfo, currentTime, pose, attachBase );
-	if ( boneIndex < 0 || (size_t)boneIndex >= pose.size() )
+	const std::vector<VulkanBone> &bones = s_skeletons[skeletonIndex].bones;
+	if ( boneIndex < 0 || (size_t)boneIndex >= pose.size() || (size_t)boneIndex >= bones.size() )
 	{
 		return false;
 	}
-	*out = pose[boneIndex];
+	// pose[] holds skinning matrices (bind pose -> current pose); the bone's
+	// own frame is that times its bind-pose matrix, as rd-vanilla's
+	// G2_GetBoltMatrixLow computes it (EvalUnsmooth * BasePoseMat).
+	VK_Multiply3x4Matrix( out, &pose[boneIndex], &bones[boneIndex].basePoseMat );
 	return true;
 }
 
@@ -1916,6 +1949,592 @@ bool VK_GetGhoul2SurfaceBoltMatrix( int modelCacheIndex, int surfIndex, const CG
 	out->matrix[1][0] = axis1[1]; out->matrix[1][1] = axis0[1]; out->matrix[1][2] = -axis2[1];
 	out->matrix[2][0] = axis1[2]; out->matrix[2][1] = axis0[2]; out->matrix[2][2] = -axis2[2];
 	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Ghoul2 collision (G2API_CollisionDetect) - a port of rd-vanilla's
+// G2API_CollisionDetect / G2_TraceModels / G2_TraceSurfaces / G2_TracePolys /
+// G2_RadiusTracePolys (G2_API.cpp, G2_misc.cpp). The server asks this for
+// every trace that touches an entity with a Ghoul2 model (sv_world.cpp's
+// SV_ClipMoveToEntities): no record back means the trace passes through,
+// so without this every shot, saber swing and projectile went through
+// characters' meshes and only their bounding boxes counted.
+//
+// Separate from the draw cache (VulkanGhoul2Model): collision walks every
+// surface of the requested LOD - drawn or not, skinned or not (the draw
+// cache skips untextured surfaces and keeps LOD 0 only) - and the game
+// mostly asks for a coarse LOD (useLod). Loaded on first use, per .glm file.
+struct Ghoul2CollisionSurface
+{
+	int thisSurfaceIndex = -1;
+	std::vector<GhoulSkinVertex> verts; // bindPos, weights and uv only
+	std::vector<int> indexes;
+};
+
+struct Ghoul2CollisionModel
+{
+	bool valid = false;
+	std::string baseAnimName;
+	int skeletonIndex = 0;
+	std::vector<unsigned int> surfaceFlags;
+	std::vector<std::vector<int>> children;
+	// [lod][surface], surface as indexed by the LOD's offset table.
+	std::vector<std::vector<Ghoul2CollisionSurface>> lods;
+};
+
+static std::unordered_map<std::string, Ghoul2CollisionModel> s_ghoul2CollisionModels;
+
+static const Ghoul2CollisionModel *VK_GetGhoul2CollisionModel( const char *fileName )
+{
+	if ( !fileName || !fileName[0] )
+	{
+		return nullptr;
+	}
+	std::string key = fileName;
+	for ( char &c : key ) c = (char)tolower( (unsigned char)c );
+	auto cached = s_ghoul2CollisionModels.find( key );
+	if ( cached != s_ghoul2CollisionModels.end() )
+	{
+		return cached->second.valid ? &cached->second : nullptr;
+	}
+
+	Ghoul2CollisionModel &model = s_ghoul2CollisionModels[key];
+	void *buffer = nullptr;
+	long len = ri.FS_ReadFile( fileName, &buffer );
+	if ( !buffer || len < (long)sizeof( mdxmHeader_t ) )
+	{
+		if ( buffer ) ri.FS_FreeFile( buffer );
+		return nullptr;
+	}
+	const byte *base = (const byte *)buffer;
+	const mdxmHeader_t *hdr = (const mdxmHeader_t *)buffer;
+	if ( hdr->ident != MDXM_IDENT || hdr->version != MDXM_VERSION || hdr->numSurfaces <= 0 || hdr->numLODs <= 0 )
+	{
+		ri.FS_FreeFile( buffer );
+		return nullptr;
+	}
+
+	const int numSurfaces = hdr->numSurfaces;
+	model.surfaceFlags.assign( numSurfaces, 0 );
+	model.children.assign( numSurfaces, {} );
+	// Same lookup as rd-vanilla's G2_TraceSurfaces: the hierarchy offset
+	// table right after the header, indexed by surface number.
+	const mdxmHierarchyOffsets_t *surfIndexes = (const mdxmHierarchyOffsets_t *)( base + sizeof( mdxmHeader_t ) );
+	for ( int i = 0; i < numSurfaces; i++ )
+	{
+		const mdxmSurfHierarchy_t *surfInfo = (const mdxmSurfHierarchy_t *)( (const byte *)surfIndexes + surfIndexes->offsets[i] );
+		model.surfaceFlags[i] = surfInfo->flags;
+		for ( int c = 0; c < surfInfo->numChildren; c++ )
+		{
+			model.children[i].push_back( surfInfo->childIndexes[c] );
+		}
+	}
+
+	const byte *lodData = base + hdr->ofsLODs;
+	model.lods.resize( hdr->numLODs );
+	for ( int l = 0; l < hdr->numLODs; l++ )
+	{
+		const mdxmLOD_t *lod = (const mdxmLOD_t *)lodData;
+		const mdxmLODSurfOffset_t *offsets = (const mdxmLODSurfOffset_t *)( lodData + sizeof( mdxmLOD_t ) );
+		model.lods[l].resize( numSurfaces );
+		for ( int i = 0; i < numSurfaces; i++ )
+		{
+			const mdxmSurface_t *surf = (const mdxmSurface_t *)( lodData + sizeof( mdxmLOD_t ) + offsets->offsets[i] );
+			Ghoul2CollisionSurface &out = model.lods[l][i];
+			out.thisSurfaceIndex = surf->thisSurfaceIndex;
+			const mdxmVertex_t *verts = (const mdxmVertex_t *)( (const byte *)surf + surf->ofsVerts );
+			const mdxmVertexTexCoord_t *texCoords = (const mdxmVertexTexCoord_t *)&verts[surf->numVerts];
+			const int *boneReferences = (const int *)( (const byte *)surf + surf->ofsBoneReferences );
+			out.verts.resize( surf->numVerts > 0 ? surf->numVerts : 0 );
+			for ( int v = 0; v < surf->numVerts; v++ )
+			{
+				GhoulSkinVertex &sv = out.verts[v];
+				sv = {};
+				sv.bindPos[0] = verts[v].vertCoords[0];
+				sv.bindPos[1] = verts[v].vertCoords[1];
+				sv.bindPos[2] = verts[v].vertCoords[2];
+				sv.uv[0] = texCoords[v].texCoords[0];
+				sv.uv[1] = texCoords[v].texCoords[1];
+				sv.numWeights = G2_GetVertWeights( &verts[v] );
+				float totalWeight = 0.0f;
+				for ( int k = 0; k < sv.numWeights && k < iMAX_G2_BONEWEIGHTS_PER_VERT; k++ )
+				{
+					int localBoneIndex = G2_GetVertBoneIndex( &verts[v], k );
+					sv.boneIndex[k] = ( localBoneIndex >= 0 && localBoneIndex < surf->numBoneReferences )
+						? boneReferences[localBoneIndex] : 0;
+					sv.boneWeight[k] = G2_GetVertBoneWeight( &verts[v], k, totalWeight, sv.numWeights );
+				}
+			}
+			const mdxmTriangle_t *tris = (const mdxmTriangle_t *)( (const byte *)surf + surf->ofsTriangles );
+			for ( int t = 0; t < surf->numTriangles; t++ )
+			{
+				bool ok = true;
+				for ( int c = 0; c < 3; c++ )
+				{
+					ok = ok && tris[t].indexes[c] >= 0 && tris[t].indexes[c] < surf->numVerts;
+				}
+				// A bad index would read past the vertex array; drop the
+				// triangle but keep the numbering (mPolyIndex) intact.
+				for ( int c = 0; c < 3; c++ )
+				{
+					out.indexes.push_back( ok ? tris[t].indexes[c] : 0 );
+				}
+			}
+		}
+		lodData += lod->ofsEnd;
+	}
+
+	model.baseAnimName = hdr->animName;
+	model.skeletonIndex = VK_LoadGhoul2Skeleton( hdr->animName );
+	model.valid = true;
+	ri.FS_FreeFile( buffer );
+	return &model;
+}
+
+// Per-call state, rd-vanilla's CTraceSurface.
+struct Ghoul2CollisionTrace
+{
+	vec3_t rayStart;
+	vec3_t rayEnd;
+	CCollisionRecord *collRecMap;
+	int entNum;
+	int modelIndex;
+	EG2_Collision traceType;
+	float radius;
+	bool hitOne;
+	mdxaBone_t worldMatrix;
+	const std::vector<mdxaBone_t> *pose;
+	vec3_t correctScale;
+};
+
+static void VK_CollisionTransformPoint( const vec3_t in, vec3_t out, const mdxaBone_t &mat, bool translate )
+{
+	for ( int i = 0; i < 3; i++ )
+	{
+		out[i] = in[0] * mat.matrix[i][0] + in[1] * mat.matrix[i][1] + in[2] * mat.matrix[i][2] + ( translate ? mat.matrix[i][3] : 0.0f );
+	}
+}
+
+// R_TransformEachSurface: skinned position, then the per-axis model scale.
+// 5 floats per vertex (x, y, z, s, t) like rd-vanilla's transformed array.
+static void VK_CollisionSkinSurface( const Ghoul2CollisionSurface &surface, const Ghoul2CollisionTrace &trace, std::vector<float> &out )
+{
+	const std::vector<mdxaBone_t> &pose = *trace.pose;
+	out.resize( surface.verts.size() * 5 );
+	for ( size_t v = 0; v < surface.verts.size(); v++ )
+	{
+		const GhoulSkinVertex &sv = surface.verts[v];
+		float p[3] = { 0.0f, 0.0f, 0.0f };
+		for ( int k = 0; k < sv.numWeights && k < iMAX_G2_BONEWEIGHTS_PER_VERT; k++ )
+		{
+			const int boneIndex = sv.boneIndex[k];
+			if ( boneIndex < 0 || (size_t)boneIndex >= pose.size() )
+			{
+				continue;
+			}
+			const mdxaBone_t &m = pose[boneIndex];
+			const float w = sv.boneWeight[k];
+			for ( int r = 0; r < 3; r++ )
+			{
+				p[r] += w * ( m.matrix[r][0] * sv.bindPos[0] + m.matrix[r][1] * sv.bindPos[1] + m.matrix[r][2] * sv.bindPos[2] + m.matrix[r][3] );
+			}
+		}
+		float *dst = &out[v * 5];
+		dst[0] = p[0] * trace.correctScale[0];
+		dst[1] = p[1] * trace.correctScale[1];
+		dst[2] = p[2] * trace.correctScale[2];
+		dst[3] = sv.uv[0];
+		dst[4] = sv.uv[1];
+	}
+}
+
+static float VK_CollisionAreaOfTri( const vec3_t A, const vec3_t B, const vec3_t C )
+{
+	vec3_t cross, ab, cb;
+	VectorSubtract( A, B, ab );
+	VectorSubtract( C, B, cb );
+	CrossProduct( ab, cb, cross );
+	return VectorLength( cross );
+}
+
+// G2_SegmentTriangleTest, both faces accepted.
+static bool VK_CollisionSegmentTriangle( const vec3_t start, const vec3_t end, const vec3_t A, const vec3_t B, const vec3_t C,
+	vec3_t returnedPoint, vec3_t returnedNormal, float *denom )
+{
+	static const float tiny = 1E-10f;
+	vec3_t returnedNormalT, edgeAC;
+	VectorSubtract( C, A, edgeAC );
+	VectorSubtract( B, A, returnedNormalT );
+	CrossProduct( returnedNormalT, edgeAC, returnedNormal );
+
+	vec3_t ray;
+	VectorSubtract( end, start, ray );
+	*denom = DotProduct( ray, returnedNormal );
+	if ( Q_fabs( *denom ) < tiny )
+	{
+		return false;
+	}
+
+	vec3_t toPlane;
+	VectorSubtract( A, start, toPlane );
+	const float t = DotProduct( toPlane, returnedNormal ) / *denom;
+	if ( t < 0.0f || t > 1.0f )
+	{
+		return false;
+	}
+	VectorScale( ray, t, ray );
+	VectorAdd( ray, start, returnedPoint );
+
+	vec3_t edgePA, edgePB, edgePC, temp;
+	VectorSubtract( A, returnedPoint, edgePA );
+	VectorSubtract( B, returnedPoint, edgePB );
+	VectorSubtract( C, returnedPoint, edgePC );
+	CrossProduct( edgePA, edgePB, temp );
+	if ( DotProduct( temp, returnedNormal ) < 0.0f ) return false;
+	CrossProduct( edgePC, edgePA, temp );
+	if ( DotProduct( temp, returnedNormal ) < 0.0f ) return false;
+	CrossProduct( edgePB, edgePC, temp );
+	if ( DotProduct( temp, returnedNormal ) < 0.0f ) return false;
+	return true;
+}
+
+static CCollisionRecord *VK_CollisionFreeRecord( Ghoul2CollisionTrace &trace )
+{
+	for ( int i = 0; i < MAX_G2_COLLISIONS; i++ )
+	{
+		if ( trace.collRecMap[i].mEntityNum == -1 )
+		{
+			return &trace.collRecMap[i];
+		}
+	}
+	return nullptr;
+}
+
+// G2_TracePolys.
+static bool VK_CollisionTracePolys( const Ghoul2CollisionSurface &surface, const std::vector<float> &verts, Ghoul2CollisionTrace &trace )
+{
+	const int numTris = (int)surface.indexes.size() / 3;
+	for ( int j = 0; j < numTris; j++ )
+	{
+		const float *point1 = &verts[surface.indexes[j * 3 + 0] * 5];
+		const float *point2 = &verts[surface.indexes[j * 3 + 1] * 5];
+		const float *point3 = &verts[surface.indexes[j * 3 + 2] * 5];
+		float face;
+		vec3_t hitPoint, normal;
+		if ( !VK_CollisionSegmentTriangle( trace.rayStart, trace.rayEnd, point1, point2, point3, hitPoint, normal, &face ) )
+		{
+			continue;
+		}
+		CCollisionRecord *newCol = VK_CollisionFreeRecord( trace );
+		if ( !newCol )
+		{
+			// Out of records: stop the recursion, no record for this hit.
+			trace.hitOne = true;
+			return true;
+		}
+		newCol->mPolyIndex = j;
+		newCol->mEntityNum = trace.entNum;
+		newCol->mSurfaceIndex = surface.thisSurfaceIndex;
+		newCol->mModelIndex = trace.modelIndex;
+		newCol->mFlags = face > 0 ? G2_FRONTFACE : G2_BACKFACE;
+
+		vec3_t distVect;
+		VectorSubtract( hitPoint, trace.rayStart, distVect );
+		newCol->mDistance = VectorLength( distVect );
+		VK_CollisionTransformPoint( hitPoint, newCol->mCollisionPosition, trace.worldMatrix, true );
+		VK_CollisionTransformPoint( normal, newCol->mCollisionNormal, trace.worldMatrix, false );
+		VectorNormalize( newCol->mCollisionNormal );
+		newCol->mMaterial = newCol->mLocation = 0;
+
+		// G2_BuildHitPointST's barycentrics (its texture position feeds
+		// only rd-vanilla's commented-out hit-location lookup).
+		const float areaABC = VK_CollisionAreaOfTri( point1, point2, point3 );
+		newCol->mBarycentricI = VK_CollisionAreaOfTri( hitPoint, point2, point3 ) / areaABC;
+		newCol->mBarycentricJ = VK_CollisionAreaOfTri( point1, hitPoint, point3 ) / areaABC;
+
+		if ( trace.traceType == G2_RETURNONHIT )
+		{
+			trace.hitOne = true;
+			return true;
+		}
+	}
+	return false;
+}
+
+// G2_RadiusTracePolys: a triangle counts when it overlaps the box of
+// side 2*radius around the segment (in the ray's own basis).
+static bool VK_CollisionRadiusTracePolys( const Ghoul2CollisionSurface &surface, const std::vector<float> &verts, Ghoul2CollisionTrace &trace )
+{
+	vec3_t basis1, basis2 = { 0.0f, 0.0f, 1.0f };
+	vec3_t v3RayDir;
+	VectorSubtract( trace.rayEnd, trace.rayStart, v3RayDir );
+	CrossProduct( v3RayDir, basis2, basis1 );
+	if ( DotProduct( basis1, basis1 ) < .1f )
+	{
+		basis2[0] = 0.0f;
+		basis2[1] = 1.0f;
+		basis2[2] = 0.0f;
+		CrossProduct( v3RayDir, basis2, basis1 );
+	}
+	CrossProduct( v3RayDir, basis1, basis2 );
+	VectorNormalize( basis1 );
+	VectorNormalize( basis2 );
+
+	// rd-vanilla's theta is a constant 0: cos 1, sin 0.
+	vec3_t taxis, saxis;
+	VectorScale( basis1, 0.5f / trace.radius, taxis );
+	VectorScale( basis2, 0.5f / trace.radius, saxis );
+
+	const int numVerts = (int)surface.verts.size();
+	static std::vector<int> s_vertFlags;
+	s_vertFlags.resize( numVerts );
+
+	int flags = 63;
+	const float f = VectorLengthSquared( v3RayDir );
+	v3RayDir[0] /= f;
+	v3RayDir[1] /= f;
+	v3RayDir[2] /= f;
+	for ( int j = 0; j < numVerts; j++ )
+	{
+		const float *pos = &verts[j * 5];
+		vec3_t delta;
+		VectorSubtract( pos, trace.rayStart, delta );
+		const float s = DotProduct( delta, saxis ) + 0.5f;
+		const float t = DotProduct( delta, taxis ) + 0.5f;
+		const float u = DotProduct( delta, v3RayDir );
+		int vflags = 0;
+		if ( s > 0 ) vflags |= 1;
+		if ( s < 1 ) vflags |= 2;
+		if ( t > 0 ) vflags |= 4;
+		if ( t < 1 ) vflags |= 8;
+		if ( u > 0 ) vflags |= 16;
+		if ( u < 1 ) vflags |= 32;
+		vflags = ~vflags;
+		flags &= vflags;
+		s_vertFlags[j] = vflags;
+	}
+	if ( flags )
+	{
+		return false;
+	}
+
+	const int numTris = (int)surface.indexes.size() / 3;
+	for ( int j = 0; j < numTris; j++ )
+	{
+		const int i0 = surface.indexes[j * 3 + 0];
+		const int i1 = surface.indexes[j * 3 + 1];
+		const int i2 = surface.indexes[j * 3 + 2];
+		if ( 63 & s_vertFlags[i0] & s_vertFlags[i1] & s_vertFlags[i2] )
+		{
+			continue;
+		}
+		CCollisionRecord *newCol = VK_CollisionFreeRecord( trace );
+		if ( !newCol )
+		{
+			trace.hitOne = true;
+			return true;
+		}
+		newCol->mPolyIndex = j;
+		newCol->mEntityNum = trace.entNum;
+		newCol->mSurfaceIndex = surface.thisSurfaceIndex;
+		newCol->mModelIndex = trace.modelIndex;
+		newCol->mFlags = G2_FRONTFACE;
+
+		const float *A = &verts[i0 * 5];
+		const float *B = &verts[i1 * 5];
+		const float *C = &verts[i2 * 5];
+		vec3_t normal, edgeAC, edgeBA;
+		VectorSubtract( C, A, edgeAC );
+		VectorSubtract( B, A, edgeBA );
+		CrossProduct( edgeBA, edgeAC, normal );
+		VK_CollisionTransformPoint( normal, newCol->mCollisionNormal, trace.worldMatrix, false );
+		VectorNormalize( newCol->mCollisionNormal );
+		newCol->mMaterial = newCol->mLocation = 0;
+		if ( trace.traceType == G2_RETURNONHIT )
+		{
+			trace.hitOne = true;
+			return true;
+		}
+
+		// Impact point on the triangle's plane (rd-vanilla's "-rww" block).
+		vec3_t hitPoint, distVect;
+		const float third = -( A[0] * ( B[1] * C[2] - C[1] * B[2] ) + B[0] * ( C[1] * A[2] - A[1] * C[2] ) + C[0] * ( A[1] * B[2] - B[1] * A[2] ) );
+		VectorSubtract( trace.rayEnd, trace.rayStart, distVect );
+		const float side = normal[0] * trace.rayStart[0] + normal[1] * trace.rayStart[1] + normal[2] * trace.rayStart[2] + third;
+		const float side2 = normal[0] * distVect[0] + normal[1] * distVect[1] + normal[2] * distVect[2];
+		if ( fabsf( side2 ) < 1E-8f )
+		{
+			VectorSubtract( A, trace.rayStart, distVect );
+			const float dist = VectorLength( distVect );
+			VectorSubtract( trace.rayEnd, trace.rayStart, distVect );
+			VectorMA( trace.rayStart, dist / VectorLength( distVect ), distVect, hitPoint );
+		}
+		else
+		{
+			const float dist = side / side2;
+			VectorMA( trace.rayStart, -dist, distVect, hitPoint );
+		}
+		VectorSubtract( hitPoint, trace.rayStart, distVect );
+		newCol->mDistance = VectorLength( distVect );
+		VK_CollisionTransformPoint( hitPoint, newCol->mCollisionPosition, trace.worldMatrix, true );
+		newCol->mBarycentricI = newCol->mBarycentricJ = 0.0f;
+	}
+	return false;
+}
+
+// G2_TraceSurfaces: the surface hierarchy from the instance's root, with
+// the instance's per-surface overrides (G2API_SetSurfaceOnOff).
+static void VK_CollisionTraceSurfaces( const Ghoul2CollisionModel &model, const std::vector<Ghoul2CollisionSurface> &lodSurfaces,
+	const surfaceInfo_v &slist, int surfaceNum, Ghoul2CollisionTrace &trace, std::vector<float> &scratch, int depth )
+{
+	if ( surfaceNum < 0 || (size_t)surfaceNum >= lodSurfaces.size() || depth > 256 )
+	{
+		return;
+	}
+	const Ghoul2CollisionSurface &surface = lodSurfaces[surfaceNum];
+	const int infoIndex = surface.thisSurfaceIndex;
+	if ( infoIndex < 0 || (size_t)infoIndex >= model.surfaceFlags.size() )
+	{
+		return;
+	}
+	if ( trace.hitOne )
+	{
+		return;
+	}
+
+	unsigned int offFlags = model.surfaceFlags[infoIndex];
+	// G2_FindOverrideSurface's quick lookup keeps the last entry per surface.
+	for ( const surfaceInfo_t &entry : slist )
+	{
+		if ( entry.surface == surfaceNum )
+		{
+			offFlags = (unsigned int)entry.offFlags;
+		}
+	}
+
+	if ( !offFlags )
+	{
+		VK_CollisionSkinSurface( surface, trace, scratch );
+		const bool hit = !( Q_fabs( trace.radius ) < 0.1 )
+			? VK_CollisionRadiusTracePolys( surface, scratch, trace )
+			: VK_CollisionTracePolys( surface, scratch, trace );
+		if ( hit && trace.traceType == G2_RETURNONHIT )
+		{
+			trace.hitOne = true;
+			return;
+		}
+	}
+	if ( offFlags & G2SURFACEFLAG_NODESCENDANTS )
+	{
+		return;
+	}
+	for ( size_t i = 0; i < model.children[infoIndex].size() && !trace.hitOne; i++ )
+	{
+		VK_CollisionTraceSurfaces( model, lodSurfaces, slist, model.children[infoIndex][i], trace, scratch, depth + 1 );
+	}
+}
+
+static int QDECL VK_CollisionQsortDistance( const void *a, const void *b )
+{
+	const float ea = ( (const CCollisionRecord *)a )->mDistance;
+	const float eb = ( (const CCollisionRecord *)b )->mDistance;
+	return ea < eb ? -1 : 1;
+}
+
+void VK_Ghoul2CollisionDetect( CCollisionRecord *collRecMap, CGhoul2Info_v &ghoul2, const vec3_t angles, const vec3_t position,
+	int frameNumber, int entNum, const vec3_t rayStart, const vec3_t rayEnd, const vec3_t scale, EG2_Collision traceType, int useLod, float fRadius )
+{
+	if ( !collRecMap || !ghoul2.IsValid() )
+	{
+		return;
+	}
+
+	Ghoul2CollisionTrace trace;
+	trace.collRecMap = collRecMap;
+	trace.entNum = entNum;
+	trace.traceType = traceType;
+	trace.radius = fRadius;
+	trace.hitOne = false;
+
+	// G2_GenerateWorldMatrix: rotation from the angles (column c = axis[c]),
+	// translation = position; its inverse moves the ray into model space.
+	matrix3_t axis;
+	AnglesToAxis( angles, axis );
+	mdxaBone_t worldMatrixInv = {};
+	for ( int r = 0; r < 3; r++ )
+	{
+		for ( int c = 0; c < 3; c++ )
+		{
+			trace.worldMatrix.matrix[r][c] = axis[c][r];
+			worldMatrixInv.matrix[c][r] = axis[c][r];
+		}
+		trace.worldMatrix.matrix[r][3] = position[r];
+	}
+	for ( int r = 0; r < 3; r++ )
+	{
+		worldMatrixInv.matrix[r][3] = 0.0f;
+		for ( int c = 0; c < 3; c++ )
+		{
+			worldMatrixInv.matrix[r][3] -= worldMatrixInv.matrix[r][c] * position[c];
+		}
+	}
+	VK_CollisionTransformPoint( rayStart, trace.rayStart, worldMatrixInv, true );
+	VK_CollisionTransformPoint( rayEnd, trace.rayEnd, worldMatrixInv, true );
+
+	// G2_TransformModel: a zero scale component means "unscaled".
+	for ( int i = 0; i < 3; i++ )
+	{
+		trace.correctScale[i] = scale[i] ? scale[i] : 1.0f;
+	}
+
+	std::vector<mdxaBone_t> pose;
+	std::vector<float> scratch;
+	for ( int i = 0; i < ghoul2.size(); i++ )
+	{
+		CGhoul2Info &g = ghoul2[i];
+		if ( g.mModelindex == -1 || ( g.mFlags & GHOUL2_NOCOLLIDE ) )
+		{
+			continue;
+		}
+		const Ghoul2CollisionModel *model = VK_GetGhoul2CollisionModel( g.mFileName );
+		if ( !model )
+		{
+			continue;
+		}
+
+		// G2_DecideTraceLod.
+		int lod = useLod;
+		if ( g.mLodBias > lod )
+		{
+			lod = g.mLodBias;
+		}
+		if ( lod >= (int)model->lods.size() )
+		{
+			lod = (int)model->lods.size() - 1;
+		}
+		if ( lod < 0 )
+		{
+			lod = 0;
+		}
+
+		int skeletonIndex = VK_ResolveSkeletonIndexFor( model->baseAnimName, model->skeletonIndex, &g );
+		mdxaBone_t attachBase;
+		const bool hasAttachBase = VK_GetGhoul2AttachBase( ghoul2, i, frameNumber, &attachBase );
+		VK_ComputeGhoul2Pose( skeletonIndex, &g, frameNumber, pose, hasAttachBase ? &attachBase : nullptr );
+		if ( pose.empty() )
+		{
+			continue;
+		}
+		trace.pose = &pose;
+		trace.modelIndex = i;
+		VK_CollisionTraceSurfaces( *model, model->lods[lod], g.mSlist, g.mSurfaceRoot, trace, scratch, 0 );
+		if ( trace.hitOne )
+		{
+			break;
+		}
+	}
+
+	qsort( collRecMap, MAX_G2_COLLISIONS, sizeof( CCollisionRecord ), VK_CollisionQsortDistance );
 }
 
 // out = a applied first, then b (i.e. out transforms a point by a, then by
@@ -2939,6 +3558,7 @@ void VK_ShutdownGhoul2Models( bool restarting )
 	}
 	s_ghoul2Models.clear();
 	s_ghoul2ModelsByKey.clear();
+	s_ghoul2CollisionModels.clear();
 	// Static (.md3) models - see VulkanStaticModel's comment for why these
 	// share vk.ghoul2DescriptorPool and this same shutdown/lifetime with
 	// Ghoul2 models rather than getting their own.
@@ -4547,20 +5167,6 @@ static void VK_DebugLogGhoul2Anim( const refEntity_t &ent, const CGhoul2Info *gh
 	}
 }
 
-// Last currentTime this renderer actually drew a Ghoul2 scene at - the only
-// per-frame animation clock this renderer has, needed by
-// VK_GetGhoul2BoneCurrentPoseMat (G2API_GetBoltMatrix's real caller,
-// cg_camera.cpp's CGCam_FollowUpdate, has no currentTime of its own to pass
-// in; the real engine's equivalent just re-evaluates the instance's own live
-// animation state, which amounts to the same "whatever time we're currently
-// rendering at" value). One render-call of lag behind the very next
-// RE_RenderScene is an unavoidable, harmless consequence of camera-bolt
-// queries happening src-side before this frame's scene is actually drawn -
-// see G2API_GetBoltMatrix's comment (tr_init.cpp) for why this replaced a
-// bind-pose-only bolt matrix that made cutscene cameras track a
-// rest-pose orientation instead of the NPC's actual current pose.
-int g_vkGhoul2LastRenderTime = 0;
-
 // Re-pushes a model draw's push constants for the next surface's own state
 // (GhoulSurfaceDraw::entityLit / alphaFunc), only when that changes from
 // what was last pushed - most models use one state on every surface, so
@@ -4840,8 +5446,9 @@ void VK_GetBrushEntities( std::vector<const refEntity_t *> &out )
 
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 {
-	const int currentTime = fd->time;
-	g_vkGhoul2LastRenderTime = currentTime;
+	// rd-vanilla animates at G2API_GetTime too (RB_SurfaceGhoul's
+	// currentTime), not at the refdef's own time.
+	const int currentTime = G2API_GetTime( fd->time );
 	if ( s_sceneEntities.empty() || !vk.frameActive )
 	{
 		return;

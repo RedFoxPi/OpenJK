@@ -2242,7 +2242,11 @@ qboolean G2API_AttachG2Model( CGhoul2Info *ghlInfo, CGhoul2Info *ghlInfoTo, int 
 }
 void G2API_CollisionDetect( CCollisionRecord *collRecMap, CGhoul2Info_v &ghoul2, const vec3_t angles, const vec3_t position, int frameNumber, int entNum, vec3_t rayStart, vec3_t rayEnd, vec3_t scale, CMiniHeap *heap, EG2_Collision traceType, int useLod, float fRadius )
 {
-	(void)collRecMap; (void)ghoul2; (void)angles; (void)position; (void)frameNumber; (void)entNum; (void)rayStart; (void)rayEnd; (void)scale; (void)heap; (void)traceType; (void)useLod; (void)fRadius;
+	(void)heap;
+	// The pose is taken at G2API_GetTime, like rd-vanilla: cgame's time
+	// when it set one, else the server's.
+	VK_Ghoul2CollisionDetect( collRecMap, ghoul2, angles, position, G2API_GetTime( frameNumber ), entNum, rayStart, rayEnd, scale,
+		traceType, useLod, fRadius );
 }
 void G2API_CleanGhoul2Models( CGhoul2Info_v &ghoul2 ) { ghoul2.clear(); }
 void G2API_CopyGhoul2Instance( CGhoul2Info_v &from, CGhoul2Info_v &to, int modelIndex ) { (void)from; (void)to; (void)modelIndex; }
@@ -2294,8 +2298,8 @@ qboolean G2API_GetAnimRangeIndex( CGhoul2Info *ghlInfo, const int boneIndex, int
 // tr_model.cpp, for the bug this fixes): the By-name and ...Index variants
 // of Get/SetBoneAnim are just two ways to name the same underlying bone
 // index, resolved once here rather than each duplicating the lookup.
-qboolean G2API_GetBoneAnim( CGhoul2Info *ghlInfo, const char *boneName, const int t, float *currentFrame, int *startFrame, int *endFrame, int *flags, float *animSpeed, int *modelList ) { (void)modelList; return VK_GetGhoul2BoneAnim( ghlInfo, VK_ResolveGhoul2AnimBone( ghlInfo, boneName ), t, currentFrame, startFrame, endFrame, flags, animSpeed ) ? qtrue : qfalse; }
-qboolean G2API_GetBoneAnimIndex( CGhoul2Info *ghlInfo, const int boneIndex, const int t, float *currentFrame, int *startFrame, int *endFrame, int *flags, float *animSpeed, int *modelList ) { (void)modelList; return VK_GetGhoul2BoneAnim( ghlInfo, boneIndex, t, currentFrame, startFrame, endFrame, flags, animSpeed ) ? qtrue : qfalse; }
+qboolean G2API_GetBoneAnim( CGhoul2Info *ghlInfo, const char *boneName, const int t, float *currentFrame, int *startFrame, int *endFrame, int *flags, float *animSpeed, int *modelList ) { (void)modelList; return VK_GetGhoul2BoneAnim( ghlInfo, VK_ResolveGhoul2AnimBone( ghlInfo, boneName ), G2API_GetTime( t ), currentFrame, startFrame, endFrame, flags, animSpeed ) ? qtrue : qfalse; }
+qboolean G2API_GetBoneAnimIndex( CGhoul2Info *ghlInfo, const int boneIndex, const int t, float *currentFrame, int *startFrame, int *endFrame, int *flags, float *animSpeed, int *modelList ) { (void)modelList; return VK_GetGhoul2BoneAnim( ghlInfo, boneIndex, G2API_GetTime( t ), currentFrame, startFrame, endFrame, flags, animSpeed ) ? qtrue : qfalse; }
 // Used throughout game code (60+ call sites - g_client.cpp's
 // rootBone/lowerLumbarBone/motionBone, g_turret.cpp, g_emplaced.cpp,
 // g_combat.cpp, ...) to cache a bone index once and reuse it - a real,
@@ -2336,8 +2340,10 @@ static void VK_Multiply3x4Matrix( mdxaBone_t *out, const mdxaBone_t *in2, const 
 	}
 }
 
-// frameNum/modelList (real engine legacy parameters, unused by the real
-// implementation either) are ignored, but the bolt itself now reports this
+// modelList (a legacy parameter rd-vanilla ignores too) is ignored, and
+// frameNum only goes through G2API_GetTime, which ignores it as rd-vanilla's
+// does. A bone bolt is the bone's own frame (skinning matrix times its
+// bind-pose matrix, rotation normalized), and the bolt itself reports this
 // instance's actual *currently animated* pose, not a fixed rest pose - see
 // VK_GetGhoul2BoneCurrentPoseMat's comment (tr_model.cpp) for why: an
 // earlier bind-pose-only version of this function fixed academy1's cutscene
@@ -2350,16 +2356,13 @@ static void VK_Multiply3x4Matrix( mdxaBone_t *out, const mdxaBone_t *in2, const 
 // caught: the NPC's own skeleton pose matched rd-vanilla frame-for-frame,
 // yet the two renderers' cutscene camera angle for the identical shot
 // didn't, because only the camera's bolt matrix - not the NPC's own
-// skin - was still using the rest pose. g_vkGhoul2LastRenderTime (extern,
-// tr_model.cpp) is the only per-frame animation clock available here:
-// this function has no currentTime of its own (cg_camera.cpp doesn't pass
-// one), so it uses whatever time this renderer most recently drew a Ghoul2
-// scene at - one render-call of lag behind the very next RE_RenderScene,
-// unavoidable and harmless for a camera that's re-queried every frame.
-extern int g_vkGhoul2LastRenderTime;
+// skin - was still using the rest pose. The pose is taken at
+// G2API_GetTime, as in rd-vanilla: the time cgame last set (cl.serverTime,
+// the time it is about to draw), else the server's.
 qboolean G2API_GetBoltMatrix( CGhoul2Info_v &ghoul2, const int modelIndex, const int boltIndex, mdxaBone_t *matrix, const vec3_t angles, const vec3_t position, const int frameNum, qhandle_t *modelList, const vec3_t scale )
 {
-	(void)frameNum; (void)modelList;
+	(void)modelList;
+	const int currentTime = G2API_GetTime( frameNum );
 	if ( !matrix )
 	{
 		return qfalse;
@@ -2392,15 +2395,15 @@ qboolean G2API_GetBoltMatrix( CGhoul2Info_v &ghoul2, const int modelIndex, const
 		// whole instance's skeleton, attachments included, before reading
 		// a bolt (G2_ConstructGhoulSkeleton).
 		mdxaBone_t attachBase;
-		const bool hasAttachBase = VK_GetGhoul2AttachBase( ghoul2, modelIndex, g_vkGhoul2LastRenderTime, &attachBase );
+		const bool hasAttachBase = VK_GetGhoul2AttachBase( ghoul2, modelIndex, currentTime, &attachBase );
 		if ( boltIndex >= 0 && (size_t)boltIndex < ghlInfo.mBltlist.size() && ghlInfo.mBltlist[boltIndex].boneNumber >= 0 )
 		{
-			ok = VK_GetGhoul2BoneCurrentPoseMat( (int)ghlInfo.mModel, &ghlInfo, ghlInfo.mBltlist[boltIndex].boneNumber, g_vkGhoul2LastRenderTime, &bolt,
+			ok = VK_GetGhoul2BoneCurrentPoseMat( (int)ghlInfo.mModel, &ghlInfo, ghlInfo.mBltlist[boltIndex].boneNumber, currentTime, &bolt,
 				hasAttachBase ? &attachBase : nullptr );
 		}
 		else if ( boltIndex >= 0 && (size_t)boltIndex < ghlInfo.mBltlist.size() && ghlInfo.mBltlist[boltIndex].surfaceNumber >= 0 )
 		{
-			ok = VK_GetGhoul2SurfaceBoltMatrix( (int)ghlInfo.mModel, ghlInfo.mBltlist[boltIndex].surfaceNumber, &ghlInfo, g_vkGhoul2LastRenderTime, &bolt,
+			ok = VK_GetGhoul2SurfaceBoltMatrix( (int)ghlInfo.mModel, ghlInfo.mBltlist[boltIndex].surfaceNumber, &ghlInfo, currentTime, &bolt,
 				hasAttachBase ? &attachBase : nullptr );
 		}
 		if ( ok )
@@ -2412,6 +2415,11 @@ qboolean G2API_GetBoltMatrix( CGhoul2Info_v &ghoul2, const int modelIndex, const
 			if ( scale[0] ) bolt.matrix[0][3] *= scale[0];
 			if ( scale[1] ) bolt.matrix[1][3] *= scale[1];
 			if ( scale[2] ) bolt.matrix[2][3] *= scale[2];
+			// rd-vanilla then normalizes the rotation rows: a bone's bind-pose
+			// matrix carries the skeleton's modelling scale.
+			VectorNormalize( bolt.matrix[0] );
+			VectorNormalize( bolt.matrix[1] );
+			VectorNormalize( bolt.matrix[2] );
 		}
 	}
 	if ( !ok )
@@ -2474,7 +2482,16 @@ int G2API_GetSurfaceRenderStatus( CGhoul2Info *ghlInfo, const char *surfaceName 
 	}
 	return VK_GetGhoul2SurfaceRenderStatus( ghlInfo->mModel, ghlInfo->mSlist, surfaceName );
 }
-int G2API_GetTime( int argTime ) { return argTime; }
+// rd-vanilla's Ghoul2 time bases (G2_API.cpp): the server sets
+// G2T_SV_TIME every frame, cgame G2T_CG_TIME; G2API_GetTime prefers the
+// client's and ignores its argument. A client time running more than
+// 200 ms ahead of the server's is dropped.
+static int s_g2TimeBases[NUM_G2T_TIME];
+int G2API_GetTime( int argTime )
+{
+	(void)argTime;
+	return s_g2TimeBases[G2T_CG_TIME] ? s_g2TimeBases[G2T_CG_TIME] : s_g2TimeBases[G2T_SV_TIME];
+}
 // Faithful copy of rd-vanilla's real G2API_GiveMeVectorFromMatrix
 // (G2_API.cpp) - extracts a bolt matrix's origin (translation column) or
 // one of its three basis vectors (+/- X/Y/Z).
@@ -2591,6 +2608,10 @@ int G2API_InitGhoul2Model( CGhoul2Info_v &ghoul2, const char *fileName, int mode
 
 	Q_strncpyz( ghoul2[slot].mFileName, fileName, sizeof( ghoul2[slot].mFileName ) );
 	ghoul2[slot].mModelindex = slot;
+	// Animation state lives in tables keyed by the instance's address, not
+	// in the instance (rd-vanilla's mBlist): a new instance at the address
+	// of a freed one must not inherit its tracks.
+	VK_ClearGhoul2BoneState( &ghoul2[slot] );
 	ghoul2[slot].mModel = (qhandle_t)VK_LoadGhoul2Model( fileName, 0 );
 	return slot;
 }
@@ -2599,8 +2620,8 @@ void G2API_ListBones( CGhoul2Info *ghlInfo, int frame ) { (void)ghlInfo; (void)f
 void G2API_ListSurfaces( CGhoul2Info *ghlInfo ) { (void)ghlInfo; }
 void G2API_LoadGhoul2Models( CGhoul2Info_v &ghoul2, char *buffer ) { (void)ghoul2; (void)buffer; }
 void G2API_LoadSaveCodeDestructGhoul2Info( CGhoul2Info_v &ghoul2 ) { (void)ghoul2; }
-qboolean G2API_PauseBoneAnim( CGhoul2Info *ghlInfo, const char *boneName, const int t ) { return VK_PauseGhoul2BoneAnim( ghlInfo, VK_ResolveGhoul2AnimBone( ghlInfo, boneName ), t ) ? qtrue : qfalse; }
-qboolean G2API_PauseBoneAnimIndex( CGhoul2Info *ghlInfo, const int boneIndex, const int t ) { return VK_PauseGhoul2BoneAnim( ghlInfo, boneIndex, t ) ? qtrue : qfalse; }
+qboolean G2API_PauseBoneAnim( CGhoul2Info *ghlInfo, const char *boneName, const int t ) { return VK_PauseGhoul2BoneAnim( ghlInfo, VK_ResolveGhoul2AnimBone( ghlInfo, boneName ), G2API_GetTime( t ) ) ? qtrue : qfalse; }
+qboolean G2API_PauseBoneAnimIndex( CGhoul2Info *ghlInfo, const int boneIndex, const int t ) { return VK_PauseGhoul2BoneAnim( ghlInfo, boneIndex, G2API_GetTime( t ) ) ? qtrue : qfalse; }
 // Real implementation now - this used to be a hardcoded `return 0;`
 // (always "not found"), which was more consequential than a normal
 // precache no-op: NPC_stats.cpp's G_ParseAnimFileSet (the only real
@@ -2711,8 +2732,10 @@ qboolean G2API_SetAnimIndex( CGhoul2Info *ghlInfo, const int index )
 // keep a re-affirmed animation from visibly restarting, blendTime -
 // 350ms by default - to cross-fade into a genuinely new one) so this
 // mattered for ordinary gameplay, not just an edge case.
-qboolean G2API_SetBoneAnim( CGhoul2Info *ghlInfo, const char *boneName, const int startFrame, const int endFrame, const int flags, const float animSpeed, const int t, const float setFrame, const int blendTime ) { VK_SetGhoul2BoneAnim( ghlInfo, VK_ResolveGhoul2AnimBone( ghlInfo, boneName ), startFrame, endFrame, flags, animSpeed, t, setFrame, blendTime ); return qtrue; }
-qboolean G2API_SetBoneAnimIndex( CGhoul2Info *ghlInfo, const int index, const int startFrame, const int endFrame, const int flags, const float animSpeed, const int t, const float setFrame, const int blendTime ) { VK_SetGhoul2BoneAnim( ghlInfo, index, startFrame, endFrame, flags, animSpeed, t, setFrame, blendTime ); return qtrue; }
+// Like rd-vanilla, every time argument goes through G2API_GetTime (the
+// caller's own value is ignored once the time bases are set).
+qboolean G2API_SetBoneAnim( CGhoul2Info *ghlInfo, const char *boneName, const int startFrame, const int endFrame, const int flags, const float animSpeed, const int t, const float setFrame, const int blendTime ) { VK_SetGhoul2BoneAnim( ghlInfo, VK_ResolveGhoul2AnimBone( ghlInfo, boneName ), startFrame, endFrame, flags, animSpeed, G2API_GetTime( t ), setFrame, blendTime ); return qtrue; }
+qboolean G2API_SetBoneAnimIndex( CGhoul2Info *ghlInfo, const int index, const int startFrame, const int endFrame, const int flags, const float animSpeed, const int t, const float setFrame, const int blendTime ) { VK_SetGhoul2BoneAnim( ghlInfo, index, startFrame, endFrame, flags, animSpeed, G2API_GetTime( t ), setFrame, blendTime ); return qtrue; }
 // Real now (BONE_ANGLES_POSTMULT only - see VK_SetGhoul2BoneAngles's own
 // comment, tr_model.cpp, for the real formula ported and why that's the
 // only flag combination implemented). By-name resolution reuses
@@ -2742,6 +2765,7 @@ qboolean G2API_SetShader( CGhoul2Info *ghlInfo, qhandle_t customShader ) { (void
 // (assigned to a local it calls `skin`) and passes *that* here, immediately
 // after G2API_InitGhoul2Model - this is where a humanoid model actually
 // picks up its real per-surface textures, not at Init time.
+qboolean G2API_SetSurfaceOnOff( CGhoul2Info *ghlInfo, const char *surfaceName, const int flags );
 qboolean G2API_SetSkin( CGhoul2Info *ghlInfo, qhandle_t customSkin, qhandle_t renderSkin )
 {
 	(void)customSkin;
@@ -2751,6 +2775,24 @@ qboolean G2API_SetSkin( CGhoul2Info *ghlInfo, qhandle_t customSkin, qhandle_t re
 	}
 	ghlInfo->mCustomSkin = renderSkin;
 	ghlInfo->mModel = (qhandle_t)VK_LoadGhoul2Model( ghlInfo->mFileName, (int)renderSkin );
+	// rd-vanilla's G2API_SetSurfaceOnOffFromSkin: the skin replaces the
+	// instance's surface overrides, turning off every surface it maps to
+	// "*off" (a head/torso/legs variant's unused caps and parts). Collision
+	// and G2API_GetSurfaceRenderStatus read these overrides.
+	std::vector<std::string> offSurfaces;
+	if ( renderSkin && VK_GetSkinOffSurfaces( (int)renderSkin, offSurfaces ) )
+	{
+		ghlInfo->mSlist.clear();
+		ghlInfo->mMeshFrameNum = 0;
+		for ( const std::string &surfName : offSurfaces )
+		{
+			unsigned int flags = 0;
+			if ( VK_FindGhoul2SurfaceIndex( ghlInfo->mModel, surfName.c_str(), &flags ) >= 0 && !( flags & G2SURFACEFLAG_OFF ) )
+			{
+				G2API_SetSurfaceOnOff( ghlInfo, surfName.c_str(), G2SURFACEFLAG_OFF );
+			}
+		}
+	}
 	return qtrue;
 }
 // Real per-instance surface visibility toggling - ported from rd-vanilla's
@@ -2818,7 +2860,18 @@ qboolean G2API_SetSurfaceOnOff( CGhoul2Info *ghlInfo, const char *surfaceName, c
 	}
 	return qtrue;
 }
-void G2API_SetTime( int currentTime, int clock ) { (void)currentTime; (void)clock; }
+void G2API_SetTime( int currentTime, int clock )
+{
+	if ( clock < 0 || clock >= NUM_G2T_TIME )
+	{
+		return;
+	}
+	s_g2TimeBases[clock] = currentTime;
+	if ( s_g2TimeBases[G2T_CG_TIME] > s_g2TimeBases[G2T_SV_TIME] + 200 )
+	{
+		s_g2TimeBases[G2T_CG_TIME] = 0;
+	}
+}
 qboolean G2API_StopBoneAnim( CGhoul2Info *ghlInfo, const char *boneName ) { return VK_StopGhoul2BoneAnim( ghlInfo, VK_ResolveGhoul2AnimBone( ghlInfo, boneName ) ) ? qtrue : qfalse; }
 qboolean G2API_StopBoneAnimIndex( CGhoul2Info *ghlInfo, const int index ) { return VK_StopGhoul2BoneAnim( ghlInfo, index ) ? qtrue : qfalse; }
 qboolean G2API_StopBoneAngles( CGhoul2Info *ghlInfo, const char *boneName ) { (void)ghlInfo; (void)boneName; return qfalse; }

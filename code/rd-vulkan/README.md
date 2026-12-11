@@ -5724,6 +5724,75 @@ before), and the explosion frame matches vanilla - same fireball, the same
 small notch at the rock - with a mean difference of 4.8 over the explosion
 region and 2.8 over the frame.
 
+## Ghoul2 collision (`G2API_CollisionDetect`) and what it uncovered
+
+`G2API_CollisionDetect` was an empty stub. The server calls it for every
+trace that touches an entity with a Ghoul2 model (`SV_ClipMoveToEntities`,
+sv_world.cpp) and lets the trace pass through when no record comes back,
+so every blaster bolt, disruptor shot and saber trace went through
+characters' meshes in rd-vulkan; only their bounding boxes stopped
+anything.
+
+Now it is a port of vanilla's `G2API_CollisionDetect`, `G2_TraceModels`,
+`G2_TraceSurfaces`, `G2_TracePolys` and `G2_RadiusTracePolys`
+(`VK_Ghoul2CollisionDetect`, tr_model.cpp): the ray moves into model space
+through the inverse of the angles/origin matrix, each collidable model
+(`GHOUL2_NOCOLLIDE` skipped) is posed at `G2API_GetTime` (attachments
+included), the surface hierarchy is walked from `mSurfaceRoot` with the
+instance's overrides, and each traced surface is skinned on the CPU
+(vanilla's zero-scale-means-1 rule). Point traces use the segment/triangle
+test with barycentrics; traces with a radius of 0.1 or more use vanilla's
+box test in the ray's basis and its plane-intersection hit point. Records
+are filled first-free and sorted by distance with vanilla's comparator.
+The mesh comes from a separate per-file cache loaded on first use: every
+surface of every LOD (the game mostly asks for `useLod` 10, so the coarsest
+LOD), drawn or not - the draw cache keeps LOD 0 and only textured surfaces.
+
+Comparing the results against vanilla found four more differences, all
+fixed:
+
+1. **Bone bolts were the skinning matrix.** `G2API_GetBoltMatrix` (and
+   model attachments to a bone) returned the bone's skinning matrix, the
+   transform from bind pose to current pose. Vanilla's
+   `G2_GetBoltMatrixLow` returns the bone's own frame: that matrix times
+   the bone's `BasePoseMat`, and `G2API_GetBoltMatrix` then normalizes the
+   rotation rows (the humanoid skeleton's bind pose carries a 0.64 scale).
+   A bolt on `pelvis` sat 34 units low with the wrong orientation. Surface
+   bolts (`*flash`, `*r_hand`, the usual case) were already right.
+2. **New instances inherited old animations.** rd-vulkan keeps bone
+   animation state in tables keyed by the `CGhoul2Info` address, not in the
+   instance (vanilla's `mBlist`). A model created where a freed one had
+   lived picked up its tracks. `G2API_InitGhoul2Model` now clears them.
+3. **G2 time.** `G2API_SetTime`/`G2API_GetTime` were stubs (`GetTime`
+   returned its argument). Vanilla keeps a server time (set every server
+   frame) and a client time (cl.serverTime, set before cgame draws; dropped
+   when more than 200 ms ahead of the server), and every Ghoul2 API time -
+   `SetBoneAnim`, `GetBoneAnim`, `PauseBoneAnim`, `GetBoltMatrix`,
+   `CollisionDetect`, and drawing - uses `G2API_GetTime`, ignoring the
+   caller's value. All of these do that now. This replaced
+   `g_vkGhoul2LastRenderTime`, which made bolts lag one rendered frame.
+4. **Skins turn surfaces off.** Vanilla's `G2API_SetSkin` replaces the
+   instance's surface overrides and turns off every surface the skin maps
+   to `*off` (`G2API_SetSurfaceOnOffFromSkin`). rd-vulkan never did, so
+   collision and `G2API_GetSurfaceRenderStatus` saw those parts as on. The
+   skin now also keeps its lines in file order with duplicates
+   (`VulkanSkin::entries`), as vanilla's skin does.
+
+**Verified** with a temporary console command compiled into both
+renderers (removed again): it creates a stormtrooper and a Kyle model with
+their skins, with and without an animation, reads 12 bone bolts, and casts
+a grid of 8000 rays per case (two directions, LOD 0 and 10, point and
+radius 3) through `G2API_CollisionDetect`. The bone bolts match vanilla to
+0.001. Point traces hit the same triangles in over 99% of rays; the rest are
+grazing hits. Hit positions agree to within 0.1 units. Radius traces hit
+the same triangles too, but their reported hit points can differ by several
+units, because vanilla's plane-intersection formula is ill-conditioned for
+triangles nearly parallel to the ray (its hit distances there run into the
+thousands). In-game, a stormtrooper's bolt at the player gives the same
+query at the same server time in both renderers, within 0.2 units, and no
+hit in either. All 14 reference scenes still match their references (12
+pixel-identical), so none of them depends on these paths.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -5866,15 +5935,15 @@ been done since, see their sections above):
    different places; the `sp_t2_rancor_canyon` view matches vanilla. Worth a
    closer look at sprite distance fading.
 
-8. **Renderer stubs that change the game.** Two are fixed (see
-   "Explosion edge: renderer stubs that changed the game"), but with
-   captures deterministic, vanilla and Vulkan still diverge in some maps
-   for game reasons, not rendering: t2_rancor's player/camera position,
-   academy1's NPC positions, t2_rancor canyon's foliage (mean frame
-   difference 5-10 there, 1.2-2.5 in the other scenes). Candidates among
-   the renderer functions the game calls that are still stubs:
-   `G2API_CollisionDetect` (empty - game traces against Ghoul2 models never
-   hit), `RE_GetModelBounds` (zero bounds), `G2API_SetNewOrigin`. The
+8. **Renderer stubs that change the game.** Four are fixed (see
+   "Explosion edge: renderer stubs that changed the game" and "Ghoul2
+   collision"), but with captures deterministic, vanilla and Vulkan still
+   diverge in some maps for game reasons, not rendering: t2_rancor's
+   player/camera position, academy1's NPC positions, t2_rancor canyon's
+   foliage (mean frame difference 5-10 there, 1.2-2.5 in the other
+   scenes). Collision is not the cause: none of those scenes makes a trace
+   that reaches a Ghoul2 model. Remaining stubs the game calls:
+   `RE_GetModelBounds` (zero bounds), `G2API_SetNewOrigin`. The
    draw-sequence comparison used for the explosion (log `Q_flrand`/
    `Q_irand` callers in both renderers, diff) finds the first point.
 
