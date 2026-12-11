@@ -5704,6 +5704,11 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 		for ( int subModelIdx = 0; subModelIdx < ent.ghoul2->size(); subModelIdx++ )
 		{
 			const CGhoul2Info &g2Instance = (*ent.ghoul2)[subModelIdx];
+			// A free slot (G2API_RemoveGhoul2Model) - rd-vanilla's mValid.
+			if ( g2Instance.mModelindex == -1 || !g2Instance.mFileName[0] )
+			{
+				continue;
+			}
 			// Real rd-vanilla's own per-entity skin override (tr_ghoul2.cpp's
 			// R_AddGhoul2Surfaces: `if (ent->e.customSkin) skin =
 			// R_GetSkinByHandle(ent->e.customSkin); else if (ghoul2[i].mSkin >

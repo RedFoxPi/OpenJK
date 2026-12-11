@@ -2694,7 +2694,23 @@ qboolean G2API_RagPCJConstraint( CGhoul2Info_v &ghoul2, const char *boneName, ve
 qboolean G2API_RagPCJGradientSpeed( CGhoul2Info_v &ghoul2, const char *boneName, const float speed ) { (void)ghoul2; (void)boneName; (void)speed; return qfalse; }
 qboolean G2API_RemoveBolt( CGhoul2Info *ghlInfo, const int index ) { (void)ghlInfo; (void)index; return qfalse; }
 qboolean G2API_RemoveBone( CGhoul2Info *ghlInfo, const char *boneName ) { (void)ghlInfo; (void)boneName; return qfalse; }
-qboolean G2API_RemoveGhoul2Model( CGhoul2Info_v &ghlInfo, const int modelIndex ) { (void)ghlInfo; (void)modelIndex; return qfalse; }
+// rd-vanilla's G2API_RemoveGhoul2Model: the slot goes back to the free
+// state (mModelindex -1, a fresh CGhoul2Info), so it stops drawing and
+// colliding and G2API_InitGhoul2Model can reuse it. The game removes a
+// held weapon or saber this way before giving the next one; as a stub the
+// old weapon stayed in the hand next to the new one.
+qboolean G2API_RemoveGhoul2Model( CGhoul2Info_v &ghlInfo, const int modelIndex )
+{
+	if ( !ghlInfo.size() || ghlInfo.size() <= modelIndex || modelIndex < 0 || ghlInfo[modelIndex].mModelindex < 0 )
+	{
+		return qfalse;
+	}
+	// Animation state is keyed by the instance's address (see
+	// G2API_InitGhoul2Model).
+	VK_ClearGhoul2BoneState( &ghlInfo[modelIndex] );
+	ghlInfo[modelIndex] = CGhoul2Info();
+	return qtrue;
+}
 qboolean G2API_RemoveSurface( CGhoul2Info *ghlInfo, const int index ) { (void)ghlInfo; (void)index; return qfalse; }
 void G2API_SaveGhoul2Models( CGhoul2Info_v &ghoul2 ) { (void)ghoul2; }
 // Real now - closes a real gap this file's own "not implemented" list

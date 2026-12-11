@@ -5823,6 +5823,34 @@ that bone exactly at the entity origin in both, the other bolts agree
 within 0.007 units, and a 3600-ray collision grid hits the same rays and
 triangles. All 14 reference scenes still match their references.
 
+## `G2API_RemoveGhoul2Model`: the old weapon stayed in the hand
+
+`G2API_RemoveGhoul2Model` returned false and left the model in place. The
+game removes a held weapon or saber this way before adding the next one
+(`G_RemoveWeaponModels`, wp_saber.cpp, g_client.cpp, cgame's cg_ents.cpp),
+and turrets, cinematic models and dismembered limbs use it too. With the
+stub, the removed model kept drawing and colliding, and every new model went
+into a new slot. Switching blaster pistol -> blaster rifle -> saber in
+third person showed the rifle still in Jaden's hand next to the saber
+hilt; vanilla shows only the hilt.
+
+Now vanilla's: the slot goes back to the free state (`mModelindex` -1, a
+fresh `CGhoul2Info`) and its animation state is dropped, so
+`G2API_InitGhoul2Model` reuses it. The draw loop skips free slots
+explicitly (vanilla's `mValid`); before, a free slot with an entity
+custom skin would have tried to load an empty file name.
+
+**Verified**: the same switch now shows only the saber hilt, as in vanilla
+(whole-frame mean difference 1.9). Slot reuse changes which slot later
+weapon models land in, which shifted academy1's NPC poses by a pixel here
+and there and changed 8 pixels in yavin1; academy1 moved very slightly
+towards vanilla (mean difference 4.948 -> 4.933). The references were
+re-blessed (three runs, identical).
+
+Found on the way, not fixed yet: with a gun selected the game switches to
+first person, and rd-vulkan draws no first-person weapon (vanilla shows the
+rifle). That view model is an `.md3` drawn by cgame, unrelated to Ghoul2.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -5965,22 +5993,25 @@ been done since, see their sections above):
    different places; the `sp_t2_rancor_canyon` view matches vanilla. Worth a
    closer look at sprite distance fading.
 
-8. **Renderer stubs that change the game.** Six are fixed (see
+8. **Renderer stubs that change the game.** Seven are fixed (see
    "Explosion edge: renderer stubs that changed the game", "Ghoul2
-   collision" and "`G2API_SetNewOrigin`, model flags and
-   `RE_GetModelBounds`"), and none of those fixes changed the scenes where
+   collision", "`G2API_SetNewOrigin`, model flags and `RE_GetModelBounds`"
+   and "`G2API_RemoveGhoul2Model`"), and none of those fixes changed the
+   scenes where
    vanilla and Vulkan still part with captures deterministic: t2_rancor's
    player/camera position, academy1's NPC positions, t2_rancor canyon's
    foliage (mean frame difference 5-10 there, 1.2-2.5 elsewhere). Ghoul2
    functions SP game code calls that are still empty:
-   `G2API_RemoveGhoul2Model` (returns false, model stays - called when
-   sabers and weapons change, g_client.cpp, wp_saber.cpp, cg_ents.cpp),
    `G2API_CopyGhoul2Instance` and `G2API_SetRootSurface` (dismemberment),
    `G2API_SetRagDoll` (deaths, g_main.cpp), `G2API_SetBoneIKState`/
    `G2API_IKMove` (bg_pangles.cpp), `G2API_RemoveBolt`/`RemoveSurface`
    (g_utils.cpp), `G2API_SetLodBias` (wp_saber.cpp). The draw-sequence
    comparison used for the explosion (log `Q_flrand`/`Q_irand` callers in
    both renderers, diff) finds the first point where the games part.
+
+9. **No first-person weapon.** With a gun selected (first person),
+   vanilla draws the view weapon; rd-vulkan draws nothing there (see
+   "`G2API_RemoveGhoul2Model`").
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does
