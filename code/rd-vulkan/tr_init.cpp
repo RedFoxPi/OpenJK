@@ -1981,9 +1981,11 @@ int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projectio
 }
 void R_LerpTag( orientation_t *tag, qhandle_t model, int startFrame, int endFrame, float frac, const char *tagName )
 {
-	(void)model; (void)startFrame; (void)endFrame; (void)frac; (void)tagName;
-	AxisClear( tag->axis );
-	VectorClear( tag->origin );
+	if ( !VK_LerpModelTag( model, startFrame, endFrame, frac, tagName, tag ) )
+	{
+		AxisClear( tag->axis );
+		VectorClear( tag->origin );
+	}
 }
 void R_ModelBounds( qhandle_t model, vec3_t mins, vec3_t maxs )
 {

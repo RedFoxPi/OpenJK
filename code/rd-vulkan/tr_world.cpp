@@ -3586,6 +3586,7 @@ void RE_RenderScene( const refdef_t *fd )
 	VkRect2D scissor = { { fd->x, fd->y }, { (uint32_t)fd->width, (uint32_t)fd->height } };
 	vkCmdSetViewport( cmd, 0, 1, &viewport );
 	vkCmdSetScissor( cmd, 0, 1, &scissor );
+	VK_SetSceneViewport( viewport );
 
 	// Sky, drawn first with depth test/write both off (vk.skyPipeline) so it
 	// never occludes or is occluded by anything - normal depth-tested world

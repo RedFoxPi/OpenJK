@@ -5847,9 +5847,40 @@ and there and changed 8 pixels in yavin1; academy1 moved very slightly
 towards vanilla (mean difference 4.948 -> 4.933). The references were
 re-blessed (three runs, identical).
 
-Found on the way, not fixed yet: with a gun selected the game switches to
-first person, and rd-vulkan draws no first-person weapon (vanilla shows the
-rifle). That view model is an `.md3` drawn by cgame, unrelated to Ghoul2.
+Found on the way: with a gun selected (first person), rd-vulkan drew no
+view weapon - fixed since, see "First-person weapon: tag-only MD3s,
+`R_LerpTag` and depth ranges".
+
+## First-person weapon: tag-only MD3s, `R_LerpTag` and depth ranges
+
+With a gun selected the game switches to first person, and rd-vulkan drew
+no weapon at all. cgame builds the view weapon from two MD3s: a "hands"
+model (`blaster_hand.md3`) that holds only tags, and the gun, which it
+places on the hands model's `tag_weapon` through `R_LerpTag`
+(`CG_PositionEntityOnTag`). Three things were missing:
+
+1. **Tag-only MD3s didn't load.** `VK_LoadMD3Model` dropped any model with
+   no drawable surface, so `RE_RegisterModel` handed out its placeholder
+   handle. Vanilla registers them. Now a model with tags but no drawable
+   surface loads too (no vertex buffers), keeping every frame's tags.
+2. **`R_LerpTag` was a stub** returning the identity at the origin, so the
+   gun sat at the hand origin, at the camera. Now vanilla's: the named tag
+   blended between two frames with renormalized axes, the last frame for a
+   frame past the end (`VK_LerpModelTag`, tr_model.cpp). cgame also places
+   muzzle flashes (`tag_flash`), barrels and other attachments this way.
+3. **`RF_DEPTHHACK`/`RF_NODEPTH` were ignored.** Vanilla draws such an
+   entity with `glDepthRange(0, 0.3)` (the view weapon, so it doesn't sink
+   into a wall the player stands at) or `(0, 0)` (seen through walls). Now
+   the model loop sets the viewport's depth range per entity
+   (`VK_ApplyEntityDepthRange`) and restores it afterwards. The batched
+   ref-entity paths (sprites, lines, ...) still draw with the full range.
+
+**Verified**: the pistol -> rifle switch in t3_rift now shows the rifle in
+the same place and size as vanilla (whole-frame mean difference 1.32).
+`sp_t3_rift_forcesight` also changed: force sight draws enemies through
+walls as red silhouettes with `RF_NODEPTH`, and the one behind the pillar
+now shows as in vanilla (it was missing; mean difference to vanilla 2.23 ->
+2.21). References re-blessed (three runs, identical).
 
 ## What's actually implemented
 
@@ -6009,9 +6040,8 @@ been done since, see their sections above):
    comparison used for the explosion (log `Q_flrand`/`Q_irand` callers in
    both renderers, diff) finds the first point where the games part.
 
-9. **No first-person weapon.** With a gun selected (first person),
-   vanilla draws the view weapon; rd-vulkan draws nothing there (see
-   "`G2API_RemoveGhoul2Model`").
+9. (Fixed: the first-person weapon - see "First-person weapon: tag-only
+   MD3s, `R_LerpTag` and depth ranges".)
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does

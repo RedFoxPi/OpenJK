@@ -647,6 +647,8 @@ int VK_LoadMD3Model( const char *fileName );
 bool VK_ModelBounds( qhandle_t handle, float mins[3], float maxs[3] );
 // One frame's md3Frame_t::bounds of a static .md3 handle (RE_GetModelBounds).
 bool VK_ModelFrameBounds( qhandle_t handle, int frame, float mins[3], float maxs[3] );
+// rd-vanilla's R_LerpTag for a static .md3 handle; false = identity tag.
+bool VK_LerpModelTag( qhandle_t handle, int startFrame, int endFrame, float frac, const char *tagName, orientation_t *tag );
 // RE_RegisterModel's generic qhandle_t space previously meant nothing (every
 // call returned the same fake "1", see RE_RegisterModel's own comment) - now
 // that a real .md3 model cache index is sometimes returned instead, it needs
@@ -738,6 +740,8 @@ bool VK_GetGhoul2SurfaceBoltMatrix( int modelCacheIndex, int surfIndex, const CG
 // an unresolvable bolt. Used by the draw path, G2API_GetBoltMatrix and
 // collision, so a bolt on an attached model (a held saber's *blade1) is
 // where the model is drawn.
+// The current scene's viewport, for per-entity depth ranges (tr_model.cpp).
+void VK_SetSceneViewport( const VkViewport &viewport );
 bool VK_GetGhoul2AttachBase( const CGhoul2Info_v &ghoul2, int subModelIdx, int currentTime, mdxaBone_t *out, int depth = 0 );
 // CGhoul2Info::mModelBoltLink's bit-packing (model-to-model attachment,
 // G2API_AttachG2Model/G2API_DetachG2Model in tr_init.cpp, consumed at draw

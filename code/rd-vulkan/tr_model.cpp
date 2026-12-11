@@ -1564,6 +1564,10 @@ struct VulkanStaticModel
 	std::vector<GhoulSurfaceDraw> surfaces;
 	// md3Frame_t::bounds per frame: mins then maxs.
 	std::vector<std::array<float, 6>> frameBounds;
+	// md3Tag_t for every frame (numTags per frame), for R_LerpTag.
+	std::vector<md3Tag_t> tags;
+	int numTags = 0;
+	int numFrames = 0;
 	VkBuffer vertexBuffer = VK_NULL_HANDLE;
 	VkDeviceMemory vertexBufferMemory = VK_NULL_HANDLE;
 	VkBuffer indexBuffer = VK_NULL_HANDLE;
@@ -1717,9 +1721,23 @@ int VK_LoadMD3Model( const char *fileName )
 		}
 	}
 
+	// Every frame's tags (md3Tag_t, numTags per frame), for R_LerpTag.
+	std::vector<md3Tag_t> tags;
+	if ( hdr->numTags > 0 && hdr->numFrames > 0 )
+	{
+		const md3Tag_t *fileTags = (const md3Tag_t *)( base + hdr->ofsTags );
+		tags.assign( fileTags, fileTags + (size_t)hdr->numTags * hdr->numFrames );
+	}
+	const int numTags = hdr->numTags;
+	const int numFrames = hdr->numFrames;
+
 	ri.FS_FreeFile( buffer );
 
-	if ( cpuVerts.empty() || cpuIndexes.empty() )
+	const bool drawable = !cpuVerts.empty() && !cpuIndexes.empty();
+	// A tag-only model still registers, as in rd-vanilla: a first-person
+	// weapon's "_hand.md3" holds just the tags (tag_weapon, tag_barrel) that
+	// cgame positions the view weapon on through R_LerpTag.
+	if ( !drawable && tags.empty() )
 	{
 		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: VK_LoadMD3Model: %s has no drawable surfaces\n", fileName );
 		return 0;
@@ -1730,10 +1748,16 @@ int VK_LoadMD3Model( const char *fileName )
 	VectorCopy( mdlMins, model.mins );
 	VectorCopy( mdlMaxs, model.maxs );
 	model.frameBounds = std::move( frameBounds );
-	VK_UploadDeviceLocalBuffer( cpuVerts.data(), cpuVerts.size() * sizeof( WorldVertex ),
-		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &model.vertexBuffer, &model.vertexBufferMemory );
-	VK_UploadDeviceLocalBuffer( cpuIndexes.data(), cpuIndexes.size() * sizeof( uint32_t ),
-		VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &model.indexBuffer, &model.indexBufferMemory );
+	model.tags = std::move( tags );
+	model.numTags = numTags;
+	model.numFrames = numFrames;
+	if ( drawable )
+	{
+		VK_UploadDeviceLocalBuffer( cpuVerts.data(), cpuVerts.size() * sizeof( WorldVertex ),
+			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &model.vertexBuffer, &model.vertexBufferMemory );
+		VK_UploadDeviceLocalBuffer( cpuIndexes.data(), cpuIndexes.size() * sizeof( uint32_t ),
+			VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &model.indexBuffer, &model.indexBufferMemory );
+	}
 
 	if ( s_staticModels.empty() )
 	{
@@ -1763,6 +1787,67 @@ int VK_LoadMD3Model( const char *fileName )
 // this - e.g. vjun1's raven_cockpit.md3 (see VulkanStaticModel's own
 // comment for that model's story) - previously always zero regardless of
 // the model's real size.
+// rd-vanilla's R_LerpTag (tr_model.cpp): the named tag of an .md3,
+// linearly blended between two frames, axes renormalized. A frame past the
+// end uses the last frame (R_GetTag); an unknown model or tag gives the
+// identity at the origin. cgame places the first-person weapon on its hands
+// model's tag_weapon this way, and muzzle flashes on tag_flash.
+bool VK_LerpModelTag( qhandle_t handle, int startFrame, int endFrame, float frac, const char *tagName, orientation_t *tag )
+{
+	if ( handle < VK_STATIC_MODEL_HANDLE_BASE || !tagName )
+	{
+		return false;
+	}
+	const int index = handle - VK_STATIC_MODEL_HANDLE_BASE;
+	if ( index <= 0 || (size_t)index >= s_staticModels.size() )
+	{
+		return false;
+	}
+	const VulkanStaticModel &model = s_staticModels[index];
+	if ( model.tags.empty() || model.numTags <= 0 || model.numFrames <= 0 )
+	{
+		return false;
+	}
+	auto findTag = [&model, tagName]( int frame ) -> const md3Tag_t * {
+		if ( frame >= model.numFrames )
+		{
+			frame = model.numFrames - 1;
+		}
+		if ( frame < 0 )
+		{
+			frame = 0;
+		}
+		const md3Tag_t *t = &model.tags[(size_t)frame * model.numTags];
+		for ( int i = 0; i < model.numTags; i++, t++ )
+		{
+			if ( !strcmp( t->name, tagName ) )
+			{
+				return t;
+			}
+		}
+		return nullptr;
+	};
+	const md3Tag_t *start = findTag( startFrame );
+	const md3Tag_t *finish = findTag( endFrame );
+	if ( !start || !finish )
+	{
+		return false;
+	}
+	const float frontLerp = frac;
+	const float backLerp = 1.0f - frac;
+	for ( int i = 0; i < 3; i++ )
+	{
+		tag->origin[i] = start->origin[i] * backLerp + finish->origin[i] * frontLerp;
+		tag->axis[0][i] = start->axis[0][i] * backLerp + finish->axis[0][i] * frontLerp;
+		tag->axis[1][i] = start->axis[1][i] * backLerp + finish->axis[1][i] * frontLerp;
+		tag->axis[2][i] = start->axis[2][i] * backLerp + finish->axis[2][i] * frontLerp;
+	}
+	VectorNormalize( tag->axis[0] );
+	VectorNormalize( tag->axis[1] );
+	VectorNormalize( tag->axis[2] );
+	return true;
+}
+
 // rd-vanilla's RE_GetModelBounds (tr_mesh.cpp): refEnt->frame's bounds of
 // an .md3. Nothing in the SP engine calls it; vanilla has no range check
 // (it reads past the frame array), here an unknown handle or frame gives
@@ -5545,6 +5630,34 @@ void VK_GetBrushEntities( std::vector<const refEntity_t *> &out )
 	}
 }
 
+// The scene viewport (RE_RenderScene sets it, tr_world.cpp), so a model
+// entity's depth range can be narrowed the way rd-vanilla's
+// RB_RenderDrawSurfList does with glDepthRange: RF_DEPTHHACK draws in
+// [0, 0.3] (the first-person view weapon, so it never pokes into a wall
+// the player stands at) and RF_NODEPTH in [0, 0] (seen through walls).
+static VkViewport s_sceneViewport;
+static float s_sceneViewportMaxDepth = 1.0f;
+
+void VK_SetSceneViewport( const VkViewport &viewport )
+{
+	s_sceneViewport = viewport;
+	s_sceneViewportMaxDepth = viewport.maxDepth;
+}
+
+static void VK_ApplyEntityDepthRange( VkCommandBuffer cmd, int renderfx )
+{
+	const float maxDepth = ( renderfx & RF_NODEPTH ) ? 0.0f : ( renderfx & RF_DEPTHHACK ) ? 0.3f : 1.0f;
+	if ( maxDepth == s_sceneViewportMaxDepth )
+	{
+		return;
+	}
+	VkViewport viewport = s_sceneViewport;
+	viewport.minDepth = 0.0f;
+	viewport.maxDepth = maxDepth;
+	vkCmdSetViewport( cmd, 0, 1, &viewport );
+	s_sceneViewportMaxDepth = maxDepth;
+}
+
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 {
 	// rd-vanilla animates at G2API_GetTime too (RB_SurfaceGhoul's
@@ -5602,6 +5715,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 		{
 			continue;
 		}
+		VK_ApplyEntityDepthRange( cmd, ent.renderfx );
 		const bool md3Handle = ent.hModel > VK_STATIC_MODEL_HANDLE_BASE;
 		if ( md3Handle || !ent.ghoul2 || ent.ghoul2->size() <= 0 )
 		{
@@ -5890,6 +6004,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 		}
 	}
 
+	VK_ApplyEntityDepthRange( cmd, 0 );
 	if ( s_debugEntityLogsRemaining > 0 )
 	{
 		s_debugEntityLogsRemaining--;
