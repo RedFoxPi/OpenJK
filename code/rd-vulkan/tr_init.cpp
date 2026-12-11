@@ -2258,7 +2258,25 @@ void G2API_CollisionDetect( CCollisionRecord *collRecMap, CGhoul2Info_v &ghoul2,
 		traceType, useLod, fRadius );
 }
 void G2API_CleanGhoul2Models( CGhoul2Info_v &ghoul2 ) { ghoul2.clear(); }
-void G2API_CopyGhoul2Instance( CGhoul2Info_v &from, CGhoul2Info_v &to, int modelIndex ) { (void)from; (void)to; (void)modelIndex; }
+void G2API_AddSkinGore( CGhoul2Info_v &ghoul2, SSkinGoreData &gore ) { (void)ghoul2; (void)gore; }
+void G2API_ClearSkinGore( CGhoul2Info_v &ghoul2 ) { (void)ghoul2; }
+// rd-vanilla's G2API_CopyGhoul2Instance: a deep copy of every sub-model
+// (modelIndex is ignored there too). Dismemberment copies the body into the
+// severed limb, AT-ST pilots and turrets copy their parent's models. The
+// animation side tables follow the copy (VK_CopyGhoul2BoneState).
+void G2API_CopyGhoul2Instance( CGhoul2Info_v &from, CGhoul2Info_v &to, int modelIndex )
+{
+	(void)modelIndex;
+	if ( !from.IsValid() || &from == &to )
+	{
+		return;
+	}
+	to.DeepCopy( from );
+	for ( int i = 0; i < to.size() && i < from.size(); i++ )
+	{
+		VK_CopyGhoul2BoneState( &from[i], &to[i] );
+	}
+}
 // rd-vanilla's G2API_DetachEnt: an entity bolt info of 0 means unattached.
 void G2API_DetachEnt( int *boltInfo ) { if ( boltInfo ) { *boltInfo = 0; } }
 qboolean G2API_DetachG2Model( CGhoul2Info *ghlInfo ) { if ( !ghlInfo ) return qfalse; ghlInfo->mModelBoltLink = -1; return qtrue; }
@@ -2484,7 +2502,13 @@ char *G2API_GetGLAName( CGhoul2Info *ghlInfo )
 int G2API_GetParentSurface( CGhoul2Info *ghlInfo, const int index ) { (void)ghlInfo; (void)index; return -1; }
 qboolean G2API_GetRagBonePos( CGhoul2Info_v &ghoul2, const char *boneName, vec3_t pos, vec3_t entAngles, vec3_t entPos, vec3_t entScale ) { (void)ghoul2; (void)boneName; (void)entAngles; (void)entPos; (void)entScale; VectorClear( pos ); return qfalse; }
 int G2API_GetSurfaceIndex( CGhoul2Info *ghlInfo, const char *surfaceName ) { (void)ghlInfo; (void)surfaceName; return -1; }
-char *G2API_GetSurfaceName( CGhoul2Info *ghlInfo, int surfNumber ) { (void)ghlInfo; (void)surfNumber; return nullptr; }
+// rd-vanilla's: the surface's name in the .glm, or "" (VK_GetGhoul2SurfaceName).
+char *G2API_GetSurfaceName( CGhoul2Info *ghlInfo, int surfNumber )
+{
+	static char noSurface[1] = "";
+	const char *name = ghlInfo ? VK_GetGhoul2SurfaceName( ghlInfo->mFileName, surfNumber ) : nullptr;
+	return name ? const_cast<char *>( name ) : noSurface;
+}
 int G2API_GetSurfaceRenderStatus( CGhoul2Info *ghlInfo, const char *surfaceName )
 {
 	if ( !ghlInfo || !surfaceName )
@@ -2713,7 +2737,17 @@ qboolean G2API_RemoveGhoul2Model( CGhoul2Info_v &ghlInfo, const int modelIndex )
 	ghlInfo[modelIndex] = CGhoul2Info();
 	return qtrue;
 }
-qboolean G2API_RemoveSurface( CGhoul2Info *ghlInfo, const int index ) { (void)ghlInfo; (void)index; return qfalse; }
+// rd-vanilla's G2_RemoveSurface: frees a generated surface slot.
+qboolean G2API_RemoveSurface( CGhoul2Info *ghlInfo, const int index )
+{
+	if ( !ghlInfo || index < 0 || (size_t)index >= ghlInfo->mSlist.size() )
+	{
+		return qfalse;
+	}
+	ghlInfo->mMeshFrameNum = 0;
+	ghlInfo->mSlist[index].surface = -1;
+	return qtrue;
+}
 void G2API_SaveGhoul2Models( CGhoul2Info_v &ghoul2 ) { (void)ghoul2; }
 // Real now - closes a real gap this file's own "not implemented" list
 // carried as "every model always uses whichever single .gla
@@ -2807,7 +2841,22 @@ qboolean G2API_SetNewOrigin( CGhoul2Info *ghlInfo, const int boltIndex )
 	return qtrue;
 }
 void G2API_SetRagDoll( CGhoul2Info_v &ghoul2, CRagDollParams *parms ) { (void)ghoul2; (void)parms; }
-qboolean G2API_SetRootSurface( CGhoul2Info_v &ghlInfo, const int modelIndex, const char *surfaceName ) { (void)ghlInfo; (void)modelIndex; (void)surfaceName; return qfalse; }
+// rd-vanilla's G2_SetRootSurface: drawing and collision start at this
+// surface, so a severed limb shows only its own subtree.
+qboolean G2API_SetRootSurface( CGhoul2Info_v &ghlInfo, const int modelIndex, const char *surfaceName )
+{
+	if ( !ghlInfo.IsValid() || !surfaceName || modelIndex < 0 || modelIndex >= ghlInfo.size() )
+	{
+		return qfalse;
+	}
+	const int surf = VK_FindGhoul2SurfaceIndex( ghlInfo[modelIndex].mModel, surfaceName, nullptr );
+	if ( surf < 0 )
+	{
+		return qfalse;
+	}
+	ghlInfo[modelIndex].mSurfaceRoot = surf;
+	return qtrue;
+}
 qboolean G2API_SetShader( CGhoul2Info *ghlInfo, qhandle_t customShader ) { (void)ghlInfo; (void)customShader; return qfalse; }
 // customSkin is the same networked configstring index G2API_InitGhoul2Model's
 // same-named parameter is (see that function's comment) - NOT usable as a
@@ -3036,7 +3085,20 @@ extern "C" Q_EXPORT refexport_t *QDECL GetRefAPI( int apiVersion, refimport_t *r
 
 	re.TheGhoul2InfoArray = TheGhoul2InfoArray;
 
+#ifdef JK2_MODE
+	// JK2's save-game screenshot (sv_savegame.cpp) - rd-common's JPEG code,
+	// as rd-vanilla.
+	re.SaveJPGToBuffer = RE_SaveJPGToBuffer;
+	re.LoadJPGFromBuffer = LoadJPGFromBuffer;
+#endif
+
 #define G2EX(x)	re.G2API_##x = G2API_##x
+	// Skin gore (wound decals on models) isn't drawn yet, but the entry
+	// points must exist: the game calls them as soon as a saber hit lands
+	// on a character (CG_SaberDoWeaponHitMarks), which collision made
+	// possible, and a null pointer crashed there.
+	G2EX(AddSkinGore);
+	G2EX(ClearSkinGore);
 
 	G2EX(AddBolt);
 	G2EX(AddBoltSurfNum);

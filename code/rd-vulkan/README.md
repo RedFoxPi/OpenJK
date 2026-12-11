@@ -5882,6 +5882,54 @@ walls as red silhouettes with `RF_NODEPTH`, and the one behind the pillar
 now shows as in vanilla (it was missing; mean difference to vanilla 2.23 ->
 2.21). References re-blessed (three runs, identical).
 
+## Dismemberment, and a crash that collision exposed
+
+Dismemberment didn't work, for several reasons along one path. Found with a
+scripted test (t2_rancor: spawn a stormtrooper, freeze it with
+`d_npcfreeze`, walk up and swing, with `g_saberMoreRealistic 2` and
+`debug_subdivision 1`), comparing the game's `G_Dismember` calls in both
+renderers through temporary logging in the game code (removed again):
+
+1. **Crash.** The first saber hit on a character crashed rd-vulkan in
+   `CG_SaberDoWeaponHitMarks`: `G2API_AddSkinGore` and
+   `G2API_ClearSkinGore` were missing from the export table (null), and
+   until collision worked no saber hit ever reached them. They're
+   registered now as no-ops: skin gore (the red wound decals vanilla draws
+   on models) isn't rendered yet. A check of the whole export table found
+   no other null entry that JA calls (the JPEG buffer exports are JK2-only,
+   the G2 timers profiling-only).
+2. **`G2API_GetSurfaceName` returned null**, so `G_GetHitLocFromSurfName`
+   never found a hit location: no limb could be cut, and blaster/missile
+   location damage (g_weapon.cpp, g_missile.cpp) didn't work either. Now
+   the surface's name from the collision cache.
+3. **Surface names kept `_off`.** Vanilla's `R_LoadMDXM` lowercases each
+   surface name and strips a trailing `_off` (JA). Default-off parts - the
+   dismemberment caps - are `torso_cap_hips_off` in the .glm, but the game
+   switches on `torso_cap_hips`, and the skins store that name too
+   (`VK_Ghoul2SurfaceName`, used by both name tables).
+4. **`G2API_CopyGhoul2Instance`** was empty. Now vanilla's deep copy of
+   every sub-model; the animation side tables are copied along
+   (`VK_CopyGhoul2BoneState`). Dismemberment copies the body into the
+   limb; AT-ST pilots and turrets use it too.
+5. **`G2API_SetRootSurface`** was empty. Now it sets `mSurfaceRoot`, and
+   **drawing walks the surface hierarchy like vanilla's `RenderSurfaces`**
+   (`VK_GetGhoul2VisibleSurfaces`): from `mSurfaceRoot`, a surface draws
+   when its flags (or the instance's override) are 0, `NODESCENDANTS`
+   hides everything below. Before, the draw loop only honoured an
+   instance's own "off" override - a limb drew the whole body, and a part
+   could never be switched on. Default-off surfaces are loaded into the
+   draw list now so they can be. `G2API_RemoveSurface` is vanilla's too.
+
+**Verified**: all 34 `G_Dismember`/`G_DoDismemberment` calls in the test
+(time, entity, limb, hit location, surface status) are identical in both
+renderers (before: hit location always "none" in Vulkan). The trooper is
+cut in two in both, with the caps drawn on the stumps; vanilla's red ring
+around the cut is skin gore (gone with `cg_g2Marks 0`). The severed limb
+spawns within 0.1 units of vanilla's position with the same angles; its
+push direction and spin differ, because saber traces are radius traces
+whose hit point is ill-conditioned (see "Ghoul2 collision") and the random
+sequence has drifted by then. All 14 reference scenes are unchanged.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -6024,24 +6072,33 @@ been done since, see their sections above):
    different places; the `sp_t2_rancor_canyon` view matches vanilla. Worth a
    closer look at sprite distance fading.
 
-8. **Renderer stubs that change the game.** Seven are fixed (see
+8. **Renderer stubs that change the game.** Most are fixed now (see
    "Explosion edge: renderer stubs that changed the game", "Ghoul2
-   collision", "`G2API_SetNewOrigin`, model flags and `RE_GetModelBounds`"
-   and "`G2API_RemoveGhoul2Model`"), and none of those fixes changed the
-   scenes where
-   vanilla and Vulkan still part with captures deterministic: t2_rancor's
-   player/camera position, academy1's NPC positions, t2_rancor canyon's
-   foliage (mean frame difference 5-10 there, 1.2-2.5 elsewhere). Ghoul2
-   functions SP game code calls that are still empty:
-   `G2API_CopyGhoul2Instance` and `G2API_SetRootSurface` (dismemberment),
-   `G2API_SetRagDoll` (deaths, g_main.cpp), `G2API_SetBoneIKState`/
-   `G2API_IKMove` (bg_pangles.cpp), `G2API_RemoveBolt`/`RemoveSurface`
-   (g_utils.cpp), `G2API_SetLodBias` (wp_saber.cpp). The draw-sequence
-   comparison used for the explosion (log `Q_flrand`/`Q_irand` callers in
-   both renderers, diff) finds the first point where the games part.
+   collision", "`G2API_SetNewOrigin`, model flags and `RE_GetModelBounds`",
+   "`G2API_RemoveGhoul2Model`" and "Dismemberment"). None of them changed
+   the reference scenes where vanilla and Vulkan still differ most:
+   academy1's NPC positions, t2_rancor canyon's foliage, and t2_rancor's
+   spawn view (mean frame difference 5-10 there, 1.2-2.5 elsewhere; for
+   t2_rancor see point 11 - at least part of it is rendering). Ghoul2
+   functions SP game code calls that are still empty, besides the skin
+   gore no-ops (point 10): `G2API_SetRagDoll` (deaths, g_main.cpp),
+   `G2API_SetBoneIKState`/`G2API_IKMove` (bg_pangles.cpp),
+   `G2API_RemoveBolt` (g_utils.cpp), `G2API_SetLodBias` (wp_saber.cpp).
+   The draw-sequence comparison used for the explosion (log `Q_flrand`/
+   `Q_irand` callers in both renderers, diff) finds the first point where
+   the games part.
 
 9. (Fixed: the first-person weapon - see "First-person weapon: tag-only
    MD3s, `R_LerpTag` and depth ranges".)
+10. **Skin gore isn't drawn.** `G2API_AddSkinGore`/`ClearSkinGore` are
+    no-ops (see "Dismemberment"): vanilla's red saber wounds and blaster
+    burns on characters are missing.
+11. **t2_rancor's tunnel walls look different.** In the dismemberment test
+    the game state matched vanilla, yet the frame still differed by 9.2 on
+    average: the tunnel wall texture shows more contrast and detail in
+    vanilla. That is probably most of `sp_t2_rancor_spawn`'s difference to
+    vanilla (9.5), which point 8 attributed to game state. A rendering
+    difference, not investigated yet.
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does

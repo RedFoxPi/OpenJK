@@ -191,6 +191,9 @@ struct VulkanGhoul2Model
 	// Each surface's parent in the .glm surface hierarchy (-1 for the
 	// root), for G2API_GetSurfaceRenderStatus's NODESCENDANTS walk.
 	std::vector<int> surfaceParents;
+	// Each surface's children in .glm order (mdxmSurfHierarchy_t::
+	// childIndexes), for the draw walk from mSurfaceRoot.
+	std::vector<std::vector<int>> surfaceChildren;
 	// Bind-pose "tag triangle" (bindPos + bone weights, no UV) for every
 	// G2SURFACEFLAG_ISBOLT surface, keyed by its original surface index -
 	// see VK_GetGhoul2SurfaceBoltMatrix's own comment for what this drives,
@@ -1047,6 +1050,23 @@ static void VK_BuildModelSurfacePasses( const char *shaderName, std::vector<Mode
 	VK_BuildModelStagePasses( shaderName, passes, minPasses );
 }
 
+// A surface's name as rd-vanilla's R_LoadMDXM leaves it (JA, not JK2):
+// lowercased, and a trailing "_off" removed. Default-off parts are named
+// "..._off" in the .glm (the dismemberment caps, "torso_cap_hips_off"),
+// but the game and the skins use the stripped name: G_Dismember turns
+// "torso_cap_hips" on, and a skin's "torso_cap_hips_off,caps.tga" line is
+// stored as "torso_cap_hips" (VK_ParseSkinFile, as vanilla).
+static std::string VK_Ghoul2SurfaceName( const char *fileName )
+{
+	std::string name = fileName;
+	for ( char &c : name ) c = (char)tolower( (unsigned char)c );
+	if ( name.size() >= 4 && name.compare( name.size() - 4, 4, "_off" ) == 0 )
+	{
+		name.resize( name.size() - 4 );
+	}
+	return name;
+}
+
 int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 {
 	std::string cacheKey = std::string( fileName ) + "#" + std::to_string( skinHandle );
@@ -1101,17 +1121,20 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	std::vector<std::string> surfaceShaders( hdr->numSurfaces );
 	std::vector<unsigned int> surfaceFlags( hdr->numSurfaces, 0 );
 	std::vector<int> surfaceParents( hdr->numSurfaces, -1 );
+	std::vector<std::vector<int>> surfaceChildren( hdr->numSurfaces );
 	const mdxmSurfHierarchy_t *surfInfo = (const mdxmSurfHierarchy_t *)( base + hdr->ofsSurfHierarchy );
 	for ( int i = 0; i < hdr->numSurfaces; i++ )
 	{
 		if ( i < (int)surfaceShaders.size() )
 		{
-			std::string surfName = surfInfo->name;
-			for ( char &c : surfName ) c = (char)tolower( (unsigned char)c );
-			surfaceNames[i] = surfName;
+			surfaceNames[i] = VK_Ghoul2SurfaceName( surfInfo->name );
 			surfaceShaders[i] = surfInfo->shader;
 			surfaceFlags[i] = surfInfo->flags;
 			surfaceParents[i] = surfInfo->parentIndex;
+			for ( int c = 0; c < surfInfo->numChildren; c++ )
+			{
+				surfaceChildren[i].push_back( surfInfo->childIndexes[c] );
+			}
 		}
 		// Struct is variable-sized (numChildren-dependent childIndexes[]) -
 		// this pointer-arithmetic idiom (offsetting by the address of the
@@ -1140,8 +1163,10 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 		int surfIndex = surf->thisSurfaceIndex;
 		bool isBolt = surfIndex >= 0 && surfIndex < hdr->numSurfaces &&
 			( surfaceFlags[surfIndex] & G2SURFACEFLAG_ISBOLT );
+		// Surfaces that are off by default load too: an instance can switch
+		// them on (G2API_SetSurfaceOnOff - dismemberment's limb caps), and
+		// the draw walk (VK_GetGhoul2VisibleSurfaces) decides what shows.
 		bool skip = ( surfIndex < 0 || surfIndex >= hdr->numSurfaces )
-			|| ( surfaceFlags[surfIndex] & G2SURFACEFLAG_OFF )
 			|| isBolt
 			|| surf->numVerts <= 0 || surf->numTriangles <= 0;
 
@@ -1331,6 +1356,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	model.surfaceNames = std::move( surfaceNames );
 	model.surfaceFlags = std::move( surfaceFlags );
 	model.surfaceParents = std::move( surfaceParents );
+	model.surfaceChildren = std::move( surfaceChildren );
 	model.tagTriangles = std::move( tagTriangles );
 
 	// Sized for GHOUL2_SKIN_SLOTS_PER_MODEL independent slots - see
@@ -2164,6 +2190,8 @@ struct Ghoul2CollisionModel
 	int skeletonIndex = 0;
 	std::vector<unsigned int> surfaceFlags;
 	std::vector<std::vector<int>> children;
+	// Names as stored in the .glm (G2API_GetSurfaceName).
+	std::vector<std::string> surfaceNames;
 	// [lod][surface], surface as indexed by the LOD's offset table.
 	std::vector<std::vector<Ghoul2CollisionSurface>> lods;
 };
@@ -2203,6 +2231,7 @@ static const Ghoul2CollisionModel *VK_GetGhoul2CollisionModel( const char *fileN
 	const int numSurfaces = hdr->numSurfaces;
 	model.surfaceFlags.assign( numSurfaces, 0 );
 	model.children.assign( numSurfaces, {} );
+	model.surfaceNames.assign( numSurfaces, std::string() );
 	// Same lookup as rd-vanilla's G2_TraceSurfaces: the hierarchy offset
 	// table right after the header, indexed by surface number.
 	const mdxmHierarchyOffsets_t *surfIndexes = (const mdxmHierarchyOffsets_t *)( base + sizeof( mdxmHeader_t ) );
@@ -2210,6 +2239,7 @@ static const Ghoul2CollisionModel *VK_GetGhoul2CollisionModel( const char *fileN
 	{
 		const mdxmSurfHierarchy_t *surfInfo = (const mdxmSurfHierarchy_t *)( (const byte *)surfIndexes + surfIndexes->offsets[i] );
 		model.surfaceFlags[i] = surfInfo->flags;
+		model.surfaceNames[i] = VK_Ghoul2SurfaceName( surfInfo->name );
 		for ( int c = 0; c < surfInfo->numChildren; c++ )
 		{
 			model.children[i].push_back( surfInfo->childIndexes[c] );
@@ -2275,6 +2305,25 @@ static const Ghoul2CollisionModel *VK_GetGhoul2CollisionModel( const char *fileN
 	model.valid = true;
 	ri.FS_FreeFile( buffer );
 	return &model;
+}
+
+// rd-vanilla's G2API_GetSurfaceName: the .glm name of surface surfNumber
+// (LOD 0's table, the index collision records carry), "" when unknown. The
+// game turns a hit's surface into a hit location with it
+// (G_GetHitLocFromSurfName) - saber dismemberment, location damage.
+const char *VK_GetGhoul2SurfaceName( const char *fileName, int surfNumber )
+{
+	const Ghoul2CollisionModel *model = VK_GetGhoul2CollisionModel( fileName );
+	if ( !model || model->lods.empty() || surfNumber < 0 || (size_t)surfNumber >= model->lods[0].size() )
+	{
+		return nullptr;
+	}
+	const int infoIndex = model->lods[0][surfNumber].thisSurfaceIndex;
+	if ( infoIndex < 0 || (size_t)infoIndex >= model->surfaceNames.size() )
+	{
+		return nullptr;
+	}
+	return model->surfaceNames[infoIndex].c_str();
 }
 
 // Per-call state, rd-vanilla's CTraceSurface.
@@ -3410,6 +3459,31 @@ bool VK_StopGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex )
 // BONE_ANIM_TOTAL and BONE_ANGLES_TOTAL on every mBlist entry when the
 // instance switches to a different .gla, so no track keeps playing frame
 // numbers that only mean something in the previous file.
+// G2API_CopyGhoul2Instance: the copy's animation tracks and angle
+// overrides, which rd-vanilla carries in the instance itself (mBlist) and
+// this renderer keys by instance address.
+void VK_CopyGhoul2BoneState( const CGhoul2Info *from, const CGhoul2Info *to )
+{
+	if ( from == to )
+	{
+		return;
+	}
+	s_ghoul2AnimState.erase( to );
+	s_ghoul2AngleOverride.erase( to );
+	auto anim = s_ghoul2AnimState.find( from );
+	if ( anim != s_ghoul2AnimState.end() )
+	{
+		auto copy = anim->second;
+		s_ghoul2AnimState[to] = std::move( copy );
+	}
+	auto angles = s_ghoul2AngleOverride.find( from );
+	if ( angles != s_ghoul2AngleOverride.end() )
+	{
+		auto copy = angles->second;
+		s_ghoul2AngleOverride[to] = std::move( copy );
+	}
+}
+
 void VK_ClearGhoul2BoneState( const CGhoul2Info *ghlInfo )
 {
 	s_ghoul2AnimState.erase( ghlInfo );
@@ -5630,6 +5704,54 @@ void VK_GetBrushEntities( std::vector<const refEntity_t *> &out )
 	}
 }
 
+// rd-vanilla's RenderSurfaces walk (tr_ghoul2.cpp): from the instance's
+// mSurfaceRoot down the hierarchy, a surface draws when its flags - the
+// .glm default, or the instance's override (the last mSlist entry for it,
+// like G2_FindOverrideSurface) - are 0, and NODESCENDANTS hides everything
+// below it. A severed limb (G2API_SetRootSurface) draws only its subtree.
+static void VK_GetGhoul2VisibleSurfaces( const VulkanGhoul2Model &model, const CGhoul2Info &ghlInfo, std::vector<char> &visible )
+{
+	const int numSurfaces = (int)model.surfaceFlags.size();
+	visible.assign( numSurfaces, 0 );
+	std::vector<int> overrides( numSurfaces, -1 );
+	for ( const surfaceInfo_t &entry : ghlInfo.mSlist )
+	{
+		if ( entry.surface >= 0 && entry.surface < numSurfaces )
+		{
+			overrides[entry.surface] = entry.offFlags;
+		}
+	}
+	const int root = ( ghlInfo.mSurfaceRoot >= 0 && ghlInfo.mSurfaceRoot < numSurfaces ) ? ghlInfo.mSurfaceRoot : 0;
+	std::vector<std::pair<int, int>> stack = { { root, 0 } };
+	// Depth-first in child order; the order doesn't matter for a set.
+	while ( !stack.empty() )
+	{
+		const int surf = stack.back().first;
+		const int depth = stack.back().second;
+		stack.pop_back();
+		if ( surf < 0 || surf >= numSurfaces || depth > 256 )
+		{
+			continue;
+		}
+		const unsigned int offFlags = overrides[surf] >= 0 ? (unsigned int)overrides[surf] : model.surfaceFlags[surf];
+		if ( !offFlags )
+		{
+			visible[surf] = 1;
+		}
+		if ( offFlags & G2SURFACEFLAG_NODESCENDANTS )
+		{
+			continue;
+		}
+		if ( (size_t)surf < model.surfaceChildren.size() )
+		{
+			for ( int child : model.surfaceChildren[surf] )
+			{
+				stack.push_back( { child, depth + 1 } );
+			}
+		}
+	}
+}
+
 // The scene viewport (RE_RenderScene sets it, tr_world.cpp), so a model
 // entity's depth range can be narrowed the way rd-vanilla's
 // RB_RenderDrawSurfList does with glDepthRange: RF_DEPTHHACK draws in
@@ -5695,6 +5817,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 	// visually obvious in any one screenshot (e.g. the player's own weapon
 	// viewmodel isn't drawn every frame of every scene).
 	static int s_debugEntityLogsRemaining = 3;
+	std::vector<char> visibleSurfaces;
 	int drawnEntityCount = 0, drawnSubModelCount = 0, drawnStaticModelCount = 0;
 	int rtModelCount = 0;
 
@@ -5954,9 +6077,11 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			vkCmdBindVertexBuffers( cmd, 0, 1, &model.vertexBuffer, &vertexOffset );
 			vkCmdBindIndexBuffer( cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
 
+			VK_GetGhoul2VisibleSurfaces( model, g2Instance, visibleSurfaces );
 			for ( const GhoulSurfaceDraw &surface : model.surfaces )
 			{
-				// This instance's own runtime on/off override (if any),
+				// Visibility: VK_GetGhoul2VisibleSurfaces. Older note: this
+				// instance's own runtime on/off override (if any),
 				// checked against the baked-at-load-time decision this
 				// draw call already represents (a surface skipped via
 				// mdxmSurfHierarchy_t's own default G2SURFACEFLAG_OFF -
@@ -5965,16 +6090,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				// regardless of mSlist). See G2API_SetSurfaceOnOff's own
 				// comment (tr_init.cpp) for what populates mSlist and why
 				// NODESCENDANTS' recursive hide isn't applied here either.
-				bool overriddenOff = false;
-				for ( const surfaceInfo_t &entry : g2Instance.mSlist )
-				{
-					if ( entry.surface == surface.surfIndex )
-					{
-						overriddenOff = ( entry.offFlags & G2SURFACEFLAG_OFF ) != 0;
-						break;
-					}
-				}
-				if ( overriddenOff )
+				if ( surface.surfIndex < 0 || (size_t)surface.surfIndex >= visibleSurfaces.size() || !visibleSurfaces[surface.surfIndex] )
 				{
 					continue;
 				}

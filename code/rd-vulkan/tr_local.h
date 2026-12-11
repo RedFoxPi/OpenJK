@@ -834,6 +834,8 @@ bool VK_StopGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex );
 // Clears all animation tracks and angle overrides on one instance - see
 // G2API_SetAnimIndex (tr_init.cpp) for why.
 void VK_ClearGhoul2BoneState( const CGhoul2Info *ghlInfo );
+void VK_CopyGhoul2BoneState( const CGhoul2Info *from, const CGhoul2Info *to );
+const char *VK_GetGhoul2SurfaceName( const char *fileName, int surfNumber );
 // Real G2API_SetBoneAngles/SetBoneAnglesIndex (tr_init.cpp) - see this
 // function's own comment (tr_model.cpp) for the real G2_Generate_Matrix
 // formula it ports, and why only the BONE_ANGLES_POSTMULT flag is
