@@ -1394,13 +1394,67 @@ int VK_FindGhoul2SurfaceIndex( int modelCacheIndex, const char *surfaceName, uns
 	return -1;
 }
 
-bool VK_GetGhoul2AttachBase( const CGhoul2Info_v &ghoul2, int subModelIdx, int currentTime, mdxaBone_t *out, int depth )
+static bool VK_GetGhoul2RootBase( const CGhoul2Info_v &ghoul2, int subModelIdx, int currentTime, mdxaBone_t *out, int depth, bool useNewOrigin );
+
+// rd-vanilla's RootMatrix (tr_ghoul2.cpp): when a sub-model has
+// G2API_SetNewOrigin's GHOUL2_NEWORIGIN flag, every unattached sub-model of
+// the instance is seeded with the usual root rotation translated by minus
+// that bolt's position (taken from the skeleton built without the new
+// origin), so the model's origin sits at the bolt - a severed limb turns
+// around its joint (G_Dismember). The first such sub-model wins.
+static bool VK_GetGhoul2NewOriginRoot( const CGhoul2Info_v &ghoul2, int currentTime, mdxaBone_t *out, int depth )
 {
-	// rd-vanilla never attaches sub-model 0 (the body); the depth cap only
-	// guards against a malformed attachment cycle.
-	if ( subModelIdx <= 0 || subModelIdx >= ghoul2.size() || ghoul2[subModelIdx].mModelBoltLink == -1 || depth > 4 )
+	for ( int i = 0; i < ghoul2.size(); i++ )
+	{
+		const CGhoul2Info &g = ghoul2[i];
+		if ( g.mModelindex == -1 || !g.mFileName[0] || !( g.mFlags & GHOUL2_NEWORIGIN ) )
+		{
+			continue;
+		}
+		if ( g.mNewOrigin < 0 || (size_t)g.mNewOrigin >= g.mBltlist.size() )
+		{
+			return false;
+		}
+		mdxaBone_t base;
+		const bool hasBase = VK_GetGhoul2RootBase( ghoul2, i, currentTime, &base, depth + 1, false );
+		const boltInfo_t &boltInfo = g.mBltlist[g.mNewOrigin];
+		mdxaBone_t bolt;
+		bool ok = false;
+		if ( boltInfo.boneNumber >= 0 )
+		{
+			ok = VK_GetGhoul2BoneCurrentPoseMat( (int)g.mModel, &g, boltInfo.boneNumber, currentTime, &bolt, hasBase ? &base : nullptr );
+		}
+		else if ( boltInfo.surfaceNumber >= 0 )
+		{
+			ok = VK_GetGhoul2SurfaceBoltMatrix( (int)g.mModel, boltInfo.surfaceNumber, &g, currentTime, &bolt, hasBase ? &base : nullptr );
+		}
+		if ( !ok )
+		{
+			return false;
+		}
+		// tempMatrix (identity rotation, -bolt translation) times
+		// rd-vanilla's fixed root rotation.
+		static const mdxaBone_t rootRotation = { { { 0.0f, -1.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f, 0.0f } } };
+		*out = rootRotation;
+		out->matrix[0][3] = -bolt.matrix[0][3];
+		out->matrix[1][3] = -bolt.matrix[1][3];
+		out->matrix[2][3] = -bolt.matrix[2][3];
+		return true;
+	}
+	return false;
+}
+
+static bool VK_GetGhoul2RootBase( const CGhoul2Info_v &ghoul2, int subModelIdx, int currentTime, mdxaBone_t *out, int depth, bool useNewOrigin )
+{
+	// The depth cap only guards against a malformed attachment cycle.
+	if ( subModelIdx < 0 || subModelIdx >= ghoul2.size() || depth > 4 )
 	{
 		return false;
+	}
+	// rd-vanilla never attaches sub-model 0 (the body).
+	if ( subModelIdx == 0 || ghoul2[subModelIdx].mModelBoltLink == -1 )
+	{
+		return useNewOrigin && VK_GetGhoul2NewOriginRoot( ghoul2, currentTime, out, depth );
 	}
 	const int link = ghoul2[subModelIdx].mModelBoltLink;
 	const int boltMod = ( link >> kG2ModelShift ) & kG2ModelAnd;
@@ -1415,7 +1469,7 @@ bool VK_GetGhoul2AttachBase( const CGhoul2Info_v &ghoul2, int subModelIdx, int c
 		return false;
 	}
 	mdxaBone_t parentBase;
-	const bool hasParentBase = VK_GetGhoul2AttachBase( ghoul2, boltMod, currentTime, &parentBase, depth + 1 );
+	const bool hasParentBase = VK_GetGhoul2RootBase( ghoul2, boltMod, currentTime, &parentBase, depth + 1, useNewOrigin );
 	const boltInfo_t &bolt = toInstance.mBltlist[boltNum];
 	if ( bolt.boneNumber >= 0 )
 	{
@@ -1428,6 +1482,11 @@ bool VK_GetGhoul2AttachBase( const CGhoul2Info_v &ghoul2, int subModelIdx, int c
 			hasParentBase ? &parentBase : nullptr );
 	}
 	return false;
+}
+
+bool VK_GetGhoul2AttachBase( const CGhoul2Info_v &ghoul2, int subModelIdx, int currentTime, mdxaBone_t *out, int depth )
+{
+	return VK_GetGhoul2RootBase( ghoul2, subModelIdx, currentTime, out, depth, true );
 }
 
 // rd-vanilla's G2_IsSurfaceRendered (G2_surfaces.cpp): the surface's flags
@@ -1503,6 +1562,8 @@ int VK_GetGhoul2SurfaceRenderStatus( int modelCacheIndex, const surfaceInfo_v &s
 struct VulkanStaticModel
 {
 	std::vector<GhoulSurfaceDraw> surfaces;
+	// md3Frame_t::bounds per frame: mins then maxs.
+	std::vector<std::array<float, 6>> frameBounds;
 	VkBuffer vertexBuffer = VK_NULL_HANDLE;
 	VkDeviceMemory vertexBufferMemory = VK_NULL_HANDLE;
 	VkBuffer indexBuffer = VK_NULL_HANDLE;
@@ -1644,6 +1705,17 @@ int VK_LoadMD3Model( const char *fileName )
 		VectorCopy( frame0->bounds[0], mdlMins );
 		VectorCopy( frame0->bounds[1], mdlMaxs );
 	}
+	// Every frame's bounds, for RE_GetModelBounds.
+	std::vector<std::array<float, 6>> frameBounds( hdr->numFrames > 0 ? hdr->numFrames : 0 );
+	for ( size_t f = 0; f < frameBounds.size(); f++ )
+	{
+		const md3Frame_t *frame = (const md3Frame_t *)( base + hdr->ofsFrames ) + f;
+		for ( int k = 0; k < 3; k++ )
+		{
+			frameBounds[f][k] = frame->bounds[0][k];
+			frameBounds[f][3 + k] = frame->bounds[1][k];
+		}
+	}
 
 	ri.FS_FreeFile( buffer );
 
@@ -1657,6 +1729,7 @@ int VK_LoadMD3Model( const char *fileName )
 	model.surfaces = std::move( drawSurfaces );
 	VectorCopy( mdlMins, model.mins );
 	VectorCopy( mdlMaxs, model.maxs );
+	model.frameBounds = std::move( frameBounds );
 	VK_UploadDeviceLocalBuffer( cpuVerts.data(), cpuVerts.size() * sizeof( WorldVertex ),
 		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &model.vertexBuffer, &model.vertexBufferMemory );
 	VK_UploadDeviceLocalBuffer( cpuIndexes.data(), cpuIndexes.size() * sizeof( uint32_t ),
@@ -1690,6 +1763,34 @@ int VK_LoadMD3Model( const char *fileName )
 // this - e.g. vjun1's raven_cockpit.md3 (see VulkanStaticModel's own
 // comment for that model's story) - previously always zero regardless of
 // the model's real size.
+// rd-vanilla's RE_GetModelBounds (tr_mesh.cpp): refEnt->frame's bounds of
+// an .md3. Nothing in the SP engine calls it; vanilla has no range check
+// (it reads past the frame array), here an unknown handle or frame gives
+// zero bounds.
+bool VK_ModelFrameBounds( qhandle_t handle, int frame, float mins[3], float maxs[3] )
+{
+	if ( handle < VK_STATIC_MODEL_HANDLE_BASE )
+	{
+		return false;
+	}
+	const int index = handle - VK_STATIC_MODEL_HANDLE_BASE;
+	if ( index <= 0 || (size_t)index >= s_staticModels.size() )
+	{
+		return false;
+	}
+	const VulkanStaticModel &model = s_staticModels[index];
+	if ( frame < 0 || (size_t)frame >= model.frameBounds.size() )
+	{
+		return false;
+	}
+	for ( int k = 0; k < 3; k++ )
+	{
+		mins[k] = model.frameBounds[frame][k];
+		maxs[k] = model.frameBounds[frame][3 + k];
+	}
+	return true;
+}
+
 bool VK_ModelBounds( qhandle_t handle, float mins[3], float maxs[3] )
 {
 	if ( handle < VK_STATIC_MODEL_HANDLE_BASE )

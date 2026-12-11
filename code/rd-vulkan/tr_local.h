@@ -645,6 +645,8 @@ int VK_LoadMD3Model( const char *fileName );
 // other handle correctly still gets zero. Returns false (mins/maxs
 // untouched) for any handle this doesn't recognize.
 bool VK_ModelBounds( qhandle_t handle, float mins[3], float maxs[3] );
+// One frame's md3Frame_t::bounds of a static .md3 handle (RE_GetModelBounds).
+bool VK_ModelFrameBounds( qhandle_t handle, int frame, float mins[3], float maxs[3] );
 // RE_RegisterModel's generic qhandle_t space previously meant nothing (every
 // call returned the same fake "1", see RE_RegisterModel's own comment) - now
 // that a real .md3 model cache index is sometimes returned instead, it needs
@@ -730,10 +732,12 @@ bool VK_GetGhoul2SurfaceBoltMatrix( int modelCacheIndex, int surfIndex, const CG
 	const mdxaBone_t *attachBase = nullptr );
 // The pose seed of sub-model subModelIdx of an instance when it is attached
 // to a sibling (G2API_AttachG2Model's mModelBoltLink): that sibling's current
-// bolt matrix (itself following its own attachment). False for the root
-// sub-model, an unattached one, or an unresolvable bolt. Used by both the
-// draw path and G2API_GetBoltMatrix, so a bolt on an attached model (a held
-// saber's *blade1) is where the model is drawn.
+// bolt matrix (itself following its own attachment). For the root or an
+// unattached sub-model: the root seed moved by G2API_SetNewOrigin when the
+// instance has one, else false (use the fixed root rotation). Also false for
+// an unresolvable bolt. Used by the draw path, G2API_GetBoltMatrix and
+// collision, so a bolt on an attached model (a held saber's *blade1) is
+// where the model is drawn.
 bool VK_GetGhoul2AttachBase( const CGhoul2Info_v &ghoul2, int subModelIdx, int currentTime, mdxaBone_t *out, int depth = 0 );
 // CGhoul2Info::mModelBoltLink's bit-packing (model-to-model attachment,
 // G2API_AttachG2Model/G2API_DetachG2Model in tr_init.cpp, consumed at draw

@@ -5793,6 +5793,36 @@ query at the same server time in both renderers, within 0.2 units, and no
 hit in either. All 14 reference scenes still match their references (12
 pixel-identical), so none of them depends on these paths.
 
+## `G2API_SetNewOrigin`, model flags and `RE_GetModelBounds`
+
+The remaining two stubs from open point 8's earlier list, plus two neighbours:
+
+- **`G2API_SetNewOrigin`** returned false and did nothing. Vanilla stores
+  the bolt and sets `GHOUL2_NEWORIGIN`; its `RootMatrix` then seeds every
+  unattached sub-model with the usual root rotation translated by minus
+  that bolt's position (read from the skeleton built without the new
+  origin), so the model's origin sits at the bolt. The only SP caller is
+  `G_Dismember`: a severed limb turns around its joint instead of the
+  character's feet, and the game places the limb at the joint's world
+  position. Now `VK_GetGhoul2NewOriginRoot` (tr_model.cpp), applied through
+  the same root helper as model attachment, so drawing, bolts and collision
+  all use it, as in vanilla.
+- **`G2API_SetGhoul2ModelFlags`/`GetGhoul2ModelFlags`** were stubs. Now
+  vanilla's: the setter keeps `GHOUL2_NEWORIGIN`, the getter hides it. No
+  SP game code calls them, but `GHOUL2_NOCOLLIDE` (honoured by collision)
+  is set this way.
+- **`RE_GetModelBounds`** returned zero bounds. Now an `.md3`'s
+  `refEnt->frame` bounds, as vanilla's `RE_GetModelBounds` (which has no
+  frame range check; an unknown handle or frame gives zero here). Nothing in
+  the SP engine calls it either.
+
+**Verified** with the same kind of temporary harness in both renderers
+(removed again): three item `.md3`s give identical bounds; the flags round
+trip identically; a stormtrooper with `SetNewOrigin` on `rhumerus` puts
+that bone exactly at the entity origin in both, the other bolts agree
+within 0.007 units, and a 3600-ray collision grid hits the same rays and
+triangles. All 14 reference scenes still match their references.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -5935,17 +5965,22 @@ been done since, see their sections above):
    different places; the `sp_t2_rancor_canyon` view matches vanilla. Worth a
    closer look at sprite distance fading.
 
-8. **Renderer stubs that change the game.** Four are fixed (see
-   "Explosion edge: renderer stubs that changed the game" and "Ghoul2
-   collision"), but with captures deterministic, vanilla and Vulkan still
-   diverge in some maps for game reasons, not rendering: t2_rancor's
+8. **Renderer stubs that change the game.** Six are fixed (see
+   "Explosion edge: renderer stubs that changed the game", "Ghoul2
+   collision" and "`G2API_SetNewOrigin`, model flags and
+   `RE_GetModelBounds`"), and none of those fixes changed the scenes where
+   vanilla and Vulkan still part with captures deterministic: t2_rancor's
    player/camera position, academy1's NPC positions, t2_rancor canyon's
-   foliage (mean frame difference 5-10 there, 1.2-2.5 in the other
-   scenes). Collision is not the cause: none of those scenes makes a trace
-   that reaches a Ghoul2 model. Remaining stubs the game calls:
-   `RE_GetModelBounds` (zero bounds), `G2API_SetNewOrigin`. The
-   draw-sequence comparison used for the explosion (log `Q_flrand`/
-   `Q_irand` callers in both renderers, diff) finds the first point.
+   foliage (mean frame difference 5-10 there, 1.2-2.5 elsewhere). Ghoul2
+   functions SP game code calls that are still empty:
+   `G2API_RemoveGhoul2Model` (returns false, model stays - called when
+   sabers and weapons change, g_client.cpp, wp_saber.cpp, cg_ents.cpp),
+   `G2API_CopyGhoul2Instance` and `G2API_SetRootSurface` (dismemberment),
+   `G2API_SetRagDoll` (deaths, g_main.cpp), `G2API_SetBoneIKState`/
+   `G2API_IKMove` (bg_pangles.cpp), `G2API_RemoveBolt`/`RemoveSurface`
+   (g_utils.cpp), `G2API_SetLodBias` (wp_saber.cpp). The draw-sequence
+   comparison used for the explosion (log `Q_flrand`/`Q_irand` callers in
+   both renderers, diff) finds the first point where the games part.
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does

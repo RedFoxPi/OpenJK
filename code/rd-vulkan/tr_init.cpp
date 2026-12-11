@@ -2007,7 +2007,14 @@ void RE_GetBModelVerts( int bmodelIndex, vec3_t *vec, vec3_t normal ) { (void)bm
 // and tr_local.h's declarations for the full picture (a scoped port of
 // rd-vanilla's real tr_WorldEffects.cpp).
 void R_WorldEffectCommand( const char *command ) { VK_WorldEffectCommand( command ); }
-void RE_GetModelBounds( refEntity_t *refEnt, vec3_t bounds1, vec3_t bounds2 ) { (void)refEnt; VectorClear( bounds1 ); VectorClear( bounds2 ); }
+void RE_GetModelBounds( refEntity_t *refEnt, vec3_t bounds1, vec3_t bounds2 )
+{
+	if ( !refEnt || !VK_ModelFrameBounds( refEnt->hModel, refEnt->frame, bounds1, bounds2 ) )
+	{
+		VectorClear( bounds1 );
+		VectorClear( bounds2 );
+	}
+}
 // Real rd-vanilla's RE_SVModelInit resets tr.numModels - the shared handle
 // space G_ParseAnimFileSet's cineGLAIndex == normalGLAIndex+1 check relies
 // on - and SV_SpawnServer calls it once per level, after the previous level
@@ -2437,7 +2444,9 @@ qboolean G2API_GetBoltMatrix( CGhoul2Info_v &ghoul2, const int modelIndex, const
 	VK_Multiply3x4Matrix( matrix, &worldMatrix, &bolt );
 	return ok ? qtrue : qfalse;
 }
-int G2API_GetGhoul2ModelFlags( CGhoul2Info *ghlInfo ) { (void)ghlInfo; return 0; }
+// rd-vanilla's: GHOUL2_NEWORIGIN is internal, hidden from the caller and
+// kept by SetGhoul2ModelFlags.
+int G2API_GetGhoul2ModelFlags( CGhoul2Info *ghlInfo ) { return ghlInfo && ghlInfo->mFileName[0] ? ( ghlInfo->mFlags & ~GHOUL2_NEWORIGIN ) : 0; }
 // Real implementation now (VK_GetGhoul2GLAName, tr_model.cpp) - this used to
 // be a stub hardcoded to always report "models/players/_humanoid/_humanoid"
 // (with a stray ".glm" that wasn't even in the real *.gla naming convention)
@@ -2751,10 +2760,34 @@ qboolean G2API_SetBoneAnglesIndex( CGhoul2Info *ghlInfo, const int index, const 
 qboolean G2API_SetBoneAnglesMatrix( CGhoul2Info *ghlInfo, const char *boneName, const mdxaBone_t &matrix, const int flags, qhandle_t *modelList, int blendTime, int t ) { (void)ghlInfo; (void)boneName; (void)matrix; (void)flags; (void)modelList; (void)blendTime; (void)t; return qfalse; }
 qboolean G2API_SetBoneAnglesMatrixIndex( CGhoul2Info *ghlInfo, const int index, const mdxaBone_t &matrix, const int flags, qhandle_t *modelList, int blendTime, int t ) { (void)ghlInfo; (void)index; (void)matrix; (void)flags; (void)modelList; (void)blendTime; (void)t; return qfalse; }
 qboolean G2API_SetBoneIKState( CGhoul2Info_v &ghoul2, int t, const char *boneName, int ikState, sharedSetBoneIKStateParams_t *params ) { (void)ghoul2; (void)t; (void)boneName; (void)ikState; (void)params; return qfalse; }
-qboolean G2API_SetGhoul2ModelFlags( CGhoul2Info *ghlInfo, const int flags ) { (void)ghlInfo; (void)flags; return qfalse; }
+qboolean G2API_SetGhoul2ModelFlags( CGhoul2Info *ghlInfo, const int flags )
+{
+	if ( !ghlInfo || !ghlInfo->mFileName[0] )
+	{
+		return qfalse;
+	}
+	ghlInfo->mFlags &= GHOUL2_NEWORIGIN;
+	ghlInfo->mFlags |= flags;
+	return qtrue;
+}
 void G2API_SetGhoul2ModelIndexes( CGhoul2Info_v &ghoul2, qhandle_t *modelList, qhandle_t *skinList ) { (void)ghoul2; (void)modelList; (void)skinList; }
 qboolean G2API_SetLodBias( CGhoul2Info *ghlInfo, int lodBias ) { (void)ghlInfo; (void)lodBias; return qfalse; }
-qboolean G2API_SetNewOrigin( CGhoul2Info *ghlInfo, const int boltIndex ) { (void)ghlInfo; (void)boltIndex; return qfalse; }
+// rd-vanilla's G2API_SetNewOrigin: the instance's root moves to this bolt
+// (see VK_GetGhoul2NewOriginRoot, tr_model.cpp). G_Dismember uses it so a
+// severed limb's origin is its joint.
+qboolean G2API_SetNewOrigin( CGhoul2Info *ghlInfo, const int boltIndex )
+{
+	if ( !ghlInfo || !ghlInfo->mFileName[0] )
+	{
+		return qfalse;
+	}
+	if ( boltIndex >= 0 && boltIndex < (int)ghlInfo->mBltlist.size() )
+	{
+		ghlInfo->mNewOrigin = boltIndex;
+		ghlInfo->mFlags |= GHOUL2_NEWORIGIN;
+	}
+	return qtrue;
+}
 void G2API_SetRagDoll( CGhoul2Info_v &ghoul2, CRagDollParams *parms ) { (void)ghoul2; (void)parms; }
 qboolean G2API_SetRootSurface( CGhoul2Info_v &ghlInfo, const int modelIndex, const char *surfaceName ) { (void)ghlInfo; (void)modelIndex; (void)surfaceName; return qfalse; }
 qboolean G2API_SetShader( CGhoul2Info *ghlInfo, qhandle_t customShader ) { (void)ghlInfo; (void)customShader; return qfalse; }
