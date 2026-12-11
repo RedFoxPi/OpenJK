@@ -64,6 +64,8 @@ If you have the Mac App Store Version of Jedi Academy, follow these steps to get
 
 * [Compilation guide](https://github.com/JACoders/OpenJK/wiki/Compilation-guide)
 * [Debugging guide](https://github.com/JACoders/OpenJK/wiki/Debugging)
+* Vulkan renderer (SP, work in progress, off by default): see "Building and
+  running" in [code/rd-vulkan/README.md](code/rd-vulkan/README.md)
 
 
 ### Contributing to OpenJK

@@ -47,6 +47,7 @@ option(BuildMPUI "Whether to create projects for the MP UI code (uix86.dll)" ON)
 option(BuildSPEngine "Whether to create projects for the SP engine (openjk_sp.exe)" ON)
 option(BuildSPGame "Whether to create projects for the SP gamecode (jagamex86.dll)" ON)
 option(BuildSPRdVanilla "Whether to create projects for the SP default renderer (rdsp-vanilla_x86.dll)" ON)
+option(BuildSPRdVulkan "Whether to create projects for the SP Vulkan renderer (rd-vulkan_x86.dll) - EARLY WORK IN PROGRESS, see code/rd-vulkan/README.md" OFF)
 
 option(BuildJK2SPEngine "Whether to create projects for the jk2 SP engine (openjo_sp.exe)" OFF)
 option(BuildJK2SPGame "Whether to create projects for the jk2 sp gamecode mod (jk2gamex86.dll)" OFF)
@@ -153,6 +154,7 @@ endif()
 set(SPEngine "openjk_sp.${Architecture}")
 set(SPGame "jagame${Architecture}")
 set(SPRDVanillaRenderer "rdsp-vanilla_${Architecture}")
+set(SPRDVulkanRenderer "rd-vulkan_${Architecture}")
 set(MPEngine "openjk.${Architecture}")
 set(MPVanillaRenderer "rd-vanilla_${Architecture}")
 set(MPDed "openjkded.${Architecture}")
@@ -387,6 +389,13 @@ if(BuildJK2SPGame)
 endif()
 
 add_subdirectory(${MPDir})
+
+# Real CMake targets for the headless render-regression capture/diff harness
+# (tests/render-regression/README.md) - independent of BuildTests/Boost
+# below, and must come after ${SPDir} above since it looks up the SP
+# engine/renderer/gamecode targets that subdirectory defines. See that
+# subdirectory's own CMakeLists.txt for what this adds and why.
+add_subdirectory("tests/render-regression")
 
 if(BuildSymbolServer)
 	add_subdirectory("tools/WinSymbol")
