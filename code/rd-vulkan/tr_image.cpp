@@ -43,7 +43,7 @@ static void VK_TransitionImageLayout( VkCommandBuffer cmd, VkImage image, VkImag
 	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.image = image;
-	barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1 };
 
 	VkPipelineStageFlags srcStage, dstStage;
 
@@ -79,9 +79,68 @@ static void VK_TransitionImageLayout( VkCommandBuffer cmd, VkImage image, VkImag
 	vkCmdPipelineBarrier( cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier );
 }
 
-void VK_UploadImage( image_t *img, const byte *pixels, int width, int height )
+// rd-vanilla's R_MipMap with r_simpleMipMaps 1 (tr_image.cpp): the next
+// level by averaging 2x2 blocks (truncating), a 1-pixel-high or -wide level
+// by averaging pairs. Odd sizes drop the last row/column, as there.
+static void VK_MipMapLevel( const byte *in, int width, int height, std::vector<byte> &out )
 {
+	const int row = width * 4;
+	const int outW = width >> 1;
+	const int outH = height >> 1;
+	if ( outW == 0 || outH == 0 )
+	{
+		const int count = outW + outH;	// the larger
+		out.resize( (size_t)count * 4 );
+		for ( int i = 0; i < count; i++ )
+		{
+			for ( int c = 0; c < 4; c++ )
+			{
+				out[i * 4 + c] = (byte)( ( in[i * 8 + c] + in[i * 8 + 4 + c] ) >> 1 );
+			}
+		}
+		return;
+	}
+	out.resize( (size_t)outW * outH * 4 );
+	for ( int y = 0; y < outH; y++ )
+	{
+		const byte *src = in + (size_t)y * 2 * row;
+		for ( int x = 0; x < outW; x++, src += 8 )
+		{
+			for ( int c = 0; c < 4; c++ )
+			{
+				out[( (size_t)y * outW + x ) * 4 + c] = (byte)( ( src[c] + src[4 + c] + src[row + c] + src[row + 4 + c] ) >> 2 );
+			}
+		}
+	}
+}
+
+// mipmap: the full chain down to 1x1, like rd-vanilla's Upload32 for an
+// image registered with mipmapping (world, model and effect textures;
+// not 2D pics, fonts, lightmaps or a `nomipmaps` shader's maps). Without
+// it, distant and grazing textures aliased: t2_rancor's tunnel walls
+// showed grainy, high-contrast rust where vanilla shows smooth metal.
+void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bool mipmap )
+{
+	struct MipLevel { int width, height; VkDeviceSize offset; };
+	std::vector<MipLevel> levels = { { width, height, 0 } };
+	std::vector<std::vector<byte>> chain;
 	VkDeviceSize imageSize = (VkDeviceSize)width * height * 4;
+	if ( mipmap )
+	{
+		const byte *prev = pixels;
+		int w = width, h = height;
+		while ( w > 1 || h > 1 )
+		{
+			chain.emplace_back();
+			VK_MipMapLevel( prev, w, h, chain.back() );
+			w >>= 1; h >>= 1;
+			if ( w < 1 ) w = 1;
+			if ( h < 1 ) h = 1;
+			levels.push_back( { w, h, imageSize } );
+			imageSize += (VkDeviceSize)w * h * 4;
+			prev = chain.back().data();
+		}
+	}
 
 	VkBuffer staging;
 	VkDeviceMemory stagingMemory;
@@ -91,13 +150,17 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height )
 
 	void *mapped;
 	vkMapMemory( vk.device, stagingMemory, 0, imageSize, 0, &mapped );
-	memcpy( mapped, pixels, (size_t)imageSize );
+	memcpy( mapped, pixels, (size_t)width * height * 4 );
+	for ( size_t i = 0; i < chain.size(); i++ )
+	{
+		memcpy( (byte *)mapped + levels[i + 1].offset, chain[i].data(), chain[i].size() );
+	}
 	vkUnmapMemory( vk.device, stagingMemory );
 
 	VkImageCreateInfo imgInfo = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 	imgInfo.imageType = VK_IMAGE_TYPE_2D;
 	imgInfo.extent = { (uint32_t)width, (uint32_t)height, 1 };
-	imgInfo.mipLevels = 1;
+	imgInfo.mipLevels = (uint32_t)levels.size();
 	imgInfo.arrayLayers = 1;
 	imgInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
 	imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -136,10 +199,15 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height )
 	VkCommandBuffer cmd = VK_BeginOneShotCommands();
 	VK_TransitionImageLayout( cmd, img->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL );
 
-	VkBufferImageCopy region = {};
-	region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-	region.imageExtent = { (uint32_t)width, (uint32_t)height, 1 };
-	vkCmdCopyBufferToImage( cmd, staging, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region );
+	std::vector<VkBufferImageCopy> regions( levels.size() );
+	for ( size_t i = 0; i < levels.size(); i++ )
+	{
+		regions[i] = {};
+		regions[i].bufferOffset = levels[i].offset;
+		regions[i].imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)i, 0, 1 };
+		regions[i].imageExtent = { (uint32_t)levels[i].width, (uint32_t)levels[i].height, 1 };
+	}
+	vkCmdCopyBufferToImage( cmd, staging, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)regions.size(), regions.data() );
 
 	VK_TransitionImageLayout( cmd, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL );
 	VK_EndOneShotCommands( cmd );
@@ -151,8 +219,9 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height )
 	viewInfo.image = img->image;
 	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
-	viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)levels.size(), 0, 1 };
 	vkCreateImageView( vk.device, &viewInfo, nullptr, &img->view );
+	img->mipLevels = (uint32_t)levels.size();
 
 	VkDescriptorSetAllocateInfo dsAlloc = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	dsAlloc.descriptorPool = vk.uiDescriptorPool;
@@ -163,7 +232,7 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height )
 	VkDescriptorImageInfo imgDescInfo = {};
 	imgDescInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	imgDescInfo.imageView = img->view;
-	imgDescInfo.sampler = vk.uiSampler;
+	imgDescInfo.sampler = levels.size() > 1 ? vk.uiSamplerMip : vk.uiSampler;
 
 	VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
 	write.dstSet = img->descriptorSet;
@@ -186,7 +255,10 @@ image_t *VK_CreateSolidImage( const char *name, byte r, byte g, byte b, byte a )
 	return img;
 }
 
-image_t *VK_FindImage( const char *name )
+// allowMipmap false: a 2D registration (RE_RegisterShaderNoMip) - no
+// mipmaps, like rd-vanilla's. A `nomipmaps` shader's images never get
+// them either. The first registration of a name decides, as in vanilla.
+image_t *VK_FindImage( const char *name, bool allowMipmap )
 {
 	auto it = vk.imagesByName.find( name );
 	if ( it != vk.imagesByName.end() )
@@ -205,7 +277,7 @@ image_t *VK_FindImage( const char *name )
 	image_t *img = new image_t();
 	img->name = name;
 	img->blendMode = VK_GetShaderBlendMode( name );
-	VK_UploadImage( img, pic, width, height );
+	VK_UploadImage( img, pic, width, height, allowMipmap && !VK_IsNoMipImage( name ) );
 	R_Free( pic );
 
 	qhandle_t handle = (qhandle_t)vk.images.size();
@@ -435,7 +507,7 @@ void VK_ShutdownImages( void )
 	vk.imagesByName.clear();
 }
 
-qhandle_t RE_RegisterShaderNoMip( const char *name )
+static qhandle_t VK_RegisterShaderImage( const char *name, bool allowMipmap )
 {
 	if ( !name || !name[0] )
 	{
@@ -448,7 +520,7 @@ qhandle_t RE_RegisterShaderNoMip( const char *name )
 	}
 	if ( const char *stageMap = VK_SingleStageShaderMap( name ) )
 	{
-		if ( image_t *stageImage = VK_FindImage( stageMap ) )
+		if ( image_t *stageImage = VK_FindImage( stageMap, allowMipmap ) )
 		{
 			// Shares the stage image's GPU objects; blends like the shader.
 			image_t *alias = new image_t( *stageImage );
@@ -461,7 +533,7 @@ qhandle_t RE_RegisterShaderNoMip( const char *name )
 			return h;
 		}
 	}
-	image_t *img = VK_FindImage( name );
+	image_t *img = VK_FindImage( name, allowMipmap );
 	if ( !img )
 	{
 		// A shader whose first drawable stage is a `videoMap` (the main
@@ -515,7 +587,14 @@ qhandle_t RE_RegisterShaderNoMip( const char *name )
 	return vk.imagesByName[img->name];
 }
 
+// rd-vanilla registers 2D pics and fonts without mipmaps and everything
+// else (effects, models, world) with them; the handles are the same kind.
+qhandle_t RE_RegisterShaderNoMip( const char *name )
+{
+	return VK_RegisterShaderImage( name, false );
+}
+
 qhandle_t RE_RegisterShader( const char *name )
 {
-	return RE_RegisterShaderNoMip( name );
+	return VK_RegisterShaderImage( name, true );
 }

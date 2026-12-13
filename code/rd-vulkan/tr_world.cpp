@@ -20,7 +20,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 // Static world geometry - the first slice of 3D rendering in this renderer.
 // Loads a .bsp's opaque surfaces, including tessellated curved patches (see
-// VK_TessellatePatchQuad) - diffuse texture * baked lightmap (see
+// VK_SubdividePatchToGrid) - diffuse texture * baked lightmap (see
 // VK_LoadLightmaps) - and draws them frustum-culled, with a real camera. See
 // README.md for exactly what that does and does not cover: no dynamic
 // lights, no BSP visibility culling, first-.shader-stage texturing only
@@ -686,10 +686,18 @@ VkDescriptorSet VK_BuildWorldDescriptorSet( VkDescriptorPool pool, image_t *diff
 	// slot always stays REPEAT (real vanilla never clamps `$lightmap`, and
 	// lightmap UVs are baked within 0..1 anyway so it wouldn't matter if it
 	// did).
-	imageInfos[0].sampler = diffuseClamp ? vk.worldSamplerClamp : vk.worldSampler;
+	// Trilinear+anisotropic only for a mipmapped image, like rd-vanilla.
+	if ( diffuse->mipLevels > 1 )
+	{
+		imageInfos[0].sampler = diffuseClamp ? vk.worldSamplerClamp : vk.worldSampler;
+	}
+	else
+	{
+		imageInfos[0].sampler = diffuseClamp ? vk.worldSamplerClampNoMip : vk.worldSamplerNoMip;
+	}
 	imageInfos[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	imageInfos[1].imageView = lightmap->view;
-	imageInfos[1].sampler = vk.worldSampler;
+	imageInfos[1].sampler = lightmap->mipLevels > 1 ? vk.worldSampler : vk.worldSamplerNoMip;
 
 	VkWriteDescriptorSet writes[2] = {};
 	writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
@@ -1130,106 +1138,363 @@ static float VK_ComputeRangedFogStart( int fogIndex, float opaqueDist )
 	return fStart;
 }
 
-// Fixed subdivision level for MST_PATCH tessellation (see VK_TessellatePatchQuad
-// below) - a deliberate first-pass simplification of rd-vanilla's real
-// R_SubdividePatchToGrid (tr_curve.cpp), which adaptively subdivides only as
-// much as a curve's actual curvature needs (checked against the r_subdivisions
-// cvar's error tolerance, in world units). This always subdivides every patch
-// to the same fixed 8x8-quad resolution regardless of size or flatness -
-// visually fine (a flat "curve" just tessellates into coplanar quads, wasted
-// but not wrong) at the cost of some avoidable triangle overdraw on large or
-// nearly-flat patches. Same "simplify the algorithm, keep the math faithful"
-// tradeoff as the flat (non-subdivided) skybox box elsewhere in this file.
-static const int PATCH_SUBDIVISIONS = 8;
+// ---------------------------------------------------------------------------
+// rd-vanilla's patch subdivision (tr_curve.cpp: R_SubdividePatchToGrid,
+// LerpDrawVert, PutPointsOnCurve, Transpose, InvertCtrl, MakeMeshNormals),
+// ported onto WorldVertex. Vanilla doesn't evaluate the biquadratic patch at
+// a fixed density: it inserts midpoint rows/columns only where a span bends
+// more than r_subdivisions (4 units) off its chord, drops rows/columns that
+// are collinear, and draws the resulting grid with everything - position,
+// texture and lightmap coordinates, vertex colour - interpolated linearly
+// between the rows it kept. A straight run of pipe keeps only its original
+// rows, so its lightmap is spread linearly along it. Evaluating the exact
+// Bezier instead slid the lightmap along t2_rancor's tunnel (unevenly spaced
+// control rows), drawing its light bands as offset rings.
+static const int VK_MAX_GRID_SIZE = 65;
+static const float VK_PATCH_SUBDIVISIONS = 4.0f;	// r_subdivisions default
 
-// Evaluates a single biquadratic Bezier "sub-patch" (3x3 control points) at a
-// fixed (PATCH_SUBDIVISIONS+1)^2 grid of parameter values and appends the
-// resulting vertices/triangles to cpuVerts/cpuIndexes, updating mins/maxs as
-// it goes. The math itself - not just the position, but interpolating a
-// vertex's UV and lightmap UV through the exact same weights - is the
-// standard biquadratic Bezier surface formula (tensor product of two
-// quadratic Bernstein bases), the same curve family rd-vanilla's recursive
-// midpoint-bisection (LerpDrawVert-based) subdivision in tr_curve.cpp
-// produces - quadratic Bezier subdivision is exact, not approximate, so a
-// closed-form basis-function evaluation at a fixed parameter grid traces
-// precisely the same surface, just sampled at fixed rather than adaptive
-// density. ctrl is indexed [row][col], matching R_SubdividePatchToGrid's own
-// ctrl[j][i] = points[j*width+i] convention (row = height axis, col = width
-// axis) - see this function's only caller for how a BSP patch's flat
-// patchWidth*patchHeight control array maps into a 3x3 ctrl for each
-// sub-patch.
-static void VK_TessellatePatchQuad( const WorldVertex ctrl[3][3], int level,
-	std::vector<WorldVertex> &cpuVerts, std::vector<uint32_t> &cpuIndexes,
-	float mins[3], float maxs[3] )
+struct PatchVert
 {
-	uint32_t vertBase = (uint32_t)cpuVerts.size();
-	int stride = level + 1;
+	float xyz[3];
+	float st[2];
+	float lm[2];
+	float normal[3];
+	byte color[4];
+};
 
-	for ( int row = 0; row <= level; row++ )
+static void VK_LerpPatchVert( const PatchVert &a, const PatchVert &b, PatchVert &out )
+{
+	for ( int k = 0; k < 3; k++ ) out.xyz[k] = 0.5f * ( a.xyz[k] + b.xyz[k] );
+	for ( int k = 0; k < 2; k++ ) out.st[k] = 0.5f * ( a.st[k] + b.st[k] );
+	for ( int k = 0; k < 3; k++ ) out.normal[k] = 0.5f * ( a.normal[k] + b.normal[k] );
+	for ( int k = 0; k < 2; k++ ) out.lm[k] = 0.5f * ( a.lm[k] + b.lm[k] );
+	for ( int k = 0; k < 4; k++ ) out.color[k] = (byte)( ( a.color[k] + b.color[k] ) >> 1 );
+}
+
+typedef PatchVert PatchGrid[VK_MAX_GRID_SIZE][VK_MAX_GRID_SIZE];
+
+static void VK_TransposePatch( int width, int height, PatchGrid &ctrl )
+{
+	if ( width > height )
 	{
-		float v = (float)row / (float)level;
-		float bv[3] = { ( 1 - v ) * ( 1 - v ), 2 * v * ( 1 - v ), v * v };
-		for ( int col = 0; col <= level; col++ )
+		for ( int i = 0; i < height; i++ )
 		{
-			float u = (float)col / (float)level;
-			float bu[3] = { ( 1 - u ) * ( 1 - u ), 2 * u * ( 1 - u ), u * u };
-
-			WorldVertex out = {};
-			for ( int i = 0; i < 3; i++ )
+			for ( int j = i + 1; j < width; j++ )
 			{
-				for ( int j = 0; j < 3; j++ )
+				if ( j < height )
 				{
-					float w = bv[i] * bu[j];
-					const WorldVertex &p = ctrl[i][j];
-					out.pos[0] += w * p.pos[0];
-					out.pos[1] += w * p.pos[1];
-					out.pos[2] += w * p.pos[2];
-					out.uv[0] += w * p.uv[0];
-					out.uv[1] += w * p.uv[1];
-					out.lightmapUV[0] += w * p.lightmapUV[0];
-					out.lightmapUV[1] += w * p.lightmapUV[1];
-					out.color[0] += w * p.color[0];
-					out.color[1] += w * p.color[1];
-					out.color[2] += w * p.color[2];
-					out.color[3] += w * p.color[3];
-					// No real confirmed patch surface uses tcGen environment
-					// on this renderer's test maps (all 28 real matches are
-					// planar wall/glass surfaces), but interpolating anyway
-					// costs nothing and keeps patches consistent with every
-					// other WorldVertex field here rather than silently
-					// leaving this one at zero.
-					out.normal[0] += w * p.normal[0];
-					out.normal[1] += w * p.normal[1];
-					out.normal[2] += w * p.normal[2];
+					PatchVert temp = ctrl[j][i];
+					ctrl[j][i] = ctrl[i][j];
+					ctrl[i][j] = temp;
+				}
+				else
+				{
+					ctrl[j][i] = ctrl[i][j];
 				}
 			}
-
-			for ( int k = 0; k < 3; k++ )
-			{
-				if ( out.pos[k] < mins[k] ) mins[k] = out.pos[k];
-				if ( out.pos[k] > maxs[k] ) maxs[k] = out.pos[k];
-			}
-			cpuVerts.push_back( out );
 		}
 	}
-
-	// Two triangles per quad cell of the tessellated grid. Winding is not
-	// verified against rd-vanilla's own convention - harmless since world
-	// geometry draws with VK_CULL_MODE_NONE (see VK_CreateWorldPipeline's
-	// "no culling" comment in tr_init.cpp), so both winding directions
-	// render regardless.
-	for ( int row = 0; row < level; row++ )
+	else
 	{
-		for ( int col = 0; col < level; col++ )
+		for ( int i = 0; i < width; i++ )
 		{
-			uint32_t i0 = vertBase + row * stride + col;
-			uint32_t i1 = vertBase + row * stride + col + 1;
-			uint32_t i2 = vertBase + ( row + 1 ) * stride + col;
-			uint32_t i3 = vertBase + ( row + 1 ) * stride + col + 1;
-			cpuIndexes.push_back( i0 ); cpuIndexes.push_back( i2 ); cpuIndexes.push_back( i1 );
-			cpuIndexes.push_back( i1 ); cpuIndexes.push_back( i2 ); cpuIndexes.push_back( i3 );
+			for ( int j = i + 1; j < height; j++ )
+			{
+				if ( j < width )
+				{
+					PatchVert temp = ctrl[i][j];
+					ctrl[i][j] = ctrl[j][i];
+					ctrl[j][i] = temp;
+				}
+				else
+				{
+					ctrl[i][j] = ctrl[j][i];
+				}
+			}
 		}
 	}
+}
+
+static void VK_InvertPatchCtrl( int width, int height, PatchGrid &ctrl )
+{
+	for ( int i = 0; i < height; i++ )
+	{
+		for ( int j = 0; j < width / 2; j++ )
+		{
+			PatchVert temp = ctrl[i][j];
+			ctrl[i][j] = ctrl[i][width - 1 - j];
+			ctrl[i][width - 1 - j] = temp;
+		}
+	}
+}
+
+static void VK_InvertPatchErrorTable( float errorTable[2][VK_MAX_GRID_SIZE], int width, int height )
+{
+	float copy[2][VK_MAX_GRID_SIZE];
+	memcpy( copy, errorTable, sizeof( copy ) );
+	for ( int i = 0; i < width; i++ )
+	{
+		errorTable[1][i] = copy[0][i];
+	}
+	for ( int i = 0; i < height; i++ )
+	{
+		errorTable[0][i] = copy[1][height - 1 - i];
+	}
+}
+
+static void VK_PutPatchPointsOnCurve( PatchGrid &ctrl, int width, int height )
+{
+	PatchVert prev, next;
+	for ( int i = 0; i < width; i++ )
+	{
+		for ( int j = 1; j < height; j += 2 )
+		{
+			VK_LerpPatchVert( ctrl[j][i], ctrl[j + 1][i], prev );
+			VK_LerpPatchVert( ctrl[j][i], ctrl[j - 1][i], next );
+			VK_LerpPatchVert( prev, next, ctrl[j][i] );
+		}
+	}
+	for ( int j = 0; j < height; j++ )
+	{
+		for ( int i = 1; i < width; i += 2 )
+		{
+			VK_LerpPatchVert( ctrl[j][i], ctrl[j][i + 1], prev );
+			VK_LerpPatchVert( ctrl[j][i], ctrl[j][i - 1], next );
+			VK_LerpPatchVert( prev, next, ctrl[j][i] );
+		}
+	}
+}
+
+static void VK_MakePatchMeshNormals( int width, int height, PatchGrid &ctrl )
+{
+	static const int neighbors[8][2] = { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 1, -1 }, { 0, -1 }, { -1, -1 }, { -1, 0 }, { -1, 1 } };
+	vec3_t delta;
+	bool wrapWidth = false;
+	int i;
+	for ( i = 0; i < height; i++ )
+	{
+		VectorSubtract( ctrl[i][0].xyz, ctrl[i][width - 1].xyz, delta );
+		if ( VectorLength( delta ) > 1.0f )
+		{
+			break;
+		}
+	}
+	if ( i == height )
+	{
+		wrapWidth = true;
+	}
+	bool wrapHeight = false;
+	for ( i = 0; i < width; i++ )
+	{
+		VectorSubtract( ctrl[0][i].xyz, ctrl[height - 1][i].xyz, delta );
+		if ( VectorLength( delta ) > 1.0f )
+		{
+			break;
+		}
+	}
+	if ( i == width )
+	{
+		wrapHeight = true;
+	}
+
+	for ( i = 0; i < width; i++ )
+	{
+		for ( int j = 0; j < height; j++ )
+		{
+			PatchVert &dv = ctrl[j][i];
+			vec3_t base, around[8], temp, normal, sum;
+			bool good[8];
+			VectorCopy( dv.xyz, base );
+			for ( int k = 0; k < 8; k++ )
+			{
+				VectorClear( around[k] );
+				good[k] = false;
+				for ( int dist = 1; dist <= 3; dist++ )
+				{
+					int x = i + neighbors[k][0] * dist;
+					int y = j + neighbors[k][1] * dist;
+					if ( wrapWidth )
+					{
+						if ( x < 0 ) x = width - 1 + x;
+						else if ( x >= width ) x = 1 + x - width;
+					}
+					if ( wrapHeight )
+					{
+						if ( y < 0 ) y = height - 1 + y;
+						else if ( y >= height ) y = 1 + y - height;
+					}
+					if ( x < 0 || x >= width || y < 0 || y >= height )
+					{
+						break;
+					}
+					VectorSubtract( ctrl[y][x].xyz, base, temp );
+					if ( VectorNormalize2( temp, temp ) == 0 )
+					{
+						continue;
+					}
+					good[k] = true;
+					VectorCopy( temp, around[k] );
+					break;
+				}
+			}
+			VectorClear( sum );
+			for ( int k = 0; k < 8; k++ )
+			{
+				if ( !good[k] || !good[( k + 1 ) & 7] )
+				{
+					continue;
+				}
+				CrossProduct( around[( k + 1 ) & 7], around[k], normal );
+				if ( VectorNormalize2( normal, normal ) == 0 )
+				{
+					continue;
+				}
+				VectorAdd( normal, sum, sum );
+			}
+			VectorNormalize2( sum, dv.normal );
+		}
+	}
+}
+
+// R_SubdividePatchToGrid: points is width x height control points, row-major.
+// Returns false for a patch too large to subdivide (vanilla's limits).
+static bool VK_SubdividePatchToGrid( int width, int height, const PatchVert *points,
+	std::vector<PatchVert> &outVerts, int &outWidth, int &outHeight )
+{
+	if ( width < 3 || height < 3 || width > VK_MAX_GRID_SIZE || height > VK_MAX_GRID_SIZE )
+	{
+		return false;
+	}
+	static PatchGrid ctrl;	// ~350 KB; not reentrant (map load only)
+	float errorTable[2][VK_MAX_GRID_SIZE];
+	for ( int i = 0; i < width; i++ )
+	{
+		for ( int j = 0; j < height; j++ )
+		{
+			ctrl[j][i] = points[j * width + i];
+		}
+	}
+
+	for ( int dir = 0; dir < 2; dir++ )
+	{
+		for ( int j = 0; j < VK_MAX_GRID_SIZE; j++ )
+		{
+			errorTable[dir][j] = 0;
+		}
+		for ( int j = 0; j + 2 < width; j += 2 )
+		{
+			float maxLen = 0;
+			for ( int i = 0; i < height; i++ )
+			{
+				vec3_t midxyz, chord, projected;
+				for ( int l = 0; l < 3; l++ )
+				{
+					midxyz[l] = ( ctrl[i][j].xyz[l] + ctrl[i][j + 1].xyz[l] * 2 + ctrl[i][j + 2].xyz[l] ) * 0.25f;
+				}
+				VectorSubtract( midxyz, ctrl[i][j].xyz, midxyz );
+				VectorSubtract( ctrl[i][j + 2].xyz, ctrl[i][j].xyz, chord );
+				VectorNormalize( chord );
+				const float d = DotProduct( midxyz, chord );
+				VectorScale( chord, d, projected );
+				VectorSubtract( midxyz, projected, midxyz );
+				const float len = VectorLength( midxyz );
+				if ( len > maxLen )
+				{
+					maxLen = len;
+				}
+			}
+			if ( maxLen < 0.1f )
+			{
+				errorTable[dir][j + 1] = 999;
+				continue;
+			}
+			if ( width + 2 > VK_MAX_GRID_SIZE || maxLen <= VK_PATCH_SUBDIVISIONS )
+			{
+				errorTable[dir][j + 1] = 1.0f / maxLen;
+				continue;
+			}
+			errorTable[dir][j + 2] = 1.0f / maxLen;
+			width += 2;
+			for ( int i = 0; i < height; i++ )
+			{
+				PatchVert prev, next, mid;
+				VK_LerpPatchVert( ctrl[i][j], ctrl[i][j + 1], prev );
+				VK_LerpPatchVert( ctrl[i][j + 1], ctrl[i][j + 2], next );
+				VK_LerpPatchVert( prev, next, mid );
+				for ( int k = width - 1; k > j + 3; k-- )
+				{
+					ctrl[i][k] = ctrl[i][k - 2];
+				}
+				ctrl[i][j + 1] = prev;
+				ctrl[i][j + 2] = mid;
+				ctrl[i][j + 3] = next;
+			}
+			j -= 2;	// recheck this span
+		}
+		VK_TransposePatch( width, height, ctrl );
+		const int t = width;
+		width = height;
+		height = t;
+	}
+
+	VK_PutPatchPointsOnCurve( ctrl, width, height );
+
+	for ( int i = 1; i < width - 1; i++ )
+	{
+		if ( errorTable[0][i] != 999 )
+		{
+			continue;
+		}
+		for ( int j = i + 1; j < width; j++ )
+		{
+			for ( int k = 0; k < height; k++ )
+			{
+				ctrl[k][j - 1] = ctrl[k][j];
+			}
+			errorTable[0][j - 1] = errorTable[0][j];
+		}
+		width--;
+	}
+	for ( int i = 1; i < height - 1; i++ )
+	{
+		if ( errorTable[1][i] != 999 )
+		{
+			continue;
+		}
+		for ( int j = i + 1; j < height; j++ )
+		{
+			for ( int k = 0; k < width; k++ )
+			{
+				ctrl[j - 1][k] = ctrl[j][k];
+			}
+			errorTable[1][j - 1] = errorTable[1][j];
+		}
+		height--;
+	}
+
+	if ( height > width )
+	{
+		VK_TransposePatch( width, height, ctrl );
+		VK_InvertPatchErrorTable( errorTable, width, height );
+		const int t = width;
+		width = height;
+		height = t;
+		VK_InvertPatchCtrl( width, height, ctrl );
+	}
+
+	VK_MakePatchMeshNormals( width, height, ctrl );
+
+	outVerts.resize( (size_t)width * height );
+	for ( int i = 0; i < width; i++ )
+	{
+		for ( int j = 0; j < height; j++ )
+		{
+			outVerts[(size_t)j * width + i] = ctrl[j][i];
+		}
+	}
+	outWidth = width;
+	outHeight = height;
+	return true;
 }
 
 // One drawable pass of a multi-stage world shader, resolved for one
@@ -2868,32 +3133,58 @@ void RE_LoadWorldMap( const char *name )
 
 		if ( isPatch )
 		{
-			// Decompose the flat patchWidth*patchHeight control array into
-			// its (patchWidth-1)/2 x (patchHeight-1)/2 overlapping 3x3
-			// sub-patches (adjacent sub-patches share an edge row/column of
-			// control points, the standard Quake3 "biquadratic patch mesh"
-			// convention) and tessellate each independently - see
-			// VK_TessellatePatchQuad. cpuVerts is captured into a local
-			// ctrl[3][3] by value before any push_back, so the reference
-			// stays valid even though VK_TessellatePatchQuad appends to the
-			// same vector it's reading control points out of.
-			int numPatchesX = ( surf.patchWidth - 1 ) / 2;
-			int numPatchesY = ( surf.patchHeight - 1 ) / 2;
-			for ( int py = 0; py < numPatchesY; py++ )
+			// rd-vanilla's grid (VK_SubdividePatchToGrid), triangulated as
+			// RB_SurfaceGrid does. Colours go through bytes, as in vanilla.
+			std::vector<PatchVert> points( (size_t)surf.patchWidth * surf.patchHeight );
+			for ( int p = 0; p < surf.patchWidth * surf.patchHeight; p++ )
 			{
-				for ( int px = 0; px < numPatchesX; px++ )
+				const WorldVertex &src = cpuVerts[surf.firstVert + p];
+				PatchVert &dst = points[p];
+				VectorCopy( src.pos, dst.xyz );
+				dst.st[0] = src.uv[0]; dst.st[1] = src.uv[1];
+				dst.lm[0] = src.lightmapUV[0]; dst.lm[1] = src.lightmapUV[1];
+				VectorCopy( src.normal, dst.normal );
+				for ( int c = 0; c < 4; c++ )
 				{
-					WorldVertex ctrl[3][3];
-					for ( int ci = 0; ci < 3; ci++ )
+					const float v = src.color[c] < 0.0f ? 0.0f : ( src.color[c] > 1.0f ? 1.0f : src.color[c] );
+					dst.color[c] = (byte)( v * 255.0f + 0.5f );
+				}
+			}
+			std::vector<PatchVert> grid;
+			int gridW = 0, gridH = 0;
+			if ( VK_SubdividePatchToGrid( surf.patchWidth, surf.patchHeight, points.data(), grid, gridW, gridH ) )
+			{
+				const WorldVertex &tmpl = cpuVerts[surf.firstVert];
+				const uint32_t vertBase = (uint32_t)cpuVerts.size();
+				for ( const PatchVert &g : grid )
+				{
+					WorldVertex out = tmpl;
+					VectorCopy( g.xyz, out.pos );
+					out.uv[0] = g.st[0]; out.uv[1] = g.st[1];
+					out.lightmapUV[0] = g.lm[0]; out.lightmapUV[1] = g.lm[1];
+					VectorCopy( g.normal, out.normal );
+					for ( int c = 0; c < 4; c++ )
 					{
-						for ( int cj = 0; cj < 3; cj++ )
-						{
-							int gx = px * 2 + cj;
-							int gy = py * 2 + ci;
-							ctrl[ci][cj] = cpuVerts[surf.firstVert + gy * surf.patchWidth + gx];
-						}
+						out.color[c] = g.color[c] / 255.0f;
 					}
-					VK_TessellatePatchQuad( ctrl, PATCH_SUBDIVISIONS, cpuVerts, cpuIndexes, mins, maxs );
+					for ( int k = 0; k < 3; k++ )
+					{
+						if ( out.pos[k] < mins[k] ) mins[k] = out.pos[k];
+						if ( out.pos[k] > maxs[k] ) maxs[k] = out.pos[k];
+					}
+					cpuVerts.push_back( out );
+				}
+				for ( int row = 0; row < gridH - 1; row++ )
+				{
+					for ( int col = 0; col < gridW - 1; col++ )
+					{
+						const uint32_t v1 = vertBase + row * gridW + col + 1;
+						const uint32_t v2 = v1 - 1;
+						const uint32_t v3 = v2 + gridW;
+						const uint32_t v4 = v3 + 1;
+						cpuIndexes.push_back( v2 ); cpuIndexes.push_back( v3 ); cpuIndexes.push_back( v1 );
+						cpuIndexes.push_back( v1 ); cpuIndexes.push_back( v3 ); cpuIndexes.push_back( v4 );
+					}
 				}
 			}
 		}

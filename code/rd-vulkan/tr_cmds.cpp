@@ -89,7 +89,7 @@ static void VK_DrawQuadStages( const float corners[4][4], const std::vector<vkSh
 			{
 				frame = (size_t)( timeSeconds * st.animFreq ) % st.images.size();
 			}
-			stageImage = VK_FindImage( st.images[frame].c_str() );
+			stageImage = VK_FindImage( st.images[frame].c_str(), false );	// 2D: no mipmaps
 			if ( !stageImage )
 			{
 				continue;

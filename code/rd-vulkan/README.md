@@ -406,7 +406,10 @@ frames:
   parsing its `LUMP_SURFACES` directly - so it was never actually exercising
   this gap; `hoth2`/`yavin1`/`vjun1` (the render-regression harness's other
   scenes) have 101/58/146 respectively, all curved terrain/snowdrifts/pipes
-  that previously just weren't there. This is a fixed-subdivision
+  that previously just weren't there. (Superseded: patches now use a port
+  of vanilla's subdivision - see "Mipmaps and vanilla's patch subdivision".
+  The rest of this paragraph describes the earlier fixed-density version.)
+  This is a fixed-subdivision
   simplification of rd-vanilla's real, adaptive `R_SubdividePatchToGrid`
   (`tr_curve.cpp`), which only subdivides as much as a patch's actual
   curvature needs (checked against the `r_subdivisions` cvar's error
@@ -5930,6 +5933,77 @@ push direction and spin differ, because saber traces are radius traces
 whose hit point is ill-conditioned (see "Ghoul2 collision") and the random
 sequence has drifted by then. All 14 reference scenes are unchanged.
 
+## Mipmaps and vanilla's patch subdivision
+
+Two rendering differences made several scenes look unlike vanilla. I had
+put them down to game state (open point 8 used to blame t2_rancor's camera
+position and academy1's NPC positions):
+
+1. **No mipmaps.** Every image was uploaded with one mip level and sampled
+   bilinearly, so distant and grazing textures aliased: t2_rancor's tunnel
+   walls showed grainy, high-contrast rust where vanilla shows smooth metal.
+   rd-vanilla mipmaps every texture registered for 3D use - world, model and
+   effect images - with `r_simpleMipMaps`' 2x2 box filter, and samples it
+   with its defaults `GL_LINEAR_MIPMAP_LINEAR` and 16x anisotropic
+   filtering (the headless reference runs exactly that: "anisotropic
+   filtering: enabled (16 of 16)"). Not mipmapped there: 2D pics and fonts
+   (`RegisterShaderNoMip`), lightmaps, and the images of a shader with
+   `nomipmaps` (218 shaders). Now the same: `VK_UploadImage` builds vanilla's
+   box-filter chain (`VK_MipMapLevel`), `VK_FindImage`/`RE_RegisterShader`
+   allow it, `RE_RegisterShaderNoMip` and 2D stage drawing don't, and
+   tr_shader.cpp records a `nomipmaps` shader's stage images
+   (`VK_IsNoMipImage`). The device enables `samplerAnisotropy` when
+   supported; mipmapped images use trilinear + anisotropic samplers
+   (capped at 16), single-level images keep plain bilinear ones, as vanilla
+   sets anisotropy only on mipmapped textures.
+2. **Patches.** The tunnel is one large lightmapped patch (surface 211,
+   `factory/basic3`). rd-vulkan evaluated each 3x3 sub-patch as an exact
+   biquadratic Bezier at a fixed 8x8 density. Vanilla's
+   `R_SubdividePatchToGrid` (tr_curve.cpp) inserts midpoint rows/columns
+   only where a span bends more than `r_subdivisions` (4 units) off its
+   chord, drops collinear ones, puts the approximating points on the curve
+   and draws the grid with everything - position, texture and lightmap
+   coordinates, vertex colour - interpolated linearly between the rows it
+   kept. Along the straight pipe only the original rows remain; where they
+   aren't evenly spaced, the exact Bezier moved the lightmap along the
+   tunnel, so its light bands showed up as alternating bright and dark
+   rings. Now a port of vanilla's algorithm (`VK_SubdividePatchToGrid`,
+   with `LerpDrawVert`'s byte colour truncation, `PutPointsOnCurve`, the
+   longest-strip flip and `MakeMeshNormals`), triangulated like
+   `RB_SurfaceGrid`. Not ported: its draw-time LOD, which skips rows and
+   columns of small distant patches by `r_lodCurveError`.
+
+Found by elimination on `sp_t2_rancor_spawn`: the local fog volume (it is
+far away), light styles (style 0 only), `dark_dust` light volumes (2 of
+the difference on average) were ruled out, then a CPU ray cast of pixels
+against the BSP with the renderer's logged camera showed the visible walls
+belong to that one patch.
+
+**Verified** - mean difference to vanilla per scene, before -> after:
+
+| scene | before | after |
+|---|---|---|
+| sp_academy1_spawn | 4.93 | 1.42 |
+| sp_hoth2_cave | 1.53 | 1.48 |
+| sp_hoth2_spawn | 2.31 | 2.28 |
+| sp_kor1_intro | 1.73 | 0.74 |
+| sp_menu | 3.30 | 3.29 |
+| sp_t2_rancor_canyon | 5.37 | 3.45 |
+| sp_t2_rancor_protect | 9.96 | 1.39 |
+| sp_t2_rancor_spawn | 9.53 | 0.90 |
+| sp_t3_rift_explosion | 2.52 | 2.10 |
+| sp_t3_rift_forcesight | 2.21 | 1.40 |
+| sp_t3_rift_saber | 1.79 | 1.41 |
+| sp_t3_rift_spawn | 1.98 | 1.31 |
+| sp_vjun1_spawn | 1.24 | 0.96 |
+| sp_yavin1_spawn | 2.04 | 1.18 |
+
+Mipmaps alone took t2_rancor's spawn from 9.53 to 9.30; the patch port
+took it to 0.90. What remains there is the distant lamp and fan. The
+references were re-blessed (three identical runs). Frame times on lavapipe
+are unchanged within noise (t2_rancor 28 ms, yavin1 37-39 ms, recording
+1.7/1.9 ms - compare "Performance: profiling and first optimizations").
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -5963,8 +6037,8 @@ sequence has drifted by then. All 14 reference scenes are unchanged.
   `LUMP_DRAWVERTS`/`LUMP_DRAWINDEXES`/`LUMP_SURFACES`/`LUMP_LIGHTMAPS` lumps
   (shared, GL-agnostic structs from `qcommon/qfiles.h`) are parsed; only
   `MST_PLANAR`/`MST_TRIANGLE_SOUP` surfaces are kept, and `MST_PATCH`
-  (curved surfaces) are tessellated at a fixed subdivision level - see "3D
-  world geometry" above; `MST_FLARE` surfaces are parsed into their own
+  (curved surfaces) are subdivided as rd-vanilla does - see "Mipmaps and
+  vanilla's patch subdivision"; `MST_FLARE` surfaces are parsed into their own
   list and drawn as camera-facing additive quads - see "Static flares"
   above; `SURF_NODRAW`/`SURF_SKY`
   surfaces are skipped; each surface's diffuse texture is resolved through
@@ -6075,13 +6149,12 @@ been done since, see their sections above):
 8. **Renderer stubs that change the game.** Most are fixed now (see
    "Explosion edge: renderer stubs that changed the game", "Ghoul2
    collision", "`G2API_SetNewOrigin`, model flags and `RE_GetModelBounds`",
-   "`G2API_RemoveGhoul2Model`" and "Dismemberment"). None of them changed
-   the reference scenes where vanilla and Vulkan still differ most:
-   academy1's NPC positions, t2_rancor canyon's foliage, and t2_rancor's
-   spawn view (mean frame difference 5-10 there, 1.2-2.5 elsewhere; for
-   t2_rancor see point 11 - at least part of it is rendering). Ghoul2
-   functions SP game code calls that are still empty, besides the skin
-   gore no-ops (point 10): `G2API_SetRagDoll` (deaths, g_main.cpp),
+   "`G2API_RemoveGhoul2Model`" and "Dismemberment"). The big remaining
+   vanilla differences in academy1 and t2_rancor turned out to be
+   rendering (see "Mipmaps and vanilla's patch subdivision"), not game
+   state; a few academy1 NPCs still stand elsewhere. Ghoul2 functions SP
+   game code calls that are still empty, besides the skin gore no-ops
+   (point 10): `G2API_SetRagDoll` (deaths, g_main.cpp),
    `G2API_SetBoneIKState`/`G2API_IKMove` (bg_pangles.cpp),
    `G2API_RemoveBolt` (g_utils.cpp), `G2API_SetLodBias` (wp_saber.cpp).
    The draw-sequence comparison used for the explosion (log `Q_flrand`/
@@ -6093,12 +6166,8 @@ been done since, see their sections above):
 10. **Skin gore isn't drawn.** `G2API_AddSkinGore`/`ClearSkinGore` are
     no-ops (see "Dismemberment"): vanilla's red saber wounds and blaster
     burns on characters are missing.
-11. **t2_rancor's tunnel walls look different.** In the dismemberment test
-    the game state matched vanilla, yet the frame still differed by 9.2 on
-    average: the tunnel wall texture shows more contrast and detail in
-    vanilla. That is probably most of `sp_t2_rancor_spawn`'s difference to
-    vanilla (9.5), which point 8 attributed to game state. A rendering
-    difference, not investigated yet.
+11. (Fixed: t2_rancor's tunnel walls - see "Mipmaps and vanilla's patch
+    subdivision". Patch draw-time LOD, `r_lodCurveError`, is still missing.)
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does
@@ -6179,10 +6248,9 @@ the same).
   (see "Real rgbGen const/wave for flares" above) - other `rgbGen` types
   and all of `alphaGen` (beyond the already-real `alphaGen portal` radius)
   still aren't evaluated.
-  Curved surfaces (`MST_PATCH`) *are* tessellated now (see "3D world
-  geometry" above), but only at a fixed subdivision level, not rd-vanilla's
-  real adaptive one - large or nearly-flat patches get more triangles than
-  they need.
+  Curved surfaces (`MST_PATCH`) use rd-vanilla's subdivision now (see
+  "Mipmaps and vanilla's patch subdivision"); only its draw-time row/column
+  LOD (`r_lodCurveError`) is missing.
 - Proper sky rendering: what's implemented (see "3D world geometry" above)
   is a flat, non-subdivided skybox using the sky shader's *name* as its
   basename - no `.shader` `skyparms` parsing (so a level whose sky script

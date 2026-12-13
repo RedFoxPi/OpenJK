@@ -161,6 +161,10 @@ struct image_t
 	// the handle keeps the shader's name - see RE_RegisterShaderNoMip.
 	// Its GPU objects aren't its own to destroy.
 	bool alias = false;
+	// 1, or a full chain (VK_UploadImage's mipmap): picks the sampler -
+	// rd-vanilla only gives mipmapped textures trilinear+anisotropic
+	// filtering.
+	uint32_t mipLevels = 1;
 };
 
 struct vkFrame_t
@@ -333,6 +337,12 @@ typedef struct
 	VkPipeline uiPipelineAdditive = VK_NULL_HANDLE;	// BLEND_ADDITIVE
 	VkPipeline uiPipelineOpaque = VK_NULL_HANDLE;		// BLEND_OPAQUE
 	VkSampler uiSampler = VK_NULL_HANDLE;
+	// uiSampler with trilinear+anisotropic filtering, for mipmapped images
+	// (effects drawn through an image's own descriptor set).
+	VkSampler uiSamplerMip = VK_NULL_HANDLE;
+	// samplerAnisotropy enabled on the device: the max level used (rd-vanilla's
+	// r_ext_texture_filter_anisotropic 16, capped by the device), else 0.
+	float maxAnisotropy = 0.0f;
 	// Streaming vertex buffers the CPU rewrites every frame (UI quads, scene
 	// polys, weather, surface sprites, flares) have one copy per frame in
 	// flight: frame N+1 is recorded while the GPU may still read frame N's.
@@ -431,6 +441,10 @@ typedef struct
 	// (tr_shader.cpp) and VK_BuildWorldDescriptorSet (tr_world.cpp), the
 	// only place that picks this over worldSampler.
 	VkSampler worldSamplerClamp = VK_NULL_HANDLE;
+	// Bilinear-only twins for single-level images (lightmaps, nomipmaps
+	// shaders): rd-vanilla sets anisotropy only on mipmapped textures.
+	VkSampler worldSamplerNoMip = VK_NULL_HANDLE;
+	VkSampler worldSamplerClampNoMip = VK_NULL_HANDLE;
 	// Separate pool, same vk.worldDescriptorSetLayout/vk.worldSampler -
 	// Ghoul2 model descriptor sets (tr_model.cpp) must NOT come from
 	// vk.worldDescriptorPool: that pool is reset on every RE_LoadWorldMap
@@ -1131,9 +1145,11 @@ bool VK_IsShaking( vec3_t pos );
 bool VK_SetTempGlobalFogColor( vec3_t color );
 
 // tr_image.cpp
-image_t *VK_FindImage( const char *name );
+image_t *VK_FindImage( const char *name, bool allowMipmap = true );
+// A `nomipmaps` shader uses this image (tr_shader.cpp).
+bool VK_IsNoMipImage( const char *name );
 image_t *VK_CreateSolidImage( const char *name, byte r, byte g, byte b, byte a );
-void VK_UploadImage( image_t *img, const byte *pixels, int width, int height );
+void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bool mipmap = false );
 void VK_ShutdownImages( void );
 // hShader == 0 (RE_RegisterShader's failure return) or an out-of-range
 // index both fall back to vk.whiteImage rather than a null dereference -

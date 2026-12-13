@@ -28,6 +28,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "../server/exe_headers.h"
 
 #include "tr_local.h"
+#include <unordered_set>
 #include <unordered_map>
 #include <string>
 
@@ -928,6 +929,67 @@ void VK_StageTexMatrix( const vkShaderStage_t &stage, float timeSeconds, const f
 // blocks and records each name's first stage's blendFunc. Everything else
 // (tcMod, rgbGen, sky/fog params, later stages...) is skipped over via
 // brace-depth tracking, not understood.
+// Images a `nomipmaps` shader uses: its stage maps (map, clampmap and the
+// animMap frames) and its own name (an implicit image). rd-vanilla uploads
+// a shader's stage images without mipmaps when the shader says so
+// (R_FindImageFile's mipmap = !shader.noMipMaps); VK_FindImage consults
+// this. Keys are lowercased and extension-less, like VK_IsNoMipImage's.
+static std::unordered_set<std::string> s_noMipImages;
+
+static std::string VK_NoMipImageKey( const char *name )
+{
+	std::string key = name;
+	for ( char &c : key ) c = (char)tolower( (unsigned char)c );
+	const size_t dot = key.find_last_of( '.' );
+	const size_t slash = key.find_last_of( '/' );
+	if ( dot != std::string::npos && ( slash == std::string::npos || dot > slash ) )
+	{
+		key.resize( dot );
+	}
+	return key;
+}
+
+static void VK_RecordNoMipShaderImages( const char *shaderName, const char *bodyStart, const char *bodyEnd )
+{
+	s_noMipImages.insert( VK_NoMipImageKey( shaderName ) );
+	std::string body( bodyStart, bodyEnd > bodyStart ? (size_t)( bodyEnd - bodyStart ) : 0 );
+	const char *q = body.c_str();
+	for ( ;; )
+	{
+		const char *tok = COM_ParseExt( &q, qtrue );
+		if ( !tok[0] )
+		{
+			break;
+		}
+		if ( !Q_stricmp( tok, "map" ) || !Q_stricmp( tok, "clampmap" ) )
+		{
+			const char *img = COM_ParseExt( &q, qfalse );
+			if ( img[0] && img[0] != '$' )
+			{
+				s_noMipImages.insert( VK_NoMipImageKey( img ) );
+			}
+		}
+		else if ( !Q_stricmp( tok, "animMap" ) || !Q_stricmp( tok, "clampanimmap" ) || !Q_stricmp( tok, "oneshotanimmap" ) )
+		{
+			COM_ParseExt( &q, qfalse );	// frequency
+			for ( ;; )
+			{
+				const char *img = COM_ParseExt( &q, qfalse );
+				if ( !img[0] )
+				{
+					break;
+				}
+				s_noMipImages.insert( VK_NoMipImageKey( img ) );
+			}
+		}
+	}
+}
+
+bool VK_IsNoMipImage( const char *name )
+{
+	return name && s_noMipImages.count( VK_NoMipImageKey( name ) ) > 0;
+}
+
 static void ParseShaderFile( const char *text )
 {
 	const char *p = text;
@@ -951,6 +1013,8 @@ static void ParseShaderFile( const char *text )
 			continue;
 		}
 
+		const char *bodyStart = p;
+		bool noMipMaps = false;
 		int depth = 1;
 		bool inFirstStage = false;
 		bool sawFirstStage = false;
@@ -1027,6 +1091,12 @@ static void ParseShaderFile( const char *text )
 			if ( depth == 1 && !Q_stricmp( tok, "polygonOffset" ) )
 			{
 				polygonOffset = true;
+				continue;
+			}
+
+			if ( depth == 1 && !Q_stricmp( tok, "nomipmaps" ) )
+			{
+				noMipMaps = true;
 				continue;
 			}
 
@@ -1397,6 +1467,10 @@ static void ParseShaderFile( const char *text )
 		if ( depthWriteKeyword && blendMode != BLEND_OPAQUE && s_shaderDepthWrite.find( name ) == s_shaderDepthWrite.end() )
 		{
 			s_shaderDepthWrite[name] = true;
+		}
+		if ( noMipMaps )
+		{
+			VK_RecordNoMipShaderImages( name.c_str(), bodyStart, p );
 		}
 	}
 

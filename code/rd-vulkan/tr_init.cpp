@@ -328,6 +328,18 @@ static void VK_CreateLogicalDevice( void )
 #endif
 
 	VkPhysicalDeviceFeatures features = {};
+	// Anisotropic filtering for mipmapped textures, as rd-vanilla's default
+	// r_ext_texture_filter_anisotropic 16 (capped by the device).
+	VkPhysicalDeviceFeatures supported = {};
+	vkGetPhysicalDeviceFeatures( vk.physicalDevice, &supported );
+	vk.maxAnisotropy = 0.0f;
+	if ( supported.samplerAnisotropy )
+	{
+		features.samplerAnisotropy = VK_TRUE;
+		VkPhysicalDeviceProperties props;
+		vkGetPhysicalDeviceProperties( vk.physicalDevice, &props );
+		vk.maxAnisotropy = props.limits.maxSamplerAnisotropy < 16.0f ? props.limits.maxSamplerAnisotropy : 16.0f;
+	}
 
 	VkDeviceCreateInfo ci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 	ci.queueCreateInfoCount = 1;
@@ -958,6 +970,13 @@ static void VK_CreateUiPipeline( void )
 	samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 	samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
 	VK_Check( vkCreateSampler( vk.device, &samplerInfo, nullptr, &vk.uiSampler ), "vkCreateSampler" );
+	// rd-vanilla's default r_textureMode GL_LINEAR_MIPMAP_LINEAR, plus
+	// anisotropy, for mipmapped images only (VK_UploadImage).
+	VkSamplerCreateInfo samplerMipInfo = samplerInfo;
+	samplerMipInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+	samplerMipInfo.anisotropyEnable = vk.maxAnisotropy > 1.0f ? VK_TRUE : VK_FALSE;
+	samplerMipInfo.maxAnisotropy = vk.maxAnisotropy > 1.0f ? vk.maxAnisotropy : 1.0f;
+	VK_Check( vkCreateSampler( vk.device, &samplerMipInfo, nullptr, &vk.uiSamplerMip ), "vkCreateSampler (ui mip)" );
 
 	VK_CreateStreamBuffers( vk.uiStream, sizeof( UiVertex ) * UI_VERTEX_BUFFER_CAPACITY * 6 );
 	VK_SelectFrameStreamBuffers( vk.currentFrame );
@@ -1016,6 +1035,11 @@ static void VK_CreateWorldPipeline( void )
 	worldSamplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 	worldSamplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 	worldSamplerInfo.maxLod = VK_LOD_CLAMP_NONE;
+	VK_Check( vkCreateSampler( vk.device, &worldSamplerInfo, nullptr, &vk.worldSamplerNoMip ), "vkCreateSampler (world, no mip)" );
+	// Mipmapped textures: trilinear + anisotropic, see vk.uiSamplerMip.
+	worldSamplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+	worldSamplerInfo.anisotropyEnable = vk.maxAnisotropy > 1.0f ? VK_TRUE : VK_FALSE;
+	worldSamplerInfo.maxAnisotropy = vk.maxAnisotropy > 1.0f ? vk.maxAnisotropy : 1.0f;
 	VK_Check( vkCreateSampler( vk.device, &worldSamplerInfo, nullptr, &vk.worldSampler ), "vkCreateSampler (world)" );
 
 	// Real `clampmap` addressing (VK_GetShaderClampMap, tr_shader.cpp) - see
@@ -1030,6 +1054,11 @@ static void VK_CreateWorldPipeline( void )
 	worldSamplerClampInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 	worldSamplerClampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 	VK_Check( vkCreateSampler( vk.device, &worldSamplerClampInfo, nullptr, &vk.worldSamplerClamp ), "vkCreateSampler (world clamp)" );
+	VkSamplerCreateInfo worldSamplerClampNoMipInfo = worldSamplerClampInfo;
+	worldSamplerClampNoMipInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+	worldSamplerClampNoMipInfo.anisotropyEnable = VK_FALSE;
+	worldSamplerClampNoMipInfo.maxAnisotropy = 1.0f;
+	VK_Check( vkCreateSampler( vk.device, &worldSamplerClampNoMipInfo, nullptr, &vk.worldSamplerClampNoMip ), "vkCreateSampler (world clamp, no mip)" );
 
 	VkPushConstantRange pushRange = {};
 	// Fragment stage needs camPos/fogColor too (world.frag does the actual
@@ -1681,6 +1710,8 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	if ( vk.worldPipelineLayout ) vkDestroyPipelineLayout( vk.device, vk.worldPipelineLayout, nullptr );
 	if ( vk.worldSampler ) vkDestroySampler( vk.device, vk.worldSampler, nullptr );
 	if ( vk.worldSamplerClamp ) vkDestroySampler( vk.device, vk.worldSamplerClamp, nullptr );
+	if ( vk.worldSamplerNoMip ) vkDestroySampler( vk.device, vk.worldSamplerNoMip, nullptr );
+	if ( vk.worldSamplerClampNoMip ) vkDestroySampler( vk.device, vk.worldSamplerClampNoMip, nullptr );
 	if ( vk.ghoul2DescriptorPool ) vkDestroyDescriptorPool( vk.device, vk.ghoul2DescriptorPool, nullptr );
 	if ( vk.worldDescriptorPool ) vkDestroyDescriptorPool( vk.device, vk.worldDescriptorPool, nullptr );
 	if ( vk.worldDescriptorSetLayout ) vkDestroyDescriptorSetLayout( vk.device, vk.worldDescriptorSetLayout, nullptr );
@@ -1708,6 +1739,7 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	VK_DestroyStreamBuffers( vk.uiStream );
 	VK_SelectFrameStreamBuffers( 0 );
 	if ( vk.uiSampler ) vkDestroySampler( vk.device, vk.uiSampler, nullptr );
+	if ( vk.uiSamplerMip ) vkDestroySampler( vk.device, vk.uiSamplerMip, nullptr );
 	if ( vk.uiPipeline ) vkDestroyPipeline( vk.device, vk.uiPipeline, nullptr );
 	for ( auto &entry : s_uiStagePipelines )
 	{
