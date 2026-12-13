@@ -1082,9 +1082,13 @@ void SV_InitGameProgs (void) {
 
 	sv.entityParsePoint = CM_EntityString();
 
-	// use the current msec count for a random seed
+	// use the current msec count for a random seed, unless sv_randomSeed
+	// fixes it (>= 0): tests/render-regression sets it so that the game's
+	// rand() stream - AI, idle animations, weather - is the same every run.
+	const char *seedString = Cvar_VariableString( "sv_randomSeed" );
+	const int randomSeed = ( seedString[0] && atoi( seedString ) >= 0 ) ? atoi( seedString ) : com_frameTime;
 	Z_TagFree(TAG_G_ALLOC);
-	ge->Init( sv_mapname->string, sv_spawntarget->string, sv_mapChecksum->integer, CM_EntityString(), sv.time, com_frameTime, Com_Milliseconds(), eSavedGameJustLoaded, qbLoadTransition );
+	ge->Init( sv_mapname->string, sv_spawntarget->string, sv_mapChecksum->integer, CM_EntityString(), sv.time, randomSeed, Com_Milliseconds(), eSavedGameJustLoaded, qbLoadTransition );
 
 	// clear all gentity pointers that might still be set from
 	// a previous level
