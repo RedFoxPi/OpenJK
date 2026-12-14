@@ -471,6 +471,8 @@ frames:
 
 ### Ghoul2 rendering (tr_model.cpp)
 
+*Historical: animation, bones and every `G2API_*` function are rd-vanilla's own code now (see "The vanilla Ghoul2 core"); the parsing and drawing described here remain.*
+
 Character/weapon model (`.glm`) rendering. Real skeletal animation now
 exists (see "Skeletal animation" below) - meshes are skinned per bone,
 not held in a fixed bind pose - but only up to a real, specific limit:
@@ -652,6 +654,8 @@ Run against `academy1`, headlessly, same as the world-geometry checks above:
 
 ### Skeletal animation (tr_model.cpp)
 
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
+
 Real per-bone mesh skinning, now **live and time-driven** - the biggest
 remaining gap this file used to document ("no skeletal animation, no bone
 math at all"). `G2API_SetBoneAnim`/`GetBoneAnim`/`GetAnimRange`/
@@ -783,6 +787,8 @@ plausible while being wrong.
 
 ### Live animation (tr_model.cpp)
 
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
+
 The follow-up to the above: `G2API_SetBoneAnim` and friends now really
 work, so a model instance plays the animation the game actually asked for,
 advancing over real time, instead of a permanently frozen frame 0.
@@ -905,6 +911,8 @@ this - it's pure Vulkan command-buffer/memory-timing correctness, verified
 independently of simulated-game-time control.
 
 ### Full `G2_TimingModel` port: blending and sub-frame interpolation (tr_model.cpp)
+
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
 
 Follow-up to the character-animation investigation above (see "four real
 bugs, and a wrong conclusion corrected" below): once real animation.cfg
@@ -3049,6 +3057,8 @@ is still not matched.
 
 ## Ghoul2 per-surface on/off overrides (`G2API_SetSurfaceOnOff`)
 
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
+
 Closes a real API gap, not a cosmetic one: `G2API_SetSurfaceOnOff` was a
 complete no-op stub (`(void)ghlInfo; (void)surfaceName; (void)flags; return
 qfalse;`) despite being called by real, exercised game code on every single
@@ -3274,6 +3284,8 @@ render at.
 
 ## Ghoul2 surface bolts (`G2API_AddBolt`'s surface-name path)
 
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
+
 Closes a real gap this file's own "not implemented" list had carried for a
 long time as "surface bolts... aren't implemented" - not a rare edge case,
 it turned out, but something real, exercised game code relies on for
@@ -3358,6 +3370,8 @@ that resolution succeeds and produces a matrix rather than failing.
 
 ## Ghoul2 model-to-model attachment
 
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
+
 Closes another real gap this file's own "not implemented" list carried as
 "model-to-model attachment (`AttachG2Model`/`AttachEnt`)". Confirmed real,
 exercised usage before implementing, not just an API shape that happens to
@@ -3431,6 +3445,8 @@ reason: this checkout's fixed test scenes don't happen to exercise the
 downstream visible effect.
 
 ## Ghoul2 per-level animation-file overrides (`SetAnimIndex`/`GetAnimIndex`)
+
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
 
 Closes another real gap this file's own "not implemented" list carried:
 "every model always uses whichever single `.gla` `VK_LoadGhoul2Skeleton`
@@ -3530,6 +3546,8 @@ effects weren't (see those sections above): this checkout's fixed test
 scenes don't happen to exercise it.
 
 ## Ghoul2 bone-angle overrides (`SetBoneAngles`/`SetBoneAnglesIndex`)
+
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
 
 Closes another real gap this file's own "not implemented" list carried
 since the original animation work: "bone-angle overrides/ragdoll/IK (a
@@ -5234,6 +5252,8 @@ still drawn after the restart.
 
 ## Ghoul2 models across vid_restart
 
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
+
 After `vid_restart` the player (and every other Ghoul2 character) was no
 longer drawn. SP's vid_restart shuts the renderer down and starts it again
 (`CL_Vid_Restart_f`). The server-side game, which owns the Ghoul2
@@ -5729,6 +5749,8 @@ region and 2.8 over the frame.
 
 ## Ghoul2 collision (`G2API_CollisionDetect`) and what it uncovered
 
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
+
 `G2API_CollisionDetect` was an empty stub. The server calls it for every
 trace that touches an entity with a Ghoul2 model (`SV_ClipMoveToEntities`,
 sv_world.cpp) and lets the trace pass through when no record comes back,
@@ -5798,6 +5820,8 @@ pixel-identical), so none of them depends on these paths.
 
 ## `G2API_SetNewOrigin`, model flags and `RE_GetModelBounds`
 
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
+
 The remaining two stubs from open point 8's earlier list, plus two neighbours:
 
 - **`G2API_SetNewOrigin`** returned false and did nothing. Vanilla stores
@@ -5827,6 +5851,8 @@ within 0.007 units, and a 3600-ray collision grid hits the same rays and
 triangles. All 14 reference scenes still match their references.
 
 ## `G2API_RemoveGhoul2Model`: the old weapon stayed in the hand
+
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
 
 `G2API_RemoveGhoul2Model` returned false and left the model in place. The
 game removes a held weapon or saber this way before adding the next one
@@ -5886,6 +5912,8 @@ now shows as in vanilla (it was missing; mean difference to vanilla 2.23 ->
 2.21). References re-blessed (three runs, identical).
 
 ## Dismemberment, and a crash that collision exposed
+
+*Superseded: the code this section describes was replaced by rd-vanilla's own (see "The vanilla Ghoul2 core"). Kept for the findings.*
 
 Dismemberment didn't work, for several reasons along one path. Found with a
 scripted test (t2_rancor: spawn a stormtrooper, freeze it with
@@ -6004,6 +6032,115 @@ references were re-blessed (three identical runs). Frame times on lavapipe
 are unchanged within noise (t2_rancor 28 ms, yavin1 37-39 ms, recording
 1.7/1.9 ms - compare "Performance: profiling and first optimizations").
 
+## The vanilla Ghoul2 core
+
+Until now rd-vulkan had its own Ghoul2 implementation. Every `G2API_*`
+entry point was rewritten: animation timing, per-bone tracks and blends,
+bone angles, bolts, surface on/off, model attachment, new origins and
+collision (the sections from "Skeletal animation" to "Dismemberment"
+describe it). In the scenes checked it matched vanilla, but every new
+piece of game behaviour exposed the next gap: ragdoll, IK and save games
+were still stubs, and gore data had no implementation. Each fix meant
+re-deriving vanilla code.
+
+Now rd-vanilla's own Ghoul2 sources are compiled into rd-vulkan,
+unmodified:
+
+- `g2core/g2core_*.cpp` each `#include` one of rd-vanilla's `G2_API.cpp`,
+  `G2_bolts.cpp`, `G2_bones.cpp`, `G2_misc.cpp`, `G2_surfaces.cpp`,
+  `tr_ghoul2.cpp` and `tr_model.cpp`. Their `#include "tr_local.h"`
+  resolves to rd-vanilla's header (the obstacle "Ghoul2 is not reused from
+  rd-vanilla" describes). That's fine: these translation units are meant
+  to see vanilla's types. Only one type name also exists in rd-vulkan
+  (`image_t`; it mangles differently, `image_s` vs `image_t`).
+  `CGhoul2Info` and the other shared types come from the shared headers,
+  with `_G2_GORE` set the same way on both sides (`q_shared.h`).
+- `g2core_rename.h` gives eight vanilla entry points that rd-vulkan also
+  defines a `G2Core_` prefix inside the core: `RE_RegisterModel`, the
+  level-load functions, `RE_BeginRegistration`, `R_LerpTag` and
+  `R_ModelBounds`.
+- `g2core_shim.cpp` provides what vanilla's renderer gives the core:
+  - `tr`, `tess` and `glConfig`;
+  - the cvars, with vanilla's names and defaults (`r_ghoul2animsmooth`
+    0.25, `broadsword` 1, ...);
+  - a default shader (the core reads shaders only for collision's
+    `hitLocation`/`hitMaterial`, which no shader here sets);
+  - skins, converted from rd-vulkan's registry into vanilla `skin_t`;
+  - vanilla's view, entity cull and `ProjectRadius`, so its LOD choice is
+    vanilla's;
+  - inert stubs for the GL draw path, which is compiled but never called.
+- rd-vulkan's `RE_RegisterModel` hands `.glm`/`.gla` to the core, so
+  `CGhoul2Info::mModel` is a real vanilla model handle. The level-load
+  hooks forward to the core: its model cache ages entries by level, and it
+  frees models unused on this level. `RE_RegisterMedia_LevelLoadEnd` now
+  also does vanilla's end-of-load calls: audio level-load end, music
+  restart, and clearing the engine's "already loading" flag. rd-vulkan's
+  version was empty. `RE_SVModelInit` resets the core's registry as vanilla
+  does. `R_ClearStuffToStopGhoul2CrashingThings`, which the engine calls
+  from `Hunk_Clear` after freeing the memory `model_t`s live in, clears
+  `tr` as vanilla does, then restores the defaults and model 0.
+- Drawing. `g2core_tr_ghoul2.cpp` adds three functions next to vanilla's
+  code, because they need what `tr_ghoul2.cpp` keeps file-local
+  (`CBoneCache`, `RootMatrix`, `G2_Sort_Models`, `G2_ComputeLOD`,
+  `R_GCullModel`):
+  - `G2Core_BeginEntity` does what `R_AddGhoulSurfaces` does before
+    `RenderSurfaces`: cull the entity, compute the root matrix (including
+    a new origin), transform each drawn model in bolt order with
+    `HackadelicOnClient` set, and pick each model's LOD.
+  - `G2Core_EvalRenderBones` then gives the matrices `RB_SurfaceGhoul`
+    skins with (`EvalRender`, render smoothing included) for the bones
+    that model's visible surfaces use at that LOD.
+  - `VK_DrawGhoul2Entities` skins its drawable copy of the mesh with them.
+
+  As in vanilla, bones are evaluated after `HackadelicOnClient` is
+  cleared. Vanilla evaluates them in the back end, and with the flag set,
+  bone-angle overrides read `boneInfo_t::newMatrix` instead of `::matrix`,
+  which differ for ragdoll bones. The skin is chosen as vanilla chooses it:
+  the entity's `customSkin`, else the model's `mSkin`, which cgame sets
+  every frame through `G2API_SetGhoul2ModelIndexes`. A personal model
+  (`RF_THIRD_PERSON`, the player's body in first person) is transformed
+  but not drawn, as in vanilla. rd-vulkan used to draw it.
+- Removed: about 3,800 lines of the reimplementation (the `G2API_*`
+  functions in tr_init.cpp; the pose, timing, bone-angle, bolt and
+  collision code, bind-pose skeletons and animation-handle tables in
+  tr_model.cpp). Replaying models after `vid_restart` is MD3-only now:
+  Ghoul2 handles belong to the core, and the drawable copies reload on
+  first draw.
+- Building: rd-vanilla's `tr_local.h` includes `qgl.h`, so compiling the
+  core needs the OpenGL headers (`libgl-dev`, which `libsdl2-dev` already
+  depends on). Nothing links against OpenGL.
+
+**Verified:**
+
+| check | result |
+|---|---|
+| 14 reference scenes | unchanged: the check passes without re-blessing (largest change yavin1, 0.07 mean). So the reimplementation matched vanilla in these scenes; the gains are elsewhere. |
+| ragdoll | deaths ragdoll now (`broadsword` defaults to 1; `G2API_SetRagDoll` was a stub). The scripted dismemberment on t2_rancor: difference to vanilla 8.88 -> 1.65 mean (the body's crop 18.6 -> 7.4); the dead trooper lies as in vanilla instead of in its death-animation pose. |
+| save games | `G2API_SaveGhoul2Models`/`LoadGhoul2Models` were stubs. Save and load on t3_rift gives the same picture as vanilla, and a save made with either renderer loads in the other with the characters intact. |
+| first person | t2_rancor with the rifle: 0.91 mean to vanilla, the player's body hidden as in vanilla. |
+| `vid_restart` | characters draw after it. |
+| gore | `G2API_AddSkinGore` is vanilla's now: wound geometry is built (not drawn yet, see open point 10), no crash. |
+| performance | lavapipe, old and new interleaved, two runs each: frame times within noise; CPU recording time academy1 2.34 -> 2.26 ms, yavin1 2.02 -> 2.21, t2_rancor 1.87 -> 2.34. |
+
+One difference this didn't change. With gore marks on (`cg_g2Marks 1`,
+the default), the scripted dismemberment ends differently in vanilla (the
+head comes off) than in rd-vulkan, both before this change and after
+(every renderer is deterministic run to run). With gore marks off they
+match. The core's gore code is now the same in both. Shifting rd-vulkan's
+own random-number stream, which ragdoll draws from, didn't change the
+outcome. So the cause is outside the core, perhaps a side effect of
+vanilla's drawing of gore. See open point 12.
+
+A bug from the previous commit turned up here. The patch triangulation
+(`RE_LoadWorldMap`) kept a reference to a vertex of `cpuVerts` while
+appending to it. That worked while the freed memory stayed mapped, and
+crashed on vjun1 and t2_rancor once the core changed the heap layout. It
+copies the vertex now.
+
+Next steps, from the plan this started: GPU skinning (the bone matrices
+are a plain per-model array now, ready to upload), drawing at the LOD the
+core picks (bones already follow it), and drawing skin gore.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -6059,28 +6196,15 @@ are unchanged within noise (t2_rancor 28 ms, yavin1 37-39 ms, recording
   above for what was verified. A flat (non-subdivided, non-warped) 6-face
   box using the sky shader's own name as its basename, always camera-
   centered; drawn depth-test/write-disabled before world geometry.
-- Ghoul2 (character/weapon model) rendering (`tr_model.cpp`) - real `.glm`
-  mesh parsing, `.skin` texture resolution (both the common single-file
-  case and the three-part `head|torso|lower` composite macro syntax),
-  bind-pose bone bolts, per-frame entity dispatch through the same
-  pipeline/vertex-format world geometry uses, and (see "Skeletal animation"/
-  "Live animation"/"Full `G2_TimingModel` port" above) real per-bone mesh
-  skinning driven by a real, live, time-driven animation state per model
-  instance (`G2API_SetBoneAnim`/`GetBoneAnim`/etc genuinely work now) -
-  independently-tracked per-bone-subtree animation (legs/torso can play
-  different animations at once, resolved via the real bone-hierarchy walk),
-  real cross-fade blending between an old and new animation over a real
-  `blendTime`, and real sub-frame interpolation between adjacent whole
-  frames - not a cruder single-whole-skeleton-track approximation. Real
-  per-instance surface on/off overrides (`SetSurfaceOnOff`), real
-  surface bolts (a bolt naming a `*`-prefixed tag surface, not just a
-  bone), real model-to-model attachment (`AttachG2Model`), and real
-  per-level animation-file overrides (`SetAnimIndex`/`GetAnimIndex`), and
-  real bone-angle overrides (`SetBoneAngles`/`SetBoneAnglesIndex`,
-  `BONE_ANGLES_POSTMULT` only) now too - see "Ghoul2 per-surface on/off
-  overrides"/"Ghoul2 surface bolts"/"Ghoul2 model-to-model attachment"/
-  "Ghoul2 per-level animation-file overrides"/"Ghoul2 bone-angle overrides"
-  above. Still missing: ragdoll/IK, LOD selection, gore.
+- Ghoul2 (character/weapon models): everything a Ghoul2 instance does -
+  model registry, animation, bone angles, bolts, surface on/off,
+  attachment, ragdoll, IK, collision, gore data, save games - is
+  rd-vanilla's own code (see "The vanilla Ghoul2 core"). `tr_model.cpp`
+  draws it: a drawable copy of each `.glm` per skin (`.skin` files, single
+  and three-part), skinned on the CPU with the bone matrices the core
+  computes, through the same pipeline/vertex format as world geometry.
+  Still missing: drawing at the LOD the core picks (LOD 0 is drawn), and
+  drawing skin gore.
 - Runtime polys (`RE_AddPolyToScene`, `tr_model.cpp`) - see "Runtime polys"
   above. Real per-scene queueing, CPU fan-to-triangle-list expansion, and a
   dedicated pipeline with the same three blend-mode variants (alpha/
@@ -6152,51 +6276,35 @@ been done since, see their sections above):
    "`G2API_RemoveGhoul2Model`" and "Dismemberment"). The big remaining
    vanilla differences in academy1 and t2_rancor turned out to be
    rendering (see "Mipmaps and vanilla's patch subdivision"), not game
-   state; a few academy1 NPCs still stand elsewhere. Ghoul2 functions SP
-   game code calls that are still empty, besides the skin gore no-ops
-   (point 10): `G2API_SetRagDoll` (deaths, g_main.cpp),
-   `G2API_SetBoneIKState`/`G2API_IKMove` (bg_pangles.cpp),
-   `G2API_RemoveBolt` (g_utils.cpp), `G2API_SetLodBias` (wp_saber.cpp).
+   state; a few academy1 NPCs still stand elsewhere. No Ghoul2 function
+   is empty any more: they are all vanilla's (see "The vanilla Ghoul2
+   core").
    The draw-sequence comparison used for the explosion (log `Q_flrand`/
    `Q_irand` callers in both renderers, diff) finds the first point where
    the games part.
 
 9. (Fixed: the first-person weapon - see "First-person weapon: tag-only
    MD3s, `R_LerpTag` and depth ranges".)
-10. **Skin gore isn't drawn.** `G2API_AddSkinGore`/`ClearSkinGore` are
-    no-ops (see "Dismemberment"): vanilla's red saber wounds and blaster
-    burns on characters are missing.
+10. **Skin gore isn't drawn.** `G2API_AddSkinGore` builds the wound
+    geometry now (vanilla's code, see "The vanilla Ghoul2 core"), but
+    rd-vulkan doesn't draw it: vanilla's red saber wounds and blaster burns
+    on characters are missing.
 11. (Fixed: t2_rancor's tunnel walls - see "Mipmaps and vanilla's patch
     subdivision". Patch draw-time LOD, `r_lodCurveError`, is still missing.)
+12. **Dismemberment with gore marks on ends differently from vanilla.**
+    With `cg_g2Marks 1` the scripted t2_rancor attack severs the head in
+    vanilla but not in rd-vulkan (before and after the vanilla Ghoul2 core;
+    with gore marks off they match). Not the core and not the renderer's
+    random-number stream - see the end of "The vanilla Ghoul2 core".
+13. **Ghoul2 LOD.** The core picks each model's LOD as vanilla does and
+    the bones follow it, but rd-vulkan draws LOD 0.
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does
 the same).
 
-- Ghoul2 skeletal animation is live now (see "Live animation"/"Full
-  `G2_TimingModel` port" above: `G2API_SetBoneAnim`/`GetBoneAnim`/etc
-  really work, time-driven, not stubs), with independently-tracked
-  per-bone-subtree animation (legs/torso/etc. playing different animations
-  at once, resolved via the real bone-hierarchy walk - not a single
-  whole-skeleton track), real cross-fade blending between an old and new
-  animation over a real `blendTime`, and real sub-frame interpolation
-  between adjacent whole frames. Reverse/negative-speed playback is ported
-  faithfully in `VK_Ghoul2TimingModel` but untested against a real scene,
-  since no real caller in this game currently uses it. `SetAnimIndex`/
-  `GetAnimIndex` (selecting *which* `.gla`/animation-file a model uses, a
-  different concept from which frame within one - relevant for NPCs with a
-  per-level animation-file override, e.g. `_humanoid_academy1.gla`) are
-  real now too - see "Ghoul2 per-level animation-file overrides" above.
-  Bone-angle overrides (`SetBoneAngles*`, `BONE_ANGLES_POSTMULT` only - see
-  "Ghoul2 bone-angle overrides" above) are real now too. Also still
-  missing: ragdoll, IK, LOD selection, gore, and tags. Surface bolts (a
-  bolt naming a *surface* rather than a bone) and model-to-model attachment
-  (`AttachG2Model`/`DetachG2Model`) are real now too - see "Ghoul2 surface
-  bolts"/"Ghoul2 model-to-model attachment" above, and so is `AttachEnt`
-  (cross-entity attachment for effects - see "Explosion edge: renderer
-  stubs that changed the game").
-  See "Ghoul2 is not reused from rd-vanilla" below for why the animation
-  system was a separate, larger task than the rest of this renderer.
+- Ghoul2: see "The vanilla Ghoul2 core" - all of it is vanilla's code now;
+  open points 10 and 13 list what isn't drawn yet.
 - `RE_SetRangedFog`, `R_SetTempGlobalFogColor`, and per-brush *local* fog
   volumes (a `LUMP_FOGS` entry with a real `brushNum`, bounded to one
   convex region, e.g. vjun1's `fog_black`) are all real now - see "World
@@ -6320,55 +6428,16 @@ the same).
   `RE_DrawRotatePic2`) and static-`.md3` model bounds (`R_ModelBounds`)
   *are* real now - see their own sections above.
 
-## Ghoul2 is not reused from rd-vanilla
+## Ghoul2 is not reused from rd-vanilla (superseded)
 
-The original plan for this scaffold was "the Ghoul2 CPU skeletal-animation
-system (`G2_*.cpp`) has zero direct OpenGL calls, so compile it in unchanged."
-That turned out to be true but insufficient: those files use
-`#include "tr_local.h"` as a quote-include, which resolves against their
-*own* directory (`code/rd-vanilla/`) before any `-I` search path, so
-compiling them here silently pulls in rd-vanilla's real, GL-coupled
-`trGlobals_t`/`model_t`/`shader_t` types - and then needs rd-vanilla's actual
-model/shader/skin registry (`R_GetModelByHandle` et al., defined in
-rd-vanilla's own `tr_model.cpp`/`tr_shader.cpp` - **not** the same file as
-this renderer's own `tr_model.cpp`, see below) to actually link. That's not
-"free" reuse, it's "port rd-vanilla's whole animation/bone-transform system
-too." Given that's a separate, larger task, most `G2API_*` entry points
-*beyond* model loading and skin registration are still stubbed (see
-`tr_init.cpp`) - no LOD selection, gore, or ragdoll; skeletal animation,
-bolts, and surface on/off overrides are real now (see "Live animation"/
-"Ghoul2 per-surface on/off overrides" above).
-
-What **is** real, and *is* a from-scratch reuse-avoiding implementation
-rather than a stub: `.glm` mesh parsing and static bind-pose rendering
-(`tr_model.cpp` in *this* directory - see "Ghoul2 rendering" above). That
-file re-derives the offset arithmetic from `mdx_format.h`'s shared,
-GL-agnostic structs directly (checked field-for-field against rd-vanilla's
-real `R_LoadMDXM`) rather than needing rd-vanilla's model registry at all -
-bind-pose geometry doesn't need bone transforms, so it sidesteps the
-animation-system reuse problem entirely for this first pass.
-`CGhoul2Info_v`'s backing store (`IGhoul2InfoArray`, `tr_init.cpp`) is also
-real, small and self-contained.
-
-One easy-to-repeat mistake in that backing-store implementation,
-`CVulkanGhoul2InfoArray` (`tr_init.cpp`): its `New()` must never return
-handle `0` - `CGhoul2Info_v` (`game/ghoul2_shared.h`) uses `0` as its own
-"not allocated" sentinel, so a genuinely-valid handle of `0` is
-indistinguishable from "empty" and trips `assert(mItem)` in
-`CGhoul2Info_v::operator[]`. The constructor burns index 0 at startup
-(permanently marked invalid) so real allocations start at 1 - see its
-comment. `tr_model.cpp`'s own model/skin caches (indices into
-`s_ghoul2Models`/`s_skins`) follow the identical "index 0 is reserved,
-0 == not-yet-loaded/failed-to-load" convention for the same reason.
-
-Also worth knowing: `G2API_InitGhoul2Model`/`RE_RegisterModel` still report
-*success* even when the underlying model fails to load or has no drawable
-surfaces (`mModel` just stays `0`, silently skipped at draw time) - that's
-deliberate, not an oversight, see "3D world geometry" above for the
-game-side fatal-error chain (`Com_Error(ERR_DROP, ...)`) that a failure
-return triggers, which would otherwise abort map loading before
-`RE_RenderScene` ever runs. `RE_RegisterSkin` is a real implementation now
-(see "Ghoul2 rendering" above), not part of that fake-success list.
+Kept for the history: this explained why rd-vulkan first reimplemented
+Ghoul2. rd-vanilla's `G2_*.cpp` use `#include "tr_local.h"` as a
+quote-include, which resolves against their own directory before any `-I`
+path, so compiled here they see rd-vanilla's GL-coupled `trGlobals_t`/
+`model_t`/`shader_t` types and need rd-vanilla's model/shader/skin
+registries to link. "The vanilla Ghoul2 core" does exactly that on
+purpose: the core's translation units see vanilla's types, and a small
+shim supplies the registries.
 
 ## Reuse strategy for the next passes
 
@@ -6378,11 +6447,10 @@ graphics-API-agnostic *except* where they also issue GL calls inline (texture
 upload, state changes) or depend on rd-vanilla's own directory-local
 `tr_local.h` (see above). Real reuse needs those split into "parse"
 (reusable as-is or with the include fixed) and "submit to GPU"
-(Vulkan-specific, new) - and the include-resolution gotcha needs a real fix
-(e.g. compiling a rd-vulkan-local copy that includes *this* directory's
-tr_local.h, or restructuring rd-vanilla's includes to not rely on
-same-directory resolution) before anything from `code/rd-vanilla/` can be
-compiled into this target and get *this* target's types.
+(Vulkan-specific, new). Where the parsing code doesn't need to see *this*
+target's types, it can be compiled as is: the Ghoul2 core does that (see
+"The vanilla Ghoul2 core"), keeping rd-vanilla's types inside its own
+translation units.
 
 `tr_world.cpp`'s BSP loader is the one place this has actually happened, and
 it's a useful data point for how much of the above holds up: the raw lump
@@ -6400,7 +6468,9 @@ to it.
 Requires the Vulkan SDK (loader + headers) and `glslangValidator` (part of
 `glslang-tools` on Debian/Ubuntu). Configure with `-DBuildSPRdVulkan=ON`; if
 either dependency is missing, the CMake configure step disables this target
-with a warning rather than failing the whole build.
+with a warning rather than failing the whole build. The vanilla Ghoul2 core
+also needs the OpenGL headers to compile (`libgl-dev`; see "The vanilla
+Ghoul2 core").
 
 **Use the Ninja generator** (`cmake -G Ninja ...`) rather than the default
 Unix Makefiles - this is a fast-moving renderer under active, incremental

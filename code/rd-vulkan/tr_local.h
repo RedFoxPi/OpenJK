@@ -637,10 +637,10 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd );
 // camera's own left/up basis vectors) - mvp is still passed separately
 // since it's already computed by the caller.
 void VK_DrawScenePolys( const float *mvp, const refdef_t *fd );
-// restarting (vid_restart): the game keeps its Ghoul2 instances and the
-// model handles in them across the restart, so the loaded models are
-// recorded and VK_ReplayModelRegistrations reloads them under the same
-// handles once the new renderer is up (tr_model.cpp).
+// restarting (vid_restart): the game keeps its MD3 model handles across the
+// restart, so the loaded MD3s are recorded and VK_ReplayModelRegistrations
+// reloads them under the same handles once the new renderer is up
+// (tr_model.cpp). Ghoul2 handles belong to the vanilla Ghoul2 core.
 void VK_ShutdownGhoul2Models( bool restarting = false );
 void VK_ReplayModelRegistrations( void );
 // Non-Ghoul2 static models (.md3) - map set pieces (misc_model_static),
@@ -711,153 +711,33 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle );
 // VulkanSkin in tr_model.cpp), returns a handle usable as VK_LoadGhoul2Model's
 // skinHandle. Called from RE_RegisterSkin below.
 int VK_RegisterSkin( const char *name );
-bool VK_GetSkinOffSurfaces( int skinHandle, std::vector<std::string> &out );
-// Resolves a Ghoul2 surface name to its original mdxmSurfHierarchy_t index
-// (case-insensitive, matching real G2_IsSurfaceLegal - tr_model.cpp for the
-// only caller, G2API_SetSurfaceOnOff, tr_init.cpp) and, if found, writes
-// that surface's baked-default G2SURFACEFLAG_* flags to *outBaseFlags.
-// Returns -1 if not found (unknown name, or modelCacheIndex isn't a real
-// Ghoul2 model - a VulkanStaticModel's empty surfaceNames always misses).
-int VK_FindGhoul2SurfaceIndex( int modelCacheIndex, const char *surfaceName, unsigned int *outBaseFlags );
-int VK_GetGhoul2SurfaceRenderStatus( int modelCacheIndex, const surfaceInfo_v &slist, const char *surfaceName );
-// rd-vanilla's G2API_CollisionDetect (tr_model.cpp): traces the ray against
-// every collidable model's skinned mesh and fills collRecMap, sorted by
-// distance.
-void VK_Ghoul2CollisionDetect( CCollisionRecord *collRecMap, CGhoul2Info_v &ghoul2, const vec3_t angles, const vec3_t position,
-	int frameNumber, int entNum, const vec3_t rayStart, const vec3_t rayEnd, const vec3_t scale, EG2_Collision traceType, int useLod, float fRadius );
-// Bolt support (see VulkanSkeleton's comment in tr_model.cpp) - used by
-// G2API_AddBolt/G2API_GetBoltMatrix below. modelCacheIndex is a
-// VK_LoadGhoul2Model return value (i.e. CGhoul2Info::mModel).
-// VK_FindGhoul2Bone returns -1 if not found (same contract as
-// G2API_AddBolt). VK_GetGhoul2BoneBasePoseMat (rest pose) and
-// VK_GetGhoul2BoneCurrentPoseMat (this instance's actual currently animated
-// pose - see its own comment, tr_model.cpp, for why G2API_GetBoltMatrix
-// needs this one, not the rest-pose one) both return false (leaving *out
-// untouched) on any invalid index.
-int VK_FindGhoul2Bone( int modelCacheIndex, const char *boneName );
-bool VK_GetGhoul2BoneBasePoseMat( int modelCacheIndex, int boneIndex, mdxaBone_t *out );
-bool VK_GetGhoul2BoneCurrentPoseMat( int modelCacheIndex, const CGhoul2Info *ghlInfo, int boneIndex, int currentTime, mdxaBone_t *out,
-	const mdxaBone_t *attachBase = nullptr );
-// Surface-bolt counterpart to VK_GetGhoul2BoneCurrentPoseMat, for a bolt
-// whose boltInfo_t has a surfaceNumber instead of a boneNumber - see this
-// function's own comment (tr_model.cpp) for the real formula it ports and
-// why. Returns false (leaving *out untouched) if surfIndex isn't a real
-// G2SURFACEFLAG_ISBOLT surface on this model (VulkanGhoul2Model::
-// tagTriangles has no entry for it) or any other invalid input.
-bool VK_GetGhoul2SurfaceBoltMatrix( int modelCacheIndex, int surfIndex, const CGhoul2Info *ghlInfo, int currentTime, mdxaBone_t *out,
-	const mdxaBone_t *attachBase = nullptr );
-// The pose seed of sub-model subModelIdx of an instance when it is attached
-// to a sibling (G2API_AttachG2Model's mModelBoltLink): that sibling's current
-// bolt matrix (itself following its own attachment). For the root or an
-// unattached sub-model: the root seed moved by G2API_SetNewOrigin when the
-// instance has one, else false (use the fixed root rotation). Also false for
-// an unresolvable bolt. Used by the draw path, G2API_GetBoltMatrix and
-// collision, so a bolt on an attached model (a held saber's *blade1) is
-// where the model is drawn.
+const std::vector<std::pair<std::string, std::string>> *VK_GetSkinEntries( int skinHandle );
+
+// The vanilla Ghoul2 core (g2core/, see g2core_rename.h for the G2Core_
+// names): rd-vanilla's own G2_*.cpp/tr_ghoul2.cpp/tr_model.cpp.
+void G2Core_Init( void );
+void G2Core_SVModelInit( void );
+void G2Core_ClearStuffToStopGhoul2CrashingThings( void );
+qboolean G2Core_IsCoreModelName( const char *name );
+qhandle_t G2Core_RE_RegisterModel( const char *name );
+void G2Core_RE_RegisterMedia_LevelLoadBegin( const char *psMapName, ForceReload_e eForceReload, qboolean bAllowScreenDissolve );
+void G2Core_RE_RegisterMedia_LevelLoadEnd( void );
+int G2Core_RE_RegisterMedia_GetLevel( void );
+qboolean G2Core_RE_RegisterModels_LevelLoadEnd( qboolean bDeleteEverythingNotUsedThisLevel );
+// The skeleton half of vanilla's Ghoul2 draw path (g2core_tr_ghoul2.cpp):
+// SetView per scene; BeginEntity culls an entity and transforms its drawn
+// models' bones (false: draw nothing; personal model: transformed, not
+// drawn); EvalRenderBones gives one model's skinning matrices (indexed by
+// skeleton bone) for the bones its visible surfaces use at the LOD vanilla
+// picked (ModelLod).
+void G2Core_SetView( const refdef_t &fd, float distanceCull );
+bool G2Core_BeginEntity( const refEntity_t &refEnt, int *outCurrentTime, bool *outPersonalModel );
+bool G2Core_IsModelDrawn( const CGhoul2Info &g );
+int G2Core_ModelLod( int modelIndex );
+void G2Core_EvalRenderBones( CGhoul2Info &g, int lod, const std::vector<char> &visibleSurfaces, std::vector<mdxaBone_t> &out );
+float VK_GetDistanceCull( void );
 // The current scene's viewport, for per-entity depth ranges (tr_model.cpp).
 void VK_SetSceneViewport( const VkViewport &viewport );
-bool VK_GetGhoul2AttachBase( const CGhoul2Info_v &ghoul2, int subModelIdx, int currentTime, mdxaBone_t *out, int depth = 0 );
-// CGhoul2Info::mModelBoltLink's bit-packing (model-to-model attachment,
-// G2API_AttachG2Model/G2API_DetachG2Model in tr_init.cpp, consumed at draw
-// time by VK_DrawGhoul2Entities in tr_model.cpp) - same encoding as
-// rd-vanilla's real MODEL_SHIFT/BOLT_SHIFT/MODEL_AND/BOLT_AND (ghoul2/G2.h),
-// copied verbatim rather than rederived since a bit-packing width subtly
-// wrong is easy to get wrong and hard to notice. Shared here (rather than
-// duplicated) so the encode side (tr_init.cpp) and decode side
-// (tr_model.cpp) can never drift apart.
-static const int kG2ModelWidth = 10;
-static const int kG2BoltWidth = 10;
-static const int kG2BoltShift = 0;
-static const int kG2ModelShift = kG2BoltShift + kG2BoltWidth;
-static const int kG2ModelAnd = ( 1 << kG2ModelWidth ) - 1;
-static const int kG2BoltAnd = ( 1 << kG2BoltWidth ) - 1;
-// Entity bolt info (G2API_AttachEnt): rd-vanilla's ENTITY_WIDTH/
-// ENTITY_SHIFT/ENTITY_AND, above the model and bolt fields.
-static const int kG2EntityWidth = 12;
-static const int kG2EntityShift = kG2ModelShift + kG2ModelWidth;
-static const int kG2EntityAnd = ( 1 << kG2EntityWidth ) - 1;
-// The .gla's own recorded name (mdxaHeader_t::name, e.g.
-// "models/players/_humanoid/_humanoid" - no extension), read straight out
-// of VulkanSkeleton::fileData (kept resident for exactly this kind of
-// on-demand header access - see that field's comment). Backs
-// G2API_GetGLAName below; real callers (NPC_stats.cpp's G_LoadAnimFileSet,
-// g_client.cpp, g_main.cpp) use this to find a model's animation.cfg by
-// skeleton name, so a wrong or hardcoded-always-"_humanoid" answer here
-// silently breaks animation.cfg lookup for every non-humanoid model
-// (droids, creatures) even once real per-model resolution is otherwise
-// working - see G2API_GetGLAName's own comment (tr_init.cpp). Returns
-// nullptr for an invalid modelCacheIndex, same convention as
-// VK_FindGhoul2Bone's -1.
-const char *VK_GetGhoul2GLAName( int modelCacheIndex );
-// Computes every bone's object-space pose matrix for one instance right
-// now (see VK_ComputeGhoul2Pose's own comment in tr_model.cpp for the real,
-// verified-against-rd-vanilla math, the per-bone hierarchy-inheritance
-// resolution, and its remaining deliberate scope cuts). skeletonIndex is
-// VK_LoadGhoul2Skeleton's return value, not a model cache index. Clears
-// and leaves outBones empty on any invalid input. attachBase, if non-null,
-// replaces the fixed root-rotation constant every root bone would
-// otherwise seed its hierarchy walk with - see VK_DrawGhoul2Entities's own
-// comment ("Ghoul2 model-to-model attachment") for the one real case that
-// needs this: a sub-model attached to a bolt on a sibling sub-model within
-// the same entity (G2API_AttachG2Model) is seeded with that bolt's current
-// matrix instead of the ordinary fixed root rotation, so its own hierarchy
-// composes relative to the bolt rather than the entity's raw origin/axis.
-void VK_ComputeGhoul2Pose( int skeletonIndex, const CGhoul2Info *ghlInfo, int currentTime, std::vector<mdxaBone_t> &outBones, const mdxaBone_t *attachBase = nullptr );
-// Per-level animation-file-override handle space (G2API_SetAnimIndex/
-// GetAnimIndex/PrecacheGhoul2Model, tr_init.cpp) - see
-// VK_PrecacheGhoul2AnimHandle's own comment (tr_model.cpp) for the real
-// mechanism this backs. animNameNoExt has no ".gla" extension (same
-// convention as VK_LoadGhoul2Skeleton, which this calls internally).
-// Returns 0 (falsy) if the file doesn't exist, same as a failed
-// RE_RegisterModel in real vanilla.
-int VK_PrecacheGhoul2AnimHandle( const char *animNameNoExt );
-// G2API_PrecacheGhoul2Model for non-.gla files (a .glm, an .md3, ...) - a
-// handle in a range disjoint from the .gla handles above; 0 if the file
-// doesn't exist. VK_PrecachedModelAnimName returns a precached .glm's own
-// .gla name (mdxmHeader_t::animName; "" for a non-.glm), or nullptr for a
-// handle that isn't one of these. See VK_PrecacheModelHandle's comment.
-int VK_PrecacheModelHandle( const char *fileName );
-const char *VK_PrecachedModelAnimName( int handle );
-// Resets the above handle numbering - see this function's own comment
-// (tr_model.cpp) for the real per-level crash this fixes. Called from
-// RE_SVModelInit (tr_init.cpp), once per level, before the game's precache.
-void VK_ResetGhoul2AnimHandles( void );
-// Live per-instance, per-bone animation state (see VulkanGhoul2AnimState's
-// comment in tr_model.cpp for the real scope/simplifications) - backs
-// G2API_SetBoneAnim/GetBoneAnim/PauseBoneAnim/IsPaused/StopBoneAnim below.
-// ghlInfo is the exact CGhoul2Info pointer those G2API calls receive, used
-// as an opaque identity key (this renderer never dereferences it itself -
-// only G2API_GetBoneIndex, tr_init.cpp, does, to resolve a bone name via
-// ghlInfo->mModel). boneIndex is the real skeleton bone index this state
-// applies to (resolved by the caller - the By-name G2API variants resolve
-// it via VK_FindGhoul2Bone before calling these; the ...Index variants
-// already have one, now that G2API_GetBoneIndex actually returns real
-// indices instead of always -1 - see its own comment for why that
-// mattered far beyond just animation).
-// setFrame (-1 = start fresh at startFrame) and blendTime (only meaningful
-// with the real BONE_ANIM_BLEND flag bit set in flags) are real parameters
-// now, not ignored - see this function's own comment (tr_model.cpp) for the
-// exact rd-vanilla-matching arithmetic (continuity across a re-affirmed
-// anim, and cross-fading from whatever was previously playing on this bone
-// over blendTime milliseconds).
-void VK_SetGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex, int startFrame, int endFrame, int flags, float animSpeed, int startTime, float setFrame, int blendTime );
-bool VK_GetGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex, int currentTime, float *currentFrame, int *startFrame, int *endFrame, int *flags, float *animSpeed );
-bool VK_PauseGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex, int currentTime );
-bool VK_IsGhoul2BoneAnimPaused( const CGhoul2Info *ghlInfo, int boneIndex );
-bool VK_StopGhoul2BoneAnim( const CGhoul2Info *ghlInfo, int boneIndex );
-// Clears all animation tracks and angle overrides on one instance - see
-// G2API_SetAnimIndex (tr_init.cpp) for why.
-void VK_ClearGhoul2BoneState( const CGhoul2Info *ghlInfo );
-void VK_CopyGhoul2BoneState( const CGhoul2Info *from, const CGhoul2Info *to );
-const char *VK_GetGhoul2SurfaceName( const char *fileName, int surfNumber );
-// Real G2API_SetBoneAngles/SetBoneAnglesIndex (tr_init.cpp) - see this
-// function's own comment (tr_model.cpp) for the real G2_Generate_Matrix
-// formula it ports, and why only the BONE_ANGLES_POSTMULT flag is
-// implemented (the only one any real call site in this game's own code
-// ever uses). Returns false (silent no-op, leaving any previously-set
-// override for this bone unchanged) for an unresolvable ghlInfo/boneIndex
-// or a flags value without POSTMULT set.
-bool VK_SetGhoul2BoneAngles( const CGhoul2Info *ghlInfo, int boneIndex, const vec3_t angles, int flags, Eorientations up, Eorientations left, Eorientations forward );
 
 // tr_shader.cpp
 //

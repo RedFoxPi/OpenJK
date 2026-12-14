@@ -452,6 +452,9 @@ static float s_oldRangedFog = 0.0f; // exact port of rd-vanilla's g_oldRangedFog
 // distanceCull's effect on ranged fog, not the (much larger, unrelated)
 // change to expand it into this renderer's culling/projection code too.
 static float s_distanceCull = 12000.0f;
+// The map's distanceCull, for the vanilla Ghoul2 core's far-plane cull
+// (G2Core_SetView).
+float VK_GetDistanceCull( void ) { return s_distanceCull; }
 
 // BSP light grid (LUMP_LIGHTGRID + LUMP_LIGHTARRAY), the per-cell ambient/
 // directed light that real rd-vanilla lights every RT_MODEL entity with
@@ -3154,7 +3157,8 @@ void RE_LoadWorldMap( const char *name )
 			int gridW = 0, gridH = 0;
 			if ( VK_SubdividePatchToGrid( surf.patchWidth, surf.patchHeight, points.data(), grid, gridW, gridH ) )
 			{
-				const WorldVertex &tmpl = cpuVerts[surf.firstVert];
+				// A copy: cpuVerts grows below.
+				const WorldVertex tmpl = cpuVerts[surf.firstVert];
 				const uint32_t vertBase = (uint32_t)cpuVerts.size();
 				for ( const PatchVert &g : grid )
 				{

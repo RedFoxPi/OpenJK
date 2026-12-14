@@ -46,17 +46,32 @@ if(BuildSPRdVulkan)
 
 	set(SPRDVulkanDefines ${SharedDefines} "RENDERER" "_JK2EXE")
 
-	# GHOUL2 (G2_*.cpp / tr_ghoul2.cpp) is NOT reused here, despite having no
-	# direct GL calls itself: those files use #include "tr_local.h" as a
-	# quote-include, which resolves against their OWN directory
-	# (code/rd-vanilla/) before any -I search path, so compiling them here
-	# silently pulls in rd-vanilla's real GL-coupled trGlobals_t/model_t/
-	# shader_t types (and needs rd-vanilla's model/shader/skin registries -
-	# R_GetModelByHandle et al - to actually link). Real reuse needs rd-
-	# vanilla's asset-parsing layer ported over too, which is future work -
-	# see rd-vulkan/README.md. G2API_* is stubbed in tr_init.cpp, except for
-	# model loading/rendering itself (tr_model.cpp), which parses .glm files
-	# directly using the shared, GL-agnostic mdx_format.h structs.
+	# The Ghoul2 core - rd-vanilla's own G2_*.cpp, tr_ghoul2.cpp and
+	# tr_model.cpp, compiled unmodified (each wrapper just #includes the
+	# vanilla file) so animation, bolts, collision, ragdoll/IK, gore data and
+	# save games behave exactly like vanilla. Their quote-includes resolve
+	# against code/rd-vanilla/, so they see rd-vanilla's tr_local.h types;
+	# g2core_shim.cpp provides the few renderer services they need on top of
+	# rd-vulkan. rd-vanilla's tr_local.h includes qgl.h, so the OpenGL
+	# *headers* are needed to compile (nothing links against OpenGL). See
+	# rd-vulkan/README.md, "The vanilla Ghoul2 core".
+	find_package(OpenGL REQUIRED)
+	list(APPEND SPRDVulkanRendererIncludeDirectories ${OPENGL_INCLUDE_DIR})
+	set(SPRDVulkanG2CoreFiles
+		"${SPDir}/ghoul2/G2.h"
+		"${SPDir}/ghoul2/ghoul2_gore.h"
+		"${SPDir}/rd-vulkan/g2core/g2core_rename.h"
+		"${SPDir}/rd-vulkan/g2core/g2core_G2_API.cpp"
+		"${SPDir}/rd-vulkan/g2core/g2core_G2_bolts.cpp"
+		"${SPDir}/rd-vulkan/g2core/g2core_G2_bones.cpp"
+		"${SPDir}/rd-vulkan/g2core/g2core_G2_misc.cpp"
+		"${SPDir}/rd-vulkan/g2core/g2core_G2_surfaces.cpp"
+		"${SPDir}/rd-vulkan/g2core/g2core_tr_ghoul2.cpp"
+		"${SPDir}/rd-vulkan/g2core/g2core_tr_model.cpp"
+		"${SPDir}/rd-vulkan/g2core/g2core_shim.cpp"
+		)
+	source_group("ghoul2" FILES ${SPRDVulkanG2CoreFiles})
+	set(SPRDVulkanFiles ${SPRDVulkanFiles} ${SPRDVulkanG2CoreFiles})
 
 	list(APPEND SPRDVulkanRendererIncludeDirectories ${JPEG_INCLUDE_DIR})
 	list(APPEND SPRDVulkanRendererLibraries          ${JPEG_LIBRARIES})
