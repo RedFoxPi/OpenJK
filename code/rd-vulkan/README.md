@@ -6200,8 +6200,29 @@ differ only in drawing. The previous build drew several dead troopers
 standing (other instances' poses); the new one draws them where they lie,
 as vanilla does. The 14 reference scenes are unchanged.
 
-Next: drawing skin gore, and drawing the LOD the core picks (the bones
-already follow it).
+## Ghoul2 LODs
+
+The vanilla Ghoul2 core picks each model's LOD as vanilla does
+(`G2_ComputeLOD`: projected radius, `r_lodscale`, `r_lodbias`, the model's
+own bias, `RF_G2MINLOD`), but rd-vulkan drew LOD 0 regardless. Now
+`VK_LoadGhoul2Model` loads every LOD of the `.glm` (`Ghoul2DrawLod`: each
+with its own surfaces, skinning inputs, index buffer and skin slots).
+Each surface's material is resolved once and shared by all LODs, so the
+descriptor pool isn't used up any faster. The draw uses the LOD the core
+picked, and `G2Core_EvalRenderBones` evaluates the bones of that LOD's
+visible surfaces only. The fallback that evaluated other bones unsmoothed
+for LOD 0's sake is gone: no drawn vertex uses them, and vanilla doesn't
+evaluate them either.
+
+**Verified** with a frozen stormtrooper on t2_rancor and `r_lodbias 2`
+(forcing coarse LODs up close). Vanilla and rd-vulkan now draw the same
+low-detail meshes, while the previous build drew full detail. On the
+pixels that changed, the difference to vanilla dropped from 12.97 to 2.33
+mean. Of the reference scenes only academy1 changes (its distant NPCs),
+slightly toward vanilla; the check passes unchanged, and the scripted
+dismemberment is identical.
+
+Next: drawing skin gore.
 
 ## What's actually implemented
 
@@ -6264,9 +6285,8 @@ already follow it).
   rd-vanilla's own code (see "The vanilla Ghoul2 core"). `tr_model.cpp`
   draws it: a drawable copy of each `.glm` per skin (`.skin` files, single
   and three-part), skinned on the CPU with the bone matrices the core
-  computes, through the same pipeline/vertex format as world geometry.
-  Still missing: drawing at the LOD the core picks (LOD 0 is drawn), and
-  drawing skin gore.
+  computes, at the LOD the core picks, through the same pipeline/vertex
+  format as world geometry. Still missing: drawing skin gore.
 - Runtime polys (`RE_AddPolyToScene`, `tr_model.cpp`) - see "Runtime polys"
   above. Real per-scene queueing, CPU fan-to-triangle-list expansion, and a
   dedicated pipeline with the same three blend-mode variants (alpha/
@@ -6358,15 +6378,15 @@ been done since, see their sections above):
     vanilla but not in rd-vulkan (before and after the vanilla Ghoul2 core;
     with gore marks off they match). Not the core and not the renderer's
     random-number stream - see the end of "The vanilla Ghoul2 core".
-13. **Ghoul2 LOD.** The core picks each model's LOD as vanilla does and
-    the bones follow it, but rd-vulkan draws LOD 0.
+13. (Fixed: Ghoul2 models draw at the LOD the core picks - see "Ghoul2
+    LODs".)
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does
 the same).
 
 - Ghoul2: see "The vanilla Ghoul2 core" - all of it is vanilla's code now;
-  open points 10 and 13 list what isn't drawn yet.
+  open point 10 lists what isn't drawn yet.
 - `RE_SetRangedFog`, `R_SetTempGlobalFogColor`, and per-brush *local* fog
   volumes (a `LUMP_FOGS` entry with a real `brushNum`, bounded to one
   convex region, e.g. vjun1's `fog_black`) are all real now - see "World

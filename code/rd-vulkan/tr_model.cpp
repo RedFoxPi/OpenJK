@@ -26,8 +26,8 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 // vanilla Ghoul2 core"). This file turns a posed instance into Vulkan draws:
 // it keeps a drawable copy of each .glm per skin (vertex/index buffers,
 // per-surface shader stages), takes the bone matrices the core computes
-// (G2Core_EvalRenderBones) and skins the mesh with them. No LOD selection
-// (LOD 0 always) and no skin gore drawing yet.
+// (G2Core_EvalRenderBones) and skins the mesh with them, at the LOD the core
+// picks. No skin gore drawing yet.
 //
 // GLM parsing for the drawable copy follows rd-vanilla's R_LoadMDXM offset
 // arithmetic field-for-field.
@@ -136,7 +136,9 @@ struct GhoulSkinChunk
 	void *mapped = nullptr;
 };
 
-struct VulkanGhoul2Model
+// One LOD of a drawable Ghoul2 model: its surfaces, skinning inputs and
+// index buffer, and the skinned-vertex slots of the instances drawn at it.
+struct Ghoul2DrawLod
 {
 	std::vector<GhoulSurfaceDraw> surfaces;
 	// One slot of skinned vertex data per drawn instance per frame, not one
@@ -165,6 +167,13 @@ struct VulkanGhoul2Model
 	// when the frame is submitted.
 	uint32_t skinSlotsUsed = 0;
 	uint64_t skinFrameSerial = 0;
+};
+
+struct VulkanGhoul2Model
+{
+	// Every LOD of the .glm, index = LOD number; the draw picks the one the
+	// vanilla Ghoul2 core chose (G2Core_ModelLod).
+	std::vector<Ghoul2DrawLod> lods;
 	// Baked-default G2SURFACEFLAG_* flags, indexed by the same original
 	// mdxmSurfHierarchy_t index (thisSurfaceIndex) GhoulSurfaceDraw::surfIndex
 	// carries - for the visible-surface walk (VK_GetGhoul2VisibleSurfaces).
@@ -719,91 +728,102 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 			(intptr_t)( &((mdxmSurfHierarchy_t *)0)->childIndexes[ surfInfo->numChildren ] ) );
 	}
 
-	// LOD 0 only - the highest-detail level and the first one ofsLODs points
-	// at. No LOD selection (see README.md): every Ghoul2 entity always draws
-	// at full detail regardless of distance.
-	const mdxmLOD_t *lod = (const mdxmLOD_t *)( base + hdr->ofsLODs );
-	const mdxmSurface_t *surf = (const mdxmSurface_t *)
-		( (const byte *)lod + sizeof( mdxmLOD_t ) + (size_t)hdr->numSurfaces * sizeof( mdxmLODSurfOffset_t ) );
-
-	std::vector<uint32_t> cpuIndexes;
-	std::vector<GhoulSurfaceDraw> drawSurfaces;
-	std::vector<GhoulSkinVertex> skinSource;
-
-	for ( int i = 0; i < hdr->numSurfaces; i++ )
+	// Each surface's material (texture descriptor set, stage passes,
+	// lighting flags), resolved once and shared by every LOD.
+	struct SurfaceMaterial
 	{
-		int surfIndex = surf->thisSurfaceIndex;
-		bool isBolt = surfIndex >= 0 && surfIndex < hdr->numSurfaces &&
-			( surfaceFlags[surfIndex] & G2SURFACEFLAG_ISBOLT );
-		// Surfaces that are off by default load too: an instance can switch
-		// them on (G2API_SetSurfaceOnOff - dismemberment's limb caps), and
-		// the draw walk (VK_GetGhoul2VisibleSurfaces) decides what shows.
-		bool skip = ( surfIndex < 0 || surfIndex >= hdr->numSurfaces )
-			|| isBolt
-			|| surf->numVerts <= 0 || surf->numTriangles <= 0;
-
-		if ( !skip )
+		bool resolved = false;
+		bool drawable = false;
+		GhoulSurfaceDraw draw = {};
+	};
+	std::vector<SurfaceMaterial> materials( hdr->numSurfaces );
+	auto resolveMaterial = [&]( int surfIndex ) -> SurfaceMaterial &
+	{
+		SurfaceMaterial &m = materials[surfIndex];
+		if ( m.resolved )
 		{
-			// A skin's per-surface override takes priority over the .glm's
-			// own (usually empty, for humanoid models) embedded shader name -
-			// same precedence as rd-vanilla's real skin system.
-			const std::string *shaderName = &surfaceShaders[surfIndex];
-			auto skinOverride = skin.surfaceShaders.find( surfaceNames[surfIndex] );
-			if ( skinOverride != skin.surfaceShaders.end() )
+			return m;
+		}
+		m.resolved = true;
+		// A skin's per-surface override takes priority over the .glm's
+		// own (usually empty, for humanoid models) embedded shader name -
+		// same precedence as rd-vanilla's real skin system.
+		const std::string *shaderName = &surfaceShaders[surfIndex];
+		auto skinOverride = skin.surfaceShaders.find( surfaceNames[surfIndex] );
+		if ( skinOverride != skin.surfaceShaders.end() )
+		{
+			shaderName = &skinOverride->second;
+		}
+		image_t *img = VK_FindImage( shaderName->c_str() );
+		if ( !img )
+		{
+			// Same fallback as tr_world.cpp's world surfaces: an opaque
+			// script shader with no direct image uses its first stage's map.
+			if ( VK_GetShaderBlendMode( shaderName->c_str() ) == BLEND_OPAQUE )
 			{
-				shaderName = &skinOverride->second;
-			}
-			image_t *img = VK_FindImage( shaderName->c_str() );
-			if ( !img )
-			{
-				// Same fallback, same reasoning, as RE_LoadWorldMap's identical
-				// gap (tr_world.cpp) - confirmed here against a second, real
-				// case: vjun1's jedi_tf NPC (Ghoul2, not world BSP) has its
-				// torso skin-overridden to "models/players/jedi_tf/
-				// torso_01_clothes", which isn't a texture file at all (no
-				// matching .tga/.jpg/.png ships), only a .shader script -
-				// `models/players/jedi_tf/torso_01_clothes { { map .../
-				// torso_01 blendFunc GL_ONE GL_ZERO ... } }` (shaders/
-				// players.shader) - that resolves opaquely to the real
-				// torso_01 texture. Without this, VK_FindImage's direct
-				// lookup fails and the surface is silently dropped, which is
-				// exactly what made her torso (and a couple of other
-				// surfaces sharing this same indirection, e.g. "..._skin")
-				// invisible while her arms/hands/legs - skin-overridden to
-				// shaders that happen to share their file name directly,
-				// e.g. "torso_01_arms" - rendered fine. Gated on BLEND_OPAQUE
-				// for the same reason as the world-geometry fallback: not
-				// safe to assume for a shader that's actually translucent.
-				if ( VK_GetShaderBlendMode( shaderName->c_str() ) == BLEND_OPAQUE )
+				const char *mapImage = VK_GetShaderMapImage( shaderName->c_str() );
+				if ( mapImage )
 				{
-					const char *mapImage = VK_GetShaderMapImage( shaderName->c_str() );
-					if ( mapImage )
-					{
-						img = VK_FindImage( mapImage );
-					}
+					img = VK_FindImage( mapImage );
 				}
 			}
-			// A multi-stage shader script draws every stage instead
-			// (GhoulSurfaceDraw::stagePasses) - and makes the surface
-			// drawable even when no single image resolved above.
-			std::vector<ModelStagePass> stagePasses;
-			VK_BuildModelSurfacePasses( shaderName->c_str(), stagePasses );
-			if ( img || !stagePasses.empty() )
+		}
+		std::vector<ModelStagePass> stagePasses;
+		VK_BuildModelSurfacePasses( shaderName->c_str(), stagePasses );
+		// No image and no stages: skipped rather than drawn as an opaque
+		// white surface, like tr_world.cpp's RE_LoadWorldMap.
+		if ( img || !stagePasses.empty() )
+		{
+			m.drawable = true;
+			// See vkGlobals_t::ghoul2DescriptorPool's comment for why this
+			// can't use vk.worldDescriptorPool; vk.whiteImage as the
+			// lightmap, since Ghoul2 meshes have no baked lightmap.
+			m.draw.descriptorSet = img ? VK_BuildWorldDescriptorSet( vk.ghoul2DescriptorPool, img, vk.whiteImage ) : VK_NULL_HANDLE;
+			m.draw.surfIndex = surfIndex;
+			m.draw.entityLit = VK_ShaderUsesEntityLighting( shaderName->c_str() );
+			m.draw.alphaFunc = VK_GetShaderAlphaFunc( shaderName->c_str() );
+			m.draw.entityColor = VK_ShaderUsesEntityColor( shaderName->c_str() );
+			m.draw.stagePasses = std::move( stagePasses );
+		}
+		return m;
+	};
+
+	VulkanGhoul2Model model;
+	model.lods.resize( hdr->numLODs > 0 ? hdr->numLODs : 0 );
+	const byte *lodData = base + hdr->ofsLODs;
+	size_t totalVerts = 0, totalIndexes = 0;
+	for ( int l = 0; l < hdr->numLODs; l++ )
+	{
+		const mdxmLOD_t *lod = (const mdxmLOD_t *)lodData;
+		Ghoul2DrawLod &drawLod = model.lods[l];
+		std::vector<uint32_t> cpuIndexes;
+		const mdxmSurface_t *surf = (const mdxmSurface_t *)
+			( lodData + sizeof( mdxmLOD_t ) + (size_t)hdr->numSurfaces * sizeof( mdxmLODSurfOffset_t ) );
+		for ( int i = 0; i < hdr->numSurfaces; i++ )
+		{
+			int surfIndex = surf->thisSurfaceIndex;
+			// A bolt-only surface (G2SURFACEFLAG_ISBOLT, "*name") is
+			// attachment-point geometry, never a mesh. Surfaces that are off
+			// by default load too: an instance can switch them on
+			// (G2API_SetSurfaceOnOff - dismemberment's limb caps), and the
+			// draw walk (VK_GetGhoul2VisibleSurfaces) decides what shows.
+			const bool skip = ( surfIndex < 0 || surfIndex >= hdr->numSurfaces )
+				|| ( surfaceFlags[surfIndex] & G2SURFACEFLAG_ISBOLT )
+				|| surf->numVerts <= 0 || surf->numTriangles <= 0;
+			const SurfaceMaterial *material = skip ? nullptr : &resolveMaterial( surfIndex );
+			if ( material && material->drawable )
 			{
+				// Texture coordinates follow the vertex array, not
+				// interleaved into mdxmVertex_t (mdx_format.h).
 				const mdxmVertex_t *verts = (const mdxmVertex_t *)( (const byte *)surf + surf->ofsVerts );
-				// Texture coords are a separate array immediately following
-				// the vertex array, not interleaved into mdxmVertex_t itself
-				// (mdx_format.h's comment: "seperated ... for cache reasons").
 				const mdxmVertexTexCoord_t *texCoords = (const mdxmVertexTexCoord_t *)&verts[surf->numVerts];
 				// Surface-local weight bone indices (G2_GetVertBoneIndex)
-				// are indexes into THIS array, not the skeleton directly -
-				// confirmed against rd-vanilla's real R_AddGHOULSurfaces
-				// (tr_ghoul2.cpp: `piBoneReferences[G2_GetVertBoneIndex(v,k)]`).
-				// Remapped to global skeleton bone indices once here, at
-				// load time, so VK_SkinGhoul2Model never needs this table.
+				// index this table (rd-vanilla's RB_SurfaceGhoul:
+				// `piBoneReferences[G2_GetVertBoneIndex(v,k)]`); remapped to
+				// skeleton bone indices once here.
 				const int *boneReferences = (const int *)( (const byte *)surf + surf->ofsBoneReferences );
 
-				uint32_t vertBase = (uint32_t)skinSource.size();
+				uint32_t vertBase = (uint32_t)drawLod.skinSource.size();
 				for ( int v = 0; v < surf->numVerts; v++ )
 				{
 					GhoulSkinVertex sv = {};
@@ -824,54 +844,48 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 							? boneReferences[localBoneIndex] : 0;
 						sv.boneWeight[k] = G2_GetVertBoneWeight( &verts[v], k, totalWeight, sv.numWeights );
 					}
-					skinSource.push_back( sv );
+					drawLod.skinSource.push_back( sv );
 				}
 
 				const mdxmTriangle_t *tris = (const mdxmTriangle_t *)( (const byte *)surf + surf->ofsTriangles );
-				uint32_t firstIndex = (uint32_t)cpuIndexes.size();
+				GhoulSurfaceDraw draw = material->draw;
+				draw.firstIndex = (uint32_t)cpuIndexes.size();
+				draw.indexCount = (uint32_t)surf->numTriangles * 3;
 				for ( int t = 0; t < surf->numTriangles; t++ )
 				{
 					cpuIndexes.push_back( vertBase + (uint32_t)tris[t].indexes[0] );
 					cpuIndexes.push_back( vertBase + (uint32_t)tris[t].indexes[1] );
 					cpuIndexes.push_back( vertBase + (uint32_t)tris[t].indexes[2] );
 				}
-
-				// See vkGlobals_t::ghoul2DescriptorPool's comment for why
-				// this can't use vk.worldDescriptorPool. vk.whiteImage (not
-				// a per-model white texture) since it's already owned with
-				// exactly the lifetime this needs - created once at renderer
-				// init, destroyed once at renderer shutdown, unaffected by
-				// world reloads (see tr_init.cpp).
-				VkDescriptorSet descriptorSet = img ? VK_BuildWorldDescriptorSet( vk.ghoul2DescriptorPool, img, vk.whiteImage ) : VK_NULL_HANDLE;
-				drawSurfaces.push_back( { descriptorSet, firstIndex, (uint32_t)surf->numTriangles * 3, surfIndex,
-					VK_ShaderUsesEntityLighting( shaderName->c_str() ), VK_GetShaderAlphaFunc( shaderName->c_str() ),
-					VK_ShaderUsesEntityColor( shaderName->c_str() ), std::move( stagePasses ) } );
+				drawLod.surfaces.push_back( std::move( draw ) );
 			}
-			// No image resolved - same "skip rather than draw an opaque
-			// white quad" call as tr_world.cpp's RE_LoadWorldMap, and for
-			// the same reason (stages-only effect shaders with no plain
-			// image of their own).
+			surf = (const mdxmSurface_t *)( (const byte *)surf + surf->ofsEnd );
 		}
-
-		surf = (const mdxmSurface_t *)( (const byte *)surf + surf->ofsEnd );
+		if ( !cpuIndexes.empty() )
+		{
+			VK_UploadDeviceLocalBuffer( cpuIndexes.data(), cpuIndexes.size() * sizeof( uint32_t ),
+				VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &drawLod.indexBuffer, &drawLod.indexBufferMemory );
+		}
+		totalVerts += drawLod.skinSource.size();
+		totalIndexes += cpuIndexes.size();
+		lodData += lod->ofsEnd;
 	}
 
 	ri.FS_FreeFile( buffer );
 
-	if ( skinSource.empty() || cpuIndexes.empty() )
+	if ( model.lods.empty() || model.lods[0].surfaces.empty() )
 	{
 		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: VK_LoadGhoul2Model: %s has no drawable surfaces\n", fileName );
+		for ( Ghoul2DrawLod &drawLod : model.lods )
+		{
+			if ( drawLod.indexBuffer ) vkDestroyBuffer( vk.device, drawLod.indexBuffer, nullptr );
+			if ( drawLod.indexBufferMemory ) vkFreeMemory( vk.device, drawLod.indexBufferMemory, nullptr );
+		}
 		return 0;
 	}
 
-	VulkanGhoul2Model model;
-	model.surfaces = std::move( drawSurfaces );
-	model.skinSource = std::move( skinSource );
 	model.surfaceFlags = std::move( surfaceFlags );
 	model.surfaceChildren = std::move( surfaceChildren );
-
-	VK_UploadDeviceLocalBuffer( cpuIndexes.data(), cpuIndexes.size() * sizeof( uint32_t ),
-		VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &model.indexBuffer, &model.indexBufferMemory );
 
 	if ( s_ghoul2Models.empty() )
 	{
@@ -881,8 +895,9 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	int index = (int)s_ghoul2Models.size() - 1;
 	s_ghoul2ModelsByKey[cacheKey] = index;
 
-	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: loaded Ghoul2 model %s (skin %d): %d surfaces, %d verts, %d indexes\n",
-		fileName, skinHandle, (int)s_ghoul2Models[index].surfaces.size(), (int)s_ghoul2Models[index].skinSource.size(), (int)cpuIndexes.size() );
+	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: loaded Ghoul2 model %s (skin %d): %d LODs, %d LOD-0 surfaces, %d verts, %d indexes\n",
+		fileName, skinHandle, (int)s_ghoul2Models[index].lods.size(), (int)s_ghoul2Models[index].lods[0].surfaces.size(),
+		(int)totalVerts, (int)totalIndexes );
 
 	return index;
 }
@@ -1261,7 +1276,7 @@ struct GhoulSkinSlot
 // not device-local like tr_world.cpp's static geometry: VK_SkinGhoul2Model
 // rewrites a slot from the CPU on every draw. Slots start uninitialized;
 // VK_SkinGhoul2Model writes every field before a draw reads it.
-static GhoulSkinSlot VK_AllocGhoul2SkinSlot( VulkanGhoul2Model &model )
+static GhoulSkinSlot VK_AllocGhoul2SkinSlot( Ghoul2DrawLod &model )
 {
 	if ( model.skinFrameSerial != vk.frameSerial )
 	{
@@ -1297,7 +1312,7 @@ static GhoulSkinSlot VK_AllocGhoul2SkinSlot( VulkanGhoul2Model &model )
 // output (G2Core_EvalRenderBones, one per skeleton bone), which already
 // includes BasePoseMatInv.
 // Writes the instance's own slot (VK_AllocGhoul2SkinSlot).
-static void VK_SkinGhoul2Model( const VulkanGhoul2Model &model, const std::vector<mdxaBone_t> &pose, WorldVertex *out )
+static void VK_SkinGhoul2Model( const Ghoul2DrawLod &model, const std::vector<mdxaBone_t> &pose, WorldVertex *out )
 {
 	for ( size_t v = 0; v < model.skinSource.size(); v++ )
 	{
@@ -1382,13 +1397,16 @@ void VK_ShutdownGhoul2Models( bool restarting )
 	s_customShaderDraws.clear();
 	for ( VulkanGhoul2Model &model : s_ghoul2Models )
 	{
-		for ( GhoulSkinChunk &chunk : model.skinChunks )
+		for ( Ghoul2DrawLod &drawLod : model.lods )
 		{
-			vkDestroyBuffer( vk.device, chunk.buffer, nullptr );
-			vkFreeMemory( vk.device, chunk.memory, nullptr );
+			for ( GhoulSkinChunk &chunk : drawLod.skinChunks )
+			{
+				vkDestroyBuffer( vk.device, chunk.buffer, nullptr );
+				vkFreeMemory( vk.device, chunk.memory, nullptr );
+			}
+			if ( drawLod.indexBuffer ) vkDestroyBuffer( vk.device, drawLod.indexBuffer, nullptr );
+			if ( drawLod.indexBufferMemory ) vkFreeMemory( vk.device, drawLod.indexBufferMemory, nullptr );
 		}
-		if ( model.indexBuffer ) vkDestroyBuffer( vk.device, model.indexBuffer, nullptr );
-		if ( model.indexBufferMemory ) vkFreeMemory( vk.device, model.indexBufferMemory, nullptr );
 	}
 	s_ghoul2Models.clear();
 	s_ghoul2ModelsByKey.clear();
@@ -3458,19 +3476,24 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				continue;
 			}
 			VulkanGhoul2Model &model = s_ghoul2Models[modelIndex];
-			if ( model.surfaces.empty() )
+			// The LOD the vanilla core picked for this model (its model and
+			// this drawable copy come from the same .glm, so the LOD counts
+			// agree).
+			const int lodIndex = std::min( G2Core_ModelLod( subModelIdx ), (int)model.lods.size() - 1 );
+			Ghoul2DrawLod &drawLod = model.lods[lodIndex];
+			if ( drawLod.surfaces.empty() )
 			{
 				continue;
 			}
 
-			const GhoulSkinSlot skinSlot = VK_AllocGhoul2SkinSlot( model );
+			const GhoulSkinSlot skinSlot = VK_AllocGhoul2SkinSlot( drawLod );
 
 			// Visible surfaces (vanilla's RenderSurfaces walk), and the
 			// skinning matrices of the bones they use (EvalRender).
 			VK_GetGhoul2VisibleSurfaces( model, g2Instance, visibleSurfaces );
 			std::vector<mdxaBone_t> pose;
-			G2Core_EvalRenderBones( g2Instance, G2Core_ModelLod( subModelIdx ), visibleSurfaces, pose );
-			VK_SkinGhoul2Model( model, pose, skinSlot.verts );
+			G2Core_EvalRenderBones( g2Instance, lodIndex, visibleSurfaces, pose );
+			VK_SkinGhoul2Model( drawLod, pose, skinSlot.verts );
 			const CustomShaderDraw *custom = ent.customShader ? VK_GetCustomShaderDraw( ent.customShader ) : nullptr;
 			if ( custom && custom->deforms )
 			{
@@ -3485,7 +3508,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 						localAxis[a][c] = DotProduct( fd->viewaxis[a], ent.axis[c] );
 					}
 				}
-				VK_ApplyVertexDeforms( *custom->deforms, skinSlot.verts, model.skinSource.size(), nullptr, 0, localAxis, currentTime );
+				VK_ApplyVertexDeforms( *custom->deforms, skinSlot.verts, drawLod.skinSource.size(), nullptr, 0, localAxis, currentTime );
 			}
 			// Full push constant struct (mvp + camPos + fogColor), both
 			// stages - matching vk.worldPipelineLayout's actual range (see
@@ -3518,9 +3541,9 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				0, sizeof( entityPush ), &entityPush );
 
 			vkCmdBindVertexBuffers( cmd, 0, 1, &skinSlot.buffer, &skinSlot.offset );
-			vkCmdBindIndexBuffer( cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
+			vkCmdBindIndexBuffer( cmd, drawLod.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
 
-			for ( const GhoulSurfaceDraw &surface : model.surfaces )
+			for ( const GhoulSurfaceDraw &surface : drawLod.surfaces )
 			{
 				// Visibility: VK_GetGhoul2VisibleSurfaces.
 				if ( surface.surfIndex < 0 || (size_t)surface.surfIndex >= visibleSurfaces.size() || !visibleSurfaces[surface.surfIndex] )

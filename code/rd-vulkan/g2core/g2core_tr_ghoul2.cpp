@@ -132,16 +132,15 @@ int G2Core_ModelLod( int modelIndex )
 // as RB_SurfaceGhoul reads them (CBoneCache::EvalRender), indexed by the
 // skeleton's bone number. visibleSurfaces is indexed by surface number
 // (mdxmSurfHierarchy_t index, which is also the LOD's surface index).
-// Other bones (rd-vulkan always draws LOD 0, whose surfaces may use bones
-// the chosen LOD doesn't) are evaluated unsmoothed and not marked rendered -
-// vanilla doesn't evaluate them, and ragdoll reads the "rendered" mark
-// (CBoneCache::WasRendered).
+// Other bones are left unevaluated, as in vanilla (ragdoll reads which bones
+// were rendered, CBoneCache::WasRendered); no drawn vertex uses them, since
+// a vertex's bones are its own surface's bone references.
 void G2Core_EvalRenderBones( CGhoul2Info &g, int lod, const std::vector<char> &visibleSurfaces, std::vector<mdxaBone_t> &out )
 {
 	CBoneCache &bones = *g.mBoneCache;
 	const int numBones = bones.mNumBones;
 	out.resize( numBones );
-	std::vector<char> done( numBones, 0 );
+	std::vector<char> done( numBones, 0 );	// EvalRender each bone once
 
 	if ( lod < 0 || lod >= g.currentModel->numLods )
 	{
@@ -168,13 +167,6 @@ void G2Core_EvalRenderBones( CGhoul2Info &g, int lod, const std::vector<char> &v
 				out[bone] = bones.EvalRender( bone );
 				done[bone] = 1;
 			}
-		}
-	}
-	for ( int bone = 0; bone < numBones; bone++ )
-	{
-		if ( !done[bone] )
-		{
-			out[bone] = bones.Eval( bone );
 		}
 	}
 }
