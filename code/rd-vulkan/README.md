@@ -6119,7 +6119,7 @@ unmodified:
 |---|---|
 | 14 reference scenes | unchanged: the check passes without re-blessing (largest change yavin1, 0.07 mean). So the reimplementation matched vanilla in these scenes; the gains are elsewhere. |
 | ragdoll | deaths ragdoll now (`broadsword` defaults to 1; `G2API_SetRagDoll` was a stub). The scripted dismemberment on t2_rancor: difference to vanilla 8.88 -> 1.65 mean (the body's crop 18.6 -> 7.4); the dead trooper lies as in vanilla instead of in its death-animation pose. |
-| save games | `G2API_SaveGhoul2Models`/`LoadGhoul2Models` were stubs. Save and load on t3_rift gives the same picture as vanilla, and a save made with either renderer loads in the other with the characters intact. |
+| save games | `G2API_SaveGhoul2Models`/`LoadGhoul2Models` were stubs. Save and load on t3_rift gives the same picture as vanilla, and a save made with either renderer loads in the other with the characters intact (the files are the same format, see "Save games: the same files as vanilla"). |
 | first person | t2_rancor with the rifle: 0.91 mean to vanilla, the player's body hidden as in vanilla. |
 | `vid_restart` | characters draw after it (and after 17 in a row, also when the module really unloads - see "`vid_restart`: Ghoul2 instances, frame counter, present mode"). |
 | gore | `G2API_AddSkinGore` is vanilla's now: wound geometry is built (not drawn yet, see open point 10), no crash. |
@@ -6332,6 +6332,54 @@ the normal build and with the `-fno-gnu-unique` build that really unloads
 the module (18 inits and unloads of the library). A single restart in the
 unloading build gives the same picture as in the normal build. The 14
 reference scenes pass.
+
+## Save games: the same files as vanilla
+
+A save game is written by the engine and the game code, not the renderer.
+The renderer contributes only the Ghoul2 instances (`GHL2` chunks, from
+`G2API_SaveGhoul2Models`), which is vanilla's own code here (see "The
+vanilla Ghoul2 core"). JKA single-player saves contain no screenshot (the
+`SG_WriteScreenshot` chunk is JK2-only), so the renderer's
+`RE_GetScreenShot` doesn't end up in the file.
+
+Checked by comparing saves both renderers wrote at the same moment of the
+same scripted scene, chunk by chunk (`tests/render-regression/savediff.py`):
+
+- **t3_rift, the player alone:** both files 289,380 bytes, the same 3,566
+  chunks with the same ids and sizes.
+- **t2_rancor mid-fight**, a stormtrooper killed and dismembered by the
+  player's saber, with ragdoll; gore marks off so that the fight ends the
+  same way in both (open point 12): the same 5,208 chunks with the same ids
+  and sizes. With gore marks on, one `GHL2` chunk differs in size, because
+  the fight itself ends differently.
+
+The content differences are not format differences:
+- `CMTM`: the save's time stamp.
+- Raw pointer values in `GCLI`/`LVLC`, which the game saves and never uses
+  on load.
+- Think and animation times tens of milliseconds apart; the two runs aren't
+  frame-for-frame in sync.
+- `CGhoul2Info::mModel`, the model handle. Vanilla's handle table holds
+  every model type, while the core's here holds only `.glm`/`.gla`, so the
+  numbers differ (vanilla 203, rd-vulkan 3, for the same model). Vanilla
+  writes different numbers between its own runs too (203 in one, 304 in
+  another). The field is never used after loading: `G2_TestModelPointers`
+  re-registers `mModel` from `mFileName` on every use, in both renderers.
+
+**Cross-loading:** each renderer loaded its own save and the other's (t3_rift
+and the t2_rancor fight). Every load succeeds. A save shows the same scene
+in both renderers: the corpse's ragdoll pose, the severed limbs, the
+player's stance and saber. The mean difference is 1.2 to 1.3, the usual
+level between the two renderers. A renderer loading vanilla's save shows
+the same picture as loading its own whenever the two saves hold the same
+state; t3_rift: 0.00 for rd-vulkan, 0.04 for vanilla.
+
+A test pitfall found on the way: a scene that loads a save has no `map`,
+so `capture.py` didn't set `helpusobi`. The load then reset the cheat cvar
+`fixedtime`, and the game ran on the real clock. The slower renderer took
+its screenshot later in game time, after the game had removed the corpse.
+That looked like a missing body in rd-vulkan. `capture.py` now sets
+`helpusobi` for `load` scenes too; see tests/render-regression/README.md.
 
 ## What's actually implemented
 

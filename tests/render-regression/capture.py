@@ -92,7 +92,8 @@ def build_args(scene: dict, basepath: Path, homepath: Path, renderer: str | None
         # of which renderer --bindir was actually built for - silently
         # testing the wrong one with no error. See "Known gotcha" below.
         args += ["+set", "cl_renderer", renderer]
-    if scene.get("map"):
+    loads_save = any(c.split()[:1] == ["load"] for c in scene.get("commands", []))
+    if scene.get("map") or loads_save:
         # fixedtime is a cheat cvar. When the client joins a server that
         # doesn't report helpUsObi (SP's cheat switch), CL_SystemInfoChanged
         # and CL_InitCGame call Cvar_SetCheatState, which resets every cheat
@@ -101,6 +102,10 @@ def build_args(scene: dict, basepath: Path, homepath: Path, renderer: str | None
         # clock (frames of 14-17 ms instead of 16, a 200 ms jump at load),
         # making AI, effects and everything random-driven differ between
         # runs. Enabling it before the map loads keeps fixedtime in force.
+        # The same applies to a scene that loads a save game ("load <name>"
+        # without a "map"): without it, a slower renderer reached the
+        # screenshot later in game time, after the game had removed a
+        # corpse that a faster one still showed.
         args += ["+set", "helpusobi", "1"]
     for k, v in scene.get("extra_set", {}).items():
         args += ["+set", k, str(v)]

@@ -379,3 +379,24 @@ This is a simple mean-pixel-difference metric, not perceptual/SSIM - good
 enough to catch "obviously broken" (wrong colors, missing geometry, a blank
 screen) and to see at a glance where two renders diverge, not a claim of
 pixel-perfect parity.
+
+### Save games (`load` scenes and `savediff.py`)
+
+A scene can load a save game instead of a map: put the `.sav` in
+`<homepath>/base/saves/` and use `"commands": ["load <name>", "waittime
+3000"]` with `fixedtime` in `extra_set`. `capture.py` sets `helpusobi` for
+such scenes too, as for map scenes, so `fixedtime` survives the load; wait
+with `waittime`, not `wait`. Without both, the game runs on the real clock
+after the load, and a slower renderer takes its screenshot later in game
+time (in one case after the game had already removed a corpse that the
+faster renderer still showed).
+
+Long command sequences belong in a `.cfg` that the scene `exec`s: the engine
+keeps only the first 32 `+command` entries of a command line
+(`MAX_CONSOLE_LINES`, `code/qcommon/common.cpp`) and drops the rest
+silently, the screenshot included.
+
+`savediff.py a.sav b.sav` compares two saves chunk by chunk: whether the
+chunk ids and sizes match, and the first differing 32-bit words of each
+chunk whose content differs. Use it to check that two renderers write the
+same format for the same moment of a scripted scene.
