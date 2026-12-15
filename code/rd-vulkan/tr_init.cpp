@@ -451,7 +451,10 @@ static void VK_CreateSwapchain( void )
 
 static VkFormat VK_FindDepthFormat( void )
 {
-	VkFormat candidates[] = { VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT };
+	// With a stencil part first: stencil shadows (cg_shadows 2) need it.
+	// D32_SFLOAT_S8_UINT keeps the depth precision; D24S8 is what some
+	// devices offer instead; a device with neither draws no stencil shadows.
+	VkFormat candidates[] = { VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT };
 	for ( VkFormat format : candidates )
 	{
 		VkFormatProperties props;
@@ -511,7 +514,9 @@ static void VK_CreateDepthResources( void )
 	viewInfo.image = vk.depthImage;
 	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	viewInfo.format = vk.depthFormat;
-	viewInfo.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+	vk.depthHasStencil = vk.depthFormat != VK_FORMAT_D32_SFLOAT;
+	// An attachment view of a depth/stencil format covers both aspects.
+	viewInfo.subresourceRange = { (VkImageAspectFlags)( VK_IMAGE_ASPECT_DEPTH_BIT | ( vk.depthHasStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0 ) ), 0, 1, 0, 1 };
 	VK_Check( vkCreateImageView( vk.device, &viewInfo, nullptr, &vk.depthImageView ), "vkCreateImageView (depth)" );
 }
 
@@ -531,9 +536,11 @@ static void VK_CreateRenderPass( void )
 	depthAttachment.format = vk.depthFormat;
 	depthAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
 	depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	// Stored: a screen copy mid-scene (VK_CaptureScreenRegion) ends the pass
+	// and resumes in vk.renderPassResume with the depth kept.
+	depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
 	depthAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
@@ -583,6 +590,21 @@ static void VK_CreateRenderPass( void )
 	ci.pDependencies = dependencies;
 
 	VK_Check( vkCreateRenderPass( vk.device, &ci, nullptr, &vk.renderPass ), "vkCreateRenderPass" );
+
+	// The same pass resumed after a screen copy (VK_CaptureScreenRegion,
+	// tr_cmds.cpp): color and depth loaded, not cleared; the color image
+	// comes from the copy (TRANSFER_SRC). Compatible with vk.renderPass, so
+	// the same framebuffers and pipelines serve both.
+	attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	attachments[0].initialLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	attachments[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	dependencies[0].srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	dependencies[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+		| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	VK_Check( vkCreateRenderPass( vk.device, &ci, nullptr, &vk.renderPassResume ), "vkCreateRenderPass (resume)" );
 }
 
 static void VK_CreateFramebuffers( void )
@@ -1421,7 +1443,8 @@ VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFacto
 static VkShaderModule s_polyVertModule = VK_NULL_HANDLE, s_polyFragModule = VK_NULL_HANDLE;
 static std::unordered_map<uint32_t, VkPipeline> s_polyStagePipelines;
 
-static VkPipeline VK_BuildPolyPipeline( const VkPipelineColorBlendAttachmentState &blendAttachment )
+static VkPipeline VK_BuildPolyPipeline( const VkPipelineColorBlendAttachmentState &blendAttachment,
+	const VkPipelineDepthStencilStateCreateInfo *depthStencilOverride = nullptr )
 {
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
@@ -1489,7 +1512,7 @@ static VkPipeline VK_BuildPolyPipeline( const VkPipelineColorBlendAttachmentStat
 	info.pViewportState = &viewportState;
 	info.pRasterizationState = &raster;
 	info.pMultisampleState = &multisample;
-	info.pDepthStencilState = &depthStencil;
+	info.pDepthStencilState = depthStencilOverride ? depthStencilOverride : &depthStencil;
 	info.pColorBlendState = &colorBlend;
 	info.pDynamicState = &dynState;
 	info.layout = vk.polyPipelineLayout;
@@ -1498,6 +1521,64 @@ static VkPipeline VK_BuildPolyPipeline( const VkPipelineColorBlendAttachmentStat
 
 	VkPipeline pipeline = VK_NULL_HANDLE;
 	VK_Check( vkCreateGraphicsPipelines( vk.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline ), "vkCreateGraphicsPipelines (poly)" );
+	return pipeline;
+}
+
+// Stencil shadows (cg_shadows 2), rd-vanilla's tr_shadows.cpp, on the poly
+// pipeline's vertex format and shaders. The volumes: no colour, depth
+// tested (LESS, as vanilla's _STENCIL_REVERSE) but not written, both faces,
+// depth-fail incrementing on front faces and decrementing on back faces
+// (vanilla's one-draw-call variant; z-fail). Cached with the poly stage
+// pipelines (destroyed with them) under keys no blend key reaches.
+VkPipeline VK_GetShadowVolumePipeline( void )
+{
+	const uint32_t key = 0x40000000u;
+	auto it = s_polyStagePipelines.find( key );
+	if ( it != s_polyStagePipelines.end() )
+	{
+		return it->second;
+	}
+	VkPipelineColorBlendAttachmentState blendAttachment = {};
+	blendAttachment.colorWriteMask = 0;
+	VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+	ds.depthTestEnable = VK_TRUE;
+	ds.depthWriteEnable = VK_FALSE;
+	ds.depthCompareOp = VK_COMPARE_OP_LESS;
+	ds.stencilTestEnable = VK_TRUE;
+	ds.front = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_INCREMENT_AND_WRAP, VK_COMPARE_OP_ALWAYS, 0xff, 0xff, 1 };
+	ds.back = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_DECREMENT_AND_WRAP, VK_COMPARE_OP_ALWAYS, 0xff, 0xff, 1 };
+	VkPipeline pipeline = VK_BuildPolyPipeline( blendAttachment, &ds );
+	s_polyStagePipelines[key] = pipeline;
+	return pipeline;
+}
+
+// RB_ShadowFinish: where the stencil isn't 0, blend black at alpha 0.5 over
+// the scene - no depth test.
+VkPipeline VK_GetShadowFinishPipeline( void )
+{
+	const uint32_t key = 0x40000001u;
+	auto it = s_polyStagePipelines.find( key );
+	if ( it != s_polyStagePipelines.end() )
+	{
+		return it->second;
+	}
+	VkPipelineColorBlendAttachmentState blendAttachment = {};
+	blendAttachment.blendEnable = VK_TRUE;
+	blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+	blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+	blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+	blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+	blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+	ds.depthTestEnable = VK_FALSE;
+	ds.stencilTestEnable = VK_TRUE;
+	ds.front = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_NOT_EQUAL, 0xff, 0, 0 };
+	ds.back = ds.front;
+	VkPipeline pipeline = VK_BuildPolyPipeline( blendAttachment, &ds );
+	s_polyStagePipelines[key] = pipeline;
 	return pipeline;
 }
 
@@ -1801,6 +1882,7 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 
 	for ( auto fb : vk.swapchainFramebuffers ) vkDestroyFramebuffer( vk.device, fb, nullptr );
 	if ( vk.renderPass ) vkDestroyRenderPass( vk.device, vk.renderPass, nullptr );
+	if ( vk.renderPassResume ) vkDestroyRenderPass( vk.device, vk.renderPassResume, nullptr );
 	for ( auto view : vk.swapchainImageViews ) vkDestroyImageView( vk.device, view, nullptr );
 	if ( vk.swapchain ) vkDestroySwapchainKHR( vk.device, vk.swapchain, nullptr );
 	if ( vk.device ) vkDestroyDevice( vk.device, nullptr );
@@ -2084,7 +2166,7 @@ void R_ModelBounds( qhandle_t model, vec3_t mins, vec3_t maxs )
 	VectorClear( mins );
 	VectorClear( maxs );
 }
-void RE_GetLightStyle( int style, color4ub_t color ) { (void)style; color[0] = color[1] = color[2] = color[3] = 255; }
+void RE_GetLightStyle( int style, color4ub_t color ) { VK_GetLightStyle( style, color ); }
 // Stored for light grid sampling (VK_SetEntityLightingPush, tr_world.cpp),
 // like rd-vanilla's styleColors.
 void RE_SetLightStyle( int style, int color ) { VK_SetLightStyle( style, color ); }

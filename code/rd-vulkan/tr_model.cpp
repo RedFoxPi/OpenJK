@@ -101,6 +101,8 @@ struct GhoulSurfaceDraw
 	// drawable stage: then these passes are drawn, in order, instead of the
 	// single descriptorSet/entityLit/alphaFunc pass above.
 	std::vector<ModelStagePass> stagePasses;
+	// Casts a stencil shadow: vanilla's shader->sort == SS_OPAQUE.
+	bool shadowCaster = false;
 };
 
 // One vertex's CPU-side skinning inputs, parallel (same index) to the
@@ -159,6 +161,8 @@ struct Ghoul2DrawLod
 	std::vector<GhoulSkinChunk> skinChunks;
 	VkBuffer indexBuffer = VK_NULL_HANDLE;
 	VkDeviceMemory indexBufferMemory = VK_NULL_HANDLE;
+	// The index buffer's contents, for stencil shadow volumes.
+	std::vector<uint32_t> cpuIndices;
 	// Parallel to one slot's worth of skinned vertices - see
 	// GhoulSkinVertex. skinSource.size() vertices per slot.
 	std::vector<GhoulSkinVertex> skinSource;
@@ -454,6 +458,12 @@ static bool VK_ShaderUsesEntityColor( const char *shaderName )
 // (image, clamp). vk.ghoul2DescriptorPool lives as long as the renderer, and
 // so do these.
 static std::map<std::pair<image_t *, bool>, VkDescriptorSet> s_modelStageDescriptorSets;
+// vanilla's tr.screenImage: the screen region an RF_DISTORTION entity is
+// drawn with (VK_DrawDistortionEntities). Fixed 256x256 - vanilla's
+// largest capture, which it sizes per entity (32-256) - with the capture
+// scaled to fill it, so the model's 0..1 texture coordinates span the
+// captured region as in vanilla.
+static image_t *s_screenImage = nullptr;
 
 // See VK_GetCustomShaderDraw.
 struct CustomShaderDraw
@@ -788,6 +798,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 			m.draw.alphaFunc = VK_GetShaderAlphaFunc( shaderName->c_str() );
 			m.draw.entityColor = VK_ShaderUsesEntityColor( shaderName->c_str() );
 			m.draw.stagePasses = std::move( stagePasses );
+			m.draw.shadowCaster = VK_GetShaderBlendMode( shaderName->c_str() ) == BLEND_OPAQUE;
 		}
 		return m;
 	};
@@ -871,6 +882,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 		{
 			VK_UploadDeviceLocalBuffer( cpuIndexes.data(), cpuIndexes.size() * sizeof( uint32_t ),
 				VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &drawLod.indexBuffer, &drawLod.indexBufferMemory );
+			drawLod.cpuIndices = cpuIndexes;
 		}
 		totalVerts += drawLod.skinSource.size();
 		totalIndexes += cpuIndexes.size();
@@ -1402,6 +1414,7 @@ void VK_ShutdownGhoul2Models( bool restarting )
 	// Both hold descriptor sets from vk.ghoul2DescriptorPool, which goes
 	// away with the renderer (vid_restart recreates it).
 	s_modelStageDescriptorSets.clear();
+	s_screenImage = nullptr;	// in vk.images, freed with them
 	s_customShaderDraws.clear();
 	for ( VulkanGhoul2Model &model : s_ghoul2Models )
 	{
@@ -1440,11 +1453,18 @@ void VK_ShutdownGhoul2Models( bool restarting )
 
 static std::vector<vkDlight_t> s_sceneDlights;
 
-void RE_ClearScene( void )
+// After each RE_RenderScene: the next scene starts with empty lists, as
+// vanilla's r_firstSceneEntity/Poly/Dlight do.
+void VK_ConsumeSceneLists( void )
 {
 	s_sceneEntities.clear();
 	s_scenePolys.clear();
 	s_sceneDlights.clear();
+}
+
+void RE_ClearScene( void )
+{
+	VK_ConsumeSceneLists();
 }
 
 // rd-vanilla's RE_AddLightToScene (tr_scene.cpp): at most MAX_DLIGHTS per
@@ -3418,11 +3438,282 @@ static void VK_DrawGhoul2Gore( VkCommandBuffer cmd, const vkWorldPushConstants_t
 	}
 }
 
+static std::vector<refEntity_t> s_distortionEntities;
+
+// A static (.md3) model entity - see VulkanStaticModel's comment (this
+// file) for what this is and the confirmed real-world case it fixes
+// (vjun1's cockpit interior). Reuses the exact same entity-matrix/push-
+// constant/world-pipeline draw shape the Ghoul2 path uses, just against one
+// shared vertex/index buffer instead of a per-instance skin slot - see
+// VK_LoadMD3Model's comment for why no skinning is needed here.
+// stageImageOverride: replaces the custom shader's stage images (the
+// RF_DISTORTION screen copy). False if there was nothing to draw.
+static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, const refdef_t *fd, const refEntity_t &ent,
+	VkDescriptorSet stageImageOverride )
+{
+	// The entity's shader time, as vanilla's backEnd.refdef.floatTime for
+	// it: the scene's time less the entity's shaderTime (an effect's start).
+	const float shaderSeconds = fd->time * 0.001f - ent.shaderTime;
+	int modelIndex = ent.hModel - VK_STATIC_MODEL_HANDLE_BASE;
+	if ( modelIndex <= 0 || (size_t)modelIndex >= s_staticModels.size() )
+	{
+		return false;
+	}
+	VulkanStaticModel &model = s_staticModels[modelIndex];
+	if ( model.surfaces.empty() )
+	{
+		return false;
+	}
+
+	float staticModel_[16] = {};
+	staticModel_[0] = ent.axis[0][0]; staticModel_[4] = ent.axis[1][0]; staticModel_[8] = ent.axis[2][0]; staticModel_[12] = ent.origin[0];
+	staticModel_[1] = ent.axis[0][1]; staticModel_[5] = ent.axis[1][1]; staticModel_[9] = ent.axis[2][1]; staticModel_[13] = ent.origin[1];
+	staticModel_[2] = ent.axis[0][2]; staticModel_[6] = ent.axis[1][2]; staticModel_[10] = ent.axis[2][2]; staticModel_[14] = ent.origin[2];
+	staticModel_[15] = 1.0f;
+	float staticEntityMvp[16];
+	VK_MultiplyMatrix( staticModel_, mvp, staticEntityMvp );
+
+	// Same push-constant shape/reasoning as the Ghoul2 branch below
+	// (no baked lightmap, so camPos.w=1.0 not world geometry's 2.0;
+	// fogged like any entity - VK_SetEntityFogPush, tr_world.cpp).
+	vkWorldPushConstants_t staticPush = {};
+	memcpy( staticPush.mvp, staticEntityMvp, sizeof( staticEntityMvp ) );
+	staticPush.camPos[3] = 0.0f; // texture matrix m1 (see world.vert)
+	VK_SetEntityFogPush( fd, ent, staticPush );
+	VK_SetEntityLightingPush( fd, ent, staticPush );
+	const ModelLight staticLight = VK_MakeModelLight( staticPush, ent );
+	// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's
+	// own comment (tr_local.h). tcMod scale isn't wired up for
+	// static (.md3) models, same scope as tcMod scroll.
+	staticPush.uvScale[0] = 1.0f;
+	staticPush.uvScale[1] = 1.0f;
+	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+		0, sizeof( staticPush ), &staticPush );
+
+	VkDeviceSize vertexOffset = 0;
+	vkCmdBindVertexBuffers( cmd, 0, 1, &model.vertexBuffer, &vertexOffset );
+	vkCmdBindIndexBuffer( cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
+	// customShader: its stages on every surface (deforms aren't
+	// applied - static models share one vertex buffer).
+	const CustomShaderDraw *staticCustom = ent.customShader ? VK_GetCustomShaderDraw( ent.customShader ) : nullptr;
+	std::vector<ModelStagePass> overridden;
+	if ( staticCustom && stageImageOverride )
+	{
+		// RF_DISTORTION: the custom shader's stages with the screen copy as
+		// their image, as vanilla binds tr.screenImage over the stage's.
+		overridden = staticCustom->passes;
+		for ( ModelStagePass &pass : overridden )
+		{
+			pass.descriptorSet = stageImageOverride;
+			pass.animFrames.clear();
+		}
+	}
+	const std::vector<ModelStagePass> *customPasses = staticCustom ? ( stageImageOverride ? &overridden : &staticCustom->passes ) : nullptr;
+	for ( const GhoulSurfaceDraw &surface : model.surfaces )
+	{
+		if ( staticCustom )
+		{
+			VK_DrawModelStagePasses( cmd, staticPush, staticLight, *customPasses, surface.indexCount, surface.firstIndex,
+				shaderSeconds );
+			continue;
+		}
+		if ( !surface.stagePasses.empty() )
+		{
+			VK_DrawModelStagePasses( cmd, staticPush, staticLight, surface.stagePasses, surface.indexCount, surface.firstIndex,
+				shaderSeconds );
+			continue;
+		}
+		VK_SetModelSurfaceState( cmd, staticPush, staticLight, surface );
+		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
+			0, 1, &surface.descriptorSet, 0, nullptr );
+		vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
+	}
+	return true;
+}
+
+// RF_DISTORTION entities (the force push refraction, CG_ForcePushRefraction),
+// after everything else in the scene, as vanilla's post-render pass in
+// RB_RenderDrawSurfList: for each, the square of the screen around its
+// origin (e.radius pixels, the region vanilla picks - including its x
+// mirrored about the screen centre) is copied into the screen image, and the
+// entity is drawn with that image in place of its shader stage's.
+void VK_DrawDistortionEntities( const float *mvp, const refdef_t *fd, const VkViewport &viewport, const VkRect2D &scissor )
+{
+	if ( s_distortionEntities.empty() || !vk.frameActive )
+	{
+		s_distortionEntities.clear();
+		return;
+	}
+	if ( !s_screenImage )
+	{
+		std::vector<byte> black( 256 * 256 * 4, 0 );
+		image_t *img = new image_t();
+		img->name = "*screen";
+		VK_UploadImage( img, black.data(), 256, 256 );
+		vk.images.push_back( img );
+		s_screenImage = img;
+	}
+	const VkDescriptorSet screenSet = VK_GetModelStageDescriptorSet( s_screenImage, false );
+	const int vidWidth = (int)vk.swapchainExtent.width, vidHeight = (int)vk.swapchainExtent.height;
+	for ( const refEntity_t &ent : s_distortionEntities )
+	{
+		// R_WorldCoordToScreenCoord (tr_backend.cpp).
+		vec3_t local;
+		VectorSubtract( ent.origin, fd->vieworg, local );
+		const float tx = DotProduct( local, fd->viewaxis[1] );
+		const float ty = DotProduct( local, fd->viewaxis[2] );
+		const float tz = DotProduct( local, fd->viewaxis[0] );
+		const int rad = (int)ent.radius;
+		if ( tz >= 0.01f && rad > 0 && rad <= vidWidth && rad <= vidHeight )
+		{
+			const float xcenter = vidWidth / 2, ycenter = vidHeight / 2;
+			const int sx = (int)( xcenter + xcenter / tz * ( 90.0f / fd->fov_x ) * tx );
+			const int sy = (int)( ycenter - ycenter / tz * ( 90.0f / fd->fov_y ) * ty );
+			// Vanilla's qglCopyTexImage2D rectangle, in GL's bottom-up
+			// coordinates, clamped as there.
+			int cX = vidWidth - sx - rad / 2;
+			int cY = vidHeight - sy - rad / 2;
+			if ( cX + rad > vidWidth ) cX = vidWidth - rad; else if ( cX < 0 ) cX = 0;
+			if ( cY + rad > vidHeight ) cY = vidHeight - rad; else if ( cY < 0 ) cY = 0;
+			VK_CaptureScreenRegion( cX, vidHeight - cY - rad, rad, rad, s_screenImage, viewport, scissor );
+		}
+		// Behind the view, vanilla draws with the previous capture.
+		VK_ApplyEntityDepthRange( vk.activeCommandBuffer, ent.renderfx );
+		VK_DrawStaticModelEntity( vk.activeCommandBuffer, mvp, fd, ent, screenSet );
+	}
+	VK_ApplyEntityDepthRange( vk.activeCommandBuffer, 0 );
+	s_distortionEntities.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Stencil shadows (cg_shadows 2): rd-vanilla's RB_DoShadowTessEnd /
+// R_RenderShadowEdges / RB_ShadowFinish (tr_shadows.cpp). Per shadow-casting
+// (opaque) visible surface of a Ghoul2 entity with RF_SHADOW_PLANE: every
+// vertex is pushed down to the ground along a mostly vertical light
+// direction (the entity's horizontal light direction * 0.3, plus straight
+// down), by its height above the entity's shadowPlane plus 16; for each
+// triangle facing that direction, its three edges become quads between the
+// vertex and its pushed copy, and the triangle and its pushed copy are the
+// caps (_STENCIL_REVERSE). Interior edges come twice, in opposite
+// directions, and cancel in the stencil. All of a scene's volumes are drawn
+// after its entities (VK_DrawStencilShadows), then the stencil-marked pixels
+// are darkened once - so overlapping shadows don't darken twice.
+// ---------------------------------------------------------------------------
+static std::vector<PolyVertex> s_shadowVerts;
+
+static bool VK_StencilShadowsOn( void )
+{
+	static cvar_t *cg_shadows = ri.Cvar_Get( "cg_shadows", "1", 0 );	// vanilla's r_shadows
+	return vk.depthHasStencil && cg_shadows->integer == 2;
+}
+
+static void VK_AddGhoul2ShadowVolume( const Ghoul2DrawLod &drawLod, const WorldVertex *verts, const std::vector<char> &visibleSurfaces,
+	const refEntity_t &ent, const float localLightDir[3] )
+{
+	vec3_t entLight = { localLightDir[0], localLightDir[1], 0.0f };
+	VectorNormalize( entLight );
+	const vec3_t lightDir = { entLight[0] * 0.3f, entLight[1] * 0.3f, 1.0f };
+	auto shadowOf = [&]( const float *xyz, float out[3] )
+	{
+		// Vanilla: worldxyz = xyz + the entity origin (axes not applied).
+		const float groundDist = xyz[2] + ent.origin[2] - ent.shadowPlane + 16.0f;
+		VectorMA( xyz, -groundDist, lightDir, out );
+	};
+	auto emit = [&]( const float *p )
+	{
+		PolyVertex v = {};
+		for ( int k = 0; k < 3; k++ )
+		{
+			v.pos[k] = ent.origin[k] + p[0] * ent.axis[0][k] + p[1] * ent.axis[1][k] + p[2] * ent.axis[2][k];
+		}
+		v.color[0] = v.color[1] = v.color[2] = v.color[3] = 1.0f;
+		s_shadowVerts.push_back( v );
+	};
+	for ( const GhoulSurfaceDraw &surface : drawLod.surfaces )
+	{
+		if ( !surface.shadowCaster || surface.surfIndex < 0 || surface.surfIndex >= (int)visibleSurfaces.size()
+			|| !visibleSurfaces[surface.surfIndex] || surface.firstIndex + surface.indexCount > drawLod.cpuIndices.size() )
+		{
+			continue;
+		}
+		for ( uint32_t t = 0; t + 2 < surface.indexCount; t += 3 )
+		{
+			const uint32_t *tri = &drawLod.cpuIndices[surface.firstIndex + t];
+			const float *v[3] = { verts[tri[0]].pos, verts[tri[1]].pos, verts[tri[2]].pos };
+			vec3_t d1, d2, normal;
+			VectorSubtract( v[1], v[0], d1 );
+			VectorSubtract( v[2], v[0], d2 );
+			CrossProduct( d1, d2, normal );
+			if ( DotProduct( normal, lightDir ) <= 0 )
+			{
+				continue;
+			}
+			float sv[3][3];
+			for ( int k = 0; k < 3; k++ )
+			{
+				shadowOf( v[k], sv[k] );
+			}
+			for ( int e = 0; e < 3; e++ )
+			{
+				const int a = e, b = ( e + 1 ) % 3;
+				// GL_TRIANGLE_STRIP v_a, s_a, v_b, s_b.
+				emit( v[a] ); emit( sv[a] ); emit( v[b] );
+				emit( v[b] ); emit( sv[a] ); emit( sv[b] );
+			}
+			emit( v[0] ); emit( v[1] ); emit( v[2] );
+			emit( sv[2] ); emit( sv[1] ); emit( sv[0] );
+		}
+	}
+}
+
+void VK_DrawStencilShadows( const float *mvp )
+{
+	if ( s_shadowVerts.empty() || !vk.frameActive )
+	{
+		s_shadowVerts.clear();
+		return;
+	}
+	VkCommandBuffer cmd = vk.activeCommandBuffer;
+	// The volumes, then RB_ShadowFinish's quad over the view, in one stream
+	// allocation.
+	static const float quad[6][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 } };
+	const size_t volumeCount = s_shadowVerts.size();
+	for ( const auto &q : quad )
+	{
+		PolyVertex v = {};
+		v.pos[0] = q[0];
+		v.pos[1] = q[1];
+		v.color[3] = 0.5f;	// black at alpha 0.5
+		s_shadowVerts.push_back( v );
+	}
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceSize offset = 0;
+	byte *dst = VK_AllocGoreStream( s_shadowVerts.size() * sizeof( PolyVertex ), &buffer, &offset );
+	memcpy( dst, s_shadowVerts.data(), s_shadowVerts.size() * sizeof( PolyVertex ) );
+	vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineLayout, 0, 1, &vk.whiteImage->descriptorSet, 0, nullptr );
+	vkCmdBindVertexBuffers( cmd, 0, 1, &buffer, &offset );
+
+	vkPolyPushConstants_t push;
+	VK_PolyPushIdentity( push, mvp );
+	vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetShadowVolumePipeline() );
+	vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( push ), &push );
+	vkCmdDraw( cmd, (uint32_t)volumeCount, 1, 0, 0 );
+
+	static const float identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	VK_PolyPushIdentity( push, identity );
+	vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetShadowFinishPipeline() );
+	vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( push ), &push );
+	vkCmdDraw( cmd, 6, 1, (uint32_t)volumeCount, 0 );
+	vk.lastBoundPipeline = VK_NULL_HANDLE;
+	s_shadowVerts.clear();
+}
+
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 {
 	// rd-vanilla animates at G2API_GetTime too (RB_SurfaceGhoul's
 	// currentTime), not at the refdef's own time.
 	const int currentTime = G2API_GetTime( fd->time );
+	s_distortionEntities.clear();
 	if ( s_sceneEntities.empty() || !vk.frameActive )
 	{
 		return;
@@ -3476,75 +3767,17 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 		const bool md3Handle = ent.hModel > VK_STATIC_MODEL_HANDLE_BASE;
 		if ( md3Handle || !ent.ghoul2 || ent.ghoul2->size() <= 0 )
 		{
-			// Static (.md3) model entity - see VulkanStaticModel's comment
-			// (this file) for what this is and the confirmed real-world case
-			// it fixes (vjun1's cockpit interior). Reuses the exact same
-			// entity-matrix/push-constant/world-pipeline draw shape the
-			// Ghoul2 branch below uses, just against one shared vertex/index
-			// buffer instead of a per-instance skin slot - see
-			// VK_LoadMD3Model's comment for why no skinning is needed here.
-			int modelIndex = ent.hModel - VK_STATIC_MODEL_HANDLE_BASE;
-			if ( modelIndex <= 0 || (size_t)modelIndex >= s_staticModels.size() )
+			if ( ent.renderfx & RF_DISTORTION )
 			{
+				// Drawn last, over the finished scene (VK_DrawDistortionEntities),
+				// as vanilla's post-render list.
+				s_distortionEntities.push_back( ent );
 				continue;
 			}
-			VulkanStaticModel &model = s_staticModels[modelIndex];
-			if ( model.surfaces.empty() )
+			if ( VK_DrawStaticModelEntity( cmd, mvp, fd, ent, VK_NULL_HANDLE ) )
 			{
-				continue;
+				drawnStaticModelCount++;
 			}
-
-			float staticModel_[16] = {};
-			staticModel_[0] = ent.axis[0][0]; staticModel_[4] = ent.axis[1][0]; staticModel_[8] = ent.axis[2][0]; staticModel_[12] = ent.origin[0];
-			staticModel_[1] = ent.axis[0][1]; staticModel_[5] = ent.axis[1][1]; staticModel_[9] = ent.axis[2][1]; staticModel_[13] = ent.origin[1];
-			staticModel_[2] = ent.axis[0][2]; staticModel_[6] = ent.axis[1][2]; staticModel_[10] = ent.axis[2][2]; staticModel_[14] = ent.origin[2];
-			staticModel_[15] = 1.0f;
-			float staticEntityMvp[16];
-			VK_MultiplyMatrix( staticModel_, mvp, staticEntityMvp );
-
-			// Same push-constant shape/reasoning as the Ghoul2 branch below
-			// (no baked lightmap, so camPos.w=1.0 not world geometry's 2.0;
-			// fogged like any entity - VK_SetEntityFogPush, tr_world.cpp).
-			vkWorldPushConstants_t staticPush = {};
-			memcpy( staticPush.mvp, staticEntityMvp, sizeof( staticEntityMvp ) );
-			staticPush.camPos[3] = 0.0f; // texture matrix m1 (see world.vert)
-			VK_SetEntityFogPush( fd, ent, staticPush );
-			VK_SetEntityLightingPush( fd, ent, staticPush );
-			const ModelLight staticLight = VK_MakeModelLight( staticPush, ent );
-			// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's
-			// own comment (tr_local.h). tcMod scale isn't wired up for
-			// static (.md3) models, same scope as tcMod scroll.
-			staticPush.uvScale[0] = 1.0f;
-			staticPush.uvScale[1] = 1.0f;
-			vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-				0, sizeof( staticPush ), &staticPush );
-
-			VkDeviceSize vertexOffset = 0;
-			vkCmdBindVertexBuffers( cmd, 0, 1, &model.vertexBuffer, &vertexOffset );
-			vkCmdBindIndexBuffer( cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
-			// customShader: its stages on every surface (deforms aren't
-			// applied - static models share one vertex buffer).
-			const CustomShaderDraw *staticCustom = ent.customShader ? VK_GetCustomShaderDraw( ent.customShader ) : nullptr;
-			for ( const GhoulSurfaceDraw &surface : model.surfaces )
-			{
-				if ( staticCustom )
-				{
-					VK_DrawModelStagePasses( cmd, staticPush, staticLight, staticCustom->passes, surface.indexCount, surface.firstIndex,
-						(float)currentTime / 1000.0f );
-					continue;
-				}
-				if ( !surface.stagePasses.empty() )
-				{
-					VK_DrawModelStagePasses( cmd, staticPush, staticLight, surface.stagePasses, surface.indexCount, surface.firstIndex,
-						(float)currentTime / 1000.0f );
-					continue;
-				}
-				VK_SetModelSurfaceState( cmd, staticPush, staticLight, surface );
-				vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
-					0, 1, &surface.descriptorSet, 0, nullptr );
-				vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
-			}
-			drawnStaticModelCount++;
 			continue;
 		}
 		rtModelCount++;
@@ -3555,11 +3788,29 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 		// animation, bone angles, ragdoll, IK. A personal model
 		// (RF_THIRD_PERSON: the player's own body in first person) is
 		// transformed but, as in vanilla, not drawn.
+		// Shader time as vanilla's (scene time less the entity's shaderTime),
+		// not the Ghoul2 animation clock.
+		const float shaderSeconds = fd->time * 0.001f - ent.shaderTime;
 		int g2Time = currentTime;
 		bool personalModel = false;
-		if ( !G2Core_BeginEntity( ent, &g2Time, &personalModel ) || personalModel )
+		if ( !G2Core_BeginEntity( ent, &g2Time, &personalModel ) )
 		{
 			continue;
+		}
+		// Stencil shadows are cast even by a personal model (the player's
+		// own body in first person), which is otherwise not drawn - as
+		// vanilla's R_AddGhoulSurfaces adds the shadow surfaces regardless.
+		const bool castShadow = VK_StencilShadowsOn() && ( ent.renderfx & RF_SHADOW_PLANE )
+			&& !( ent.renderfx & ( RF_NOSHADOW | RF_DEPTHHACK ) );
+		if ( personalModel && !castShadow )
+		{
+			continue;
+		}
+		float shadowLightDir[3] = { 0.0f, 0.0f, 1.0f };
+		if ( castShadow )
+		{
+			vkWorldPushConstants_t unused = {};
+			VK_SetEntityLightingPush( fd, ent, unused, shadowLightDir );
 		}
 
 		// Object-to-world matrix from the entity's origin/axis, same
@@ -3624,6 +3875,14 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			std::vector<mdxaBone_t> pose;
 			G2Core_EvalRenderBones( g2Instance, lodIndex, visibleSurfaces, pose );
 			VK_SkinGhoul2Model( drawLod, pose, skinSlot.verts );
+			if ( castShadow )
+			{
+				VK_AddGhoul2ShadowVolume( drawLod, skinSlot.verts, visibleSurfaces, ent, shadowLightDir );
+			}
+			if ( personalModel )
+			{
+				continue;
+			}
 			const CustomShaderDraw *custom = ent.customShader ? VK_GetCustomShaderDraw( ent.customShader ) : nullptr;
 			if ( custom && custom->deforms )
 			{
@@ -3638,7 +3897,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 						localAxis[a][c] = DotProduct( fd->viewaxis[a], ent.axis[c] );
 					}
 				}
-				VK_ApplyVertexDeforms( *custom->deforms, skinSlot.verts, drawLod.skinSource.size(), nullptr, 0, localAxis, currentTime );
+				VK_ApplyVertexDeforms( *custom->deforms, skinSlot.verts, drawLod.skinSource.size(), nullptr, 0, localAxis, (int)( shaderSeconds * 1000.0f ) );
 			}
 			// Full push constant struct (mvp + camPos + fogColor), both
 			// stages - matching vk.worldPipelineLayout's actual range (see
@@ -3683,13 +3942,13 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				if ( custom )
 				{
 					VK_DrawModelStagePasses( cmd, entityPush, entityLight, custom->passes, surface.indexCount, surface.firstIndex,
-						(float)currentTime / 1000.0f );
+						shaderSeconds );
 					continue;
 				}
 				if ( !surface.stagePasses.empty() )
 				{
 					VK_DrawModelStagePasses( cmd, entityPush, entityLight, surface.stagePasses, surface.indexCount, surface.firstIndex,
-						(float)currentTime / 1000.0f );
+						shaderSeconds );
 					continue;
 				}
 				VK_SetModelSurfaceState( cmd, entityPush, entityLight, surface );
@@ -3700,7 +3959,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			G2Core_CollectGore( g2Instance, lodIndex, visibleSurfaces, goreDraws );
 			if ( !goreDraws.empty() )
 			{
-				VK_DrawGhoul2Gore( cmd, entityPush, entityLight, drawLod, skinSlot.verts, goreDraws, (float)currentTime / 1000.0f );
+				VK_DrawGhoul2Gore( cmd, entityPush, entityLight, drawLod, skinSlot.verts, goreDraws, shaderSeconds );
 			}
 			drawnSubModelCount++;
 			drewAnySubModel = true;

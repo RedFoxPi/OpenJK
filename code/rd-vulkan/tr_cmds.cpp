@@ -745,3 +745,75 @@ void RE_GetScreenShot( byte *buffer, int w, int h )
 		}
 	}
 }
+
+// Copies a rectangle of the frame drawn so far into dst (scaled to dst's
+// size, rows bottom-up as GL's qglCopyTexImage2D gives them), mid-frame:
+// ends the render pass, blits, and resumes in vk.renderPassResume with
+// color and depth kept, then restores viewport and scissor. For vanilla's
+// tr.screenImage capture before an RF_DISTORTION entity. x, y: top-left in
+// pixels, top-down. False (and nothing done) if the swapchain format can't
+// be blitted from.
+bool VK_CaptureScreenRegion( int x, int y, int w, int h, image_t *dst, const VkViewport &viewport, const VkRect2D &scissor )
+{
+	static int s_blitSupport = -1;
+	if ( s_blitSupport < 0 )
+	{
+		VkFormatProperties src, dstProps;
+		vkGetPhysicalDeviceFormatProperties( vk.physicalDevice, vk.swapchainFormat, &src );
+		vkGetPhysicalDeviceFormatProperties( vk.physicalDevice, VK_FORMAT_R8G8B8A8_UNORM, &dstProps );
+		s_blitSupport = ( src.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT )
+			&& ( dstProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT ) ? 1 : 0;
+		if ( !s_blitSupport )
+		{
+			ri.Printf( PRINT_WARNING, "rd-vulkan: no blit from the swapchain format; RF_DISTORTION draws without the screen copy\n" );
+		}
+	}
+	if ( !s_blitSupport || !vk.frameActive || !dst || w <= 0 || h <= 0 )
+	{
+		return false;
+	}
+	VkCommandBuffer cmd = vk.activeCommandBuffer;
+	VkImage swapImage = vk.swapchainImages[vk.currentSwapchainImage];
+
+	vkCmdEndRenderPass( cmd ); // color image now TRANSFER_SRC_OPTIMAL
+
+	VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	toDst.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	toDst.image = dst->image;
+	toDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	toDst.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &toDst );
+
+	VkImageBlit blit = {};
+	blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	blit.srcOffsets[0] = { x, y, 0 };
+	blit.srcOffsets[1] = { x + w, y + h, 1 };
+	blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	blit.dstOffsets[0] = { 0, dst->height, 0 };	// flipped: row 0 = bottom
+	blit.dstOffsets[1] = { dst->width, 0, 1 };
+	vkCmdBlitImage( cmd, swapImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR );
+
+	VkImageMemoryBarrier toRead = toDst;
+	toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &toRead );
+
+	VkRenderPassBeginInfo rpInfo = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+	rpInfo.renderPass = vk.renderPassResume;
+	rpInfo.framebuffer = vk.swapchainFramebuffers[vk.currentSwapchainImage];
+	rpInfo.renderArea.extent = vk.swapchainExtent;
+	vkCmdBeginRenderPass( cmd, &rpInfo, VK_SUBPASS_CONTENTS_INLINE );
+	vkCmdSetViewport( cmd, 0, 1, &viewport );
+	vkCmdSetScissor( cmd, 0, 1, &scissor );
+	vk.lastBoundPipeline = VK_NULL_HANDLE;
+	return true;
+}

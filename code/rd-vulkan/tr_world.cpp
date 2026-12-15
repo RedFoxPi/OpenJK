@@ -346,6 +346,15 @@ static VkDeviceMemory s_worldVertexBufferMemory = VK_NULL_HANDLE;
 static VkBuffer s_worldIndexBuffer = VK_NULL_HANDLE;
 static VkDeviceMemory s_worldIndexBufferMemory = VK_NULL_HANDLE;
 static bool s_worldLoaded = false;
+static void VK_ClearVis( void );
+// A frame's sky portal: cgame first renders the scene of a map's
+// misc_skyportal camera (RDF_SKYBOXPORTAL - the mapper's distant scenery),
+// then the real scene. As rd-vanilla (tr_scene.cpp, tr_shade.cpp,
+// tr_sky.cpp): once a map has rendered one, every later real scene draws
+// no sky at all, so the portal scene shows wherever the real one has sky;
+// the portal scene itself draws its own sky and no weather. Reset on map
+// load, like vanilla's skyboxportal.
+static bool s_skyboxPortal = false;
 
 // Lightmaps (see VK_LoadLightmaps) - owned separately from the regular
 // named-image cache in tr_image.cpp since they're anonymous (indexed by
@@ -569,6 +578,8 @@ void VK_ShutdownWorld( void )
 	s_worldVideos.clear();
 	s_worldSurfaces.clear();
 	s_worldLoaded = false;
+	s_skyboxPortal = false;
+	VK_ClearVis();
 }
 
 // Not static - reused by tr_model.cpp for Ghoul2 vertex/index buffers, see
@@ -1077,6 +1088,18 @@ static void VK_LoadLightGrid( const byte *gridLump, int gridLen, const byte *arr
 	}
 	ri.Printf( PRINT_ALL, "rd-vulkan: loaded light grid %dx%dx%d (%d cells)\n",
 		s_lightGridBounds[0], s_lightGridBounds[1], s_lightGridBounds[2], (int)s_lightGridData.size() );
+}
+
+// rd-vanilla's RE_GetLightStyle: the colour RE_SetLightStyle stored (no SP
+// code calls it; the API has it).
+void VK_GetLightStyle( int style, byte color[4] )
+{
+	if ( style < 0 || style >= MAX_LIGHT_STYLES )
+	{
+		ri.Error( ERR_FATAL, "RE_GetLightStyle: %d is out of range", style );
+		return;
+	}
+	memcpy( color, s_styleColors[style], 4 );
 }
 
 void VK_SetLightStyle( int style, int color )
@@ -2652,6 +2675,162 @@ static void VK_GroupWorldSurfacesByState( std::vector<uint32_t> &indexes )
 	indexes.swap( regrouped );
 }
 
+// ---------------------------------------------------------------------------
+// PVS: which BSP surfaces a view can see, as rd-vanilla's R_MarkLeaves /
+// R_RecursiveWorldNode decide it - the leaves whose cluster is in the view
+// cluster's PVS row and whose area isn't closed off in the refdef's area mask
+// (doors), and their surfaces. Without visibility data, or with the view in
+// no cluster (outside the map), everything is visible, as in vanilla.
+// Recomputed only when the view cluster or the area mask changes. Besides
+// the speed, this is what keeps a sky portal's view (its camera sits in a
+// sealed room of the map) to that room, as in vanilla.
+// ---------------------------------------------------------------------------
+struct VisNode
+{
+	int planeNum;
+	int children[2];	// negative: -(leaf + 1)
+};
+struct VisLeaf
+{
+	int cluster;
+	int area;
+	int firstLeafSurface;
+	int numLeafSurfaces;
+};
+static std::vector<dplane_t> s_visPlanes;
+static std::vector<VisNode> s_visNodes;
+static std::vector<VisLeaf> s_visLeafs;
+static std::vector<int> s_visLeafSurfaces;
+static std::vector<byte> s_visData;	// numClusters rows of clusterBytes
+static int s_visNumClusters = 0;
+static int s_visClusterBytes = 0;
+static std::vector<char> s_surfaceInPVS;	// per BSP surface
+static int s_pvsCluster = -2;			// -2: not computed
+static byte s_pvsAreamask[MAX_MAP_AREA_BYTES];
+
+static void VK_LoadVis( const byte *base, const dheader_t *header, int numSurfaces )
+{
+	auto lump = [&]( int index ) { return base + header->lumps[index].fileofs; };
+	auto count = [&]( int index, size_t size ) { return (size_t)header->lumps[index].filelen / size; };
+	const dplane_t *planes = (const dplane_t *)lump( LUMP_PLANES );
+	s_visPlanes.assign( planes, planes + count( LUMP_PLANES, sizeof( dplane_t ) ) );
+	const dnode_t *nodes = (const dnode_t *)lump( LUMP_NODES );
+	s_visNodes.resize( count( LUMP_NODES, sizeof( dnode_t ) ) );
+	for ( size_t i = 0; i < s_visNodes.size(); i++ )
+	{
+		s_visNodes[i] = { nodes[i].planeNum, { nodes[i].children[0], nodes[i].children[1] } };
+	}
+	const dleaf_t *leafs = (const dleaf_t *)lump( LUMP_LEAFS );
+	s_visLeafs.resize( count( LUMP_LEAFS, sizeof( dleaf_t ) ) );
+	for ( size_t i = 0; i < s_visLeafs.size(); i++ )
+	{
+		s_visLeafs[i] = { leafs[i].cluster, leafs[i].area, leafs[i].firstLeafSurface, leafs[i].numLeafSurfaces };
+	}
+	const int *leafSurfaces = (const int *)lump( LUMP_LEAFSURFACES );
+	s_visLeafSurfaces.assign( leafSurfaces, leafSurfaces + count( LUMP_LEAFSURFACES, sizeof( int ) ) );
+	s_visData.clear();
+	s_visNumClusters = s_visClusterBytes = 0;
+	if ( header->lumps[LUMP_VISIBILITY].filelen > 8 )
+	{
+		const int *vis = (const int *)lump( LUMP_VISIBILITY );
+		s_visNumClusters = vis[0];
+		s_visClusterBytes = vis[1];
+		const byte *rows = (const byte *)( vis + 2 );
+		const size_t size = (size_t)s_visNumClusters * s_visClusterBytes;
+		if ( size + 8 <= (size_t)header->lumps[LUMP_VISIBILITY].filelen )
+		{
+			s_visData.assign( rows, rows + size );
+		}
+		else
+		{
+			s_visNumClusters = s_visClusterBytes = 0;
+		}
+	}
+	s_surfaceInPVS.assign( numSurfaces, 1 );
+	s_pvsCluster = -2;
+}
+
+static void VK_ClearVis( void )
+{
+	s_visPlanes.clear();
+	s_visNodes.clear();
+	s_visLeafs.clear();
+	s_visLeafSurfaces.clear();
+	s_visData.clear();
+	s_surfaceInPVS.clear();
+	s_visNumClusters = s_visClusterBytes = 0;
+	s_pvsCluster = -2;
+}
+
+// R_PointInLeaf: the leaf, or -1 without nodes.
+static int VK_PointInLeaf( const vec3_t p )
+{
+	if ( s_visNodes.empty() )
+	{
+		return -1;
+	}
+	int node = 0;
+	while ( node >= 0 )
+	{
+		const VisNode &n = s_visNodes[node];
+		const dplane_t &plane = s_visPlanes[n.planeNum];
+		const float d = DotProduct( p, plane.normal ) - plane.dist;
+		node = d > 0 ? n.children[0] : n.children[1];
+	}
+	return -( node + 1 );
+}
+
+static void VK_MarkVisibleSurfaces( const refdef_t *fd )
+{
+	if ( s_surfaceInPVS.empty() )
+	{
+		return;
+	}
+	const int leaf = VK_PointInLeaf( fd->vieworg );
+	const int cluster = ( leaf >= 0 && leaf < (int)s_visLeafs.size() ) ? s_visLeafs[leaf].cluster : -1;
+	if ( cluster == s_pvsCluster && !memcmp( s_pvsAreamask, fd->areamask, sizeof( s_pvsAreamask ) ) )
+	{
+		return;
+	}
+	s_pvsCluster = cluster;
+	memcpy( s_pvsAreamask, fd->areamask, sizeof( s_pvsAreamask ) );
+	if ( cluster < 0 || cluster >= s_visNumClusters || s_visData.empty() )
+	{
+		std::fill( s_surfaceInPVS.begin(), s_surfaceInPVS.end(), 1 );
+		return;
+	}
+	std::fill( s_surfaceInPVS.begin(), s_surfaceInPVS.end(), 0 );
+	const byte *row = &s_visData[(size_t)cluster * s_visClusterBytes];
+	for ( const VisLeaf &l : s_visLeafs )
+	{
+		if ( l.cluster < 0 || l.cluster >= s_visNumClusters || !( row[l.cluster >> 3] & ( 1 << ( l.cluster & 7 ) ) ) )
+		{
+			continue;
+		}
+		if ( l.area >= 0 && ( fd->areamask[l.area >> 3] & ( 1 << ( l.area & 7 ) ) ) )
+		{
+			continue;	// door closed
+		}
+		for ( int i = 0; i < l.numLeafSurfaces; i++ )
+		{
+			const int index = l.firstLeafSurface + i;
+			if ( index >= 0 && index < (int)s_visLeafSurfaces.size() )
+			{
+				const int surf = s_visLeafSurfaces[index];
+				if ( surf >= 0 && surf < (int)s_surfaceInPVS.size() )
+				{
+					s_surfaceInPVS[surf] = 1;
+				}
+			}
+		}
+	}
+}
+
+static bool VK_SurfaceInPVS( int surface )
+{
+	return surface < 0 || surface >= (int)s_surfaceInPVS.size() || s_surfaceInPVS[surface];
+}
+
 void RE_LoadWorldMap( const char *name )
 {
 	VK_ShutdownWorld();
@@ -2687,6 +2866,7 @@ void RE_LoadWorldMap( const char *name )
 
 	const dsurface_t *surfaces = (const dsurface_t *)lumpData( LUMP_SURFACES );
 	int numSurfaces = lumpCount( LUMP_SURFACES, sizeof( dsurface_t ) );
+	VK_LoadVis( base, header, numSurfaces );
 
 	VK_LoadLightmaps( lumpData( LUMP_LIGHTMAPS ), header->lumps[LUMP_LIGHTMAPS].filelen );
 	VK_LoadWorldFog( lumpData( LUMP_FOGS ), header->lumps[LUMP_FOGS].filelen );
@@ -3843,39 +4023,23 @@ static void VK_RestoreFullViewport( VkCommandBuffer cmd )
 	vkCmdSetScissor( cmd, 0, 1, &fullScissor );
 }
 
+
+static void VK_RenderSceneView( const refdef_t *fd );
+
 void RE_RenderScene( const refdef_t *fd )
 {
-	// RDF_SKYBOXPORTAL: real Quake3/JKA calls RE_RenderScene a *second* time
-	// per frame with this flag set, from an entirely different camera placed
-	// elsewhere in the map (a mapper-configured "portal sky" - a miniature
-	// separate scene, e.g. distant mountains or a cityscape, meant to be
-	// composited into just the sky/background of the real scene that's
-	// rendered right after it - see RDF_SKYBOXPORTAL's own comment,
-	// tr_types.h: "the [DRAWSKYBOX flag] says to draw it or not"). This
-	// renderer doesn't implement that compositing (see README.md's "Proper
-	// sky rendering" - no RDF_SKYBOXPORTAL support), but until this check
-	// existed it didn't IGNORE the call either: it drew this second scene as
-	// an entirely ordinary full opaque scene, straight into the same
-	// framebuffer, with its own real world geometry from that unrelated
-	// camera position. Confirmed the real, concrete cause of yavin1's
-	// opening cockpit scene showing a hole full of unrelated outdoor jungle
-	// terrain where a solid interior wall belongs: this portal call (from a
-	// camera positioned out in that exact jungle) draws first every frame,
-	// then gets mostly but not entirely painted over when the real cockpit
-	// scene renders second immediately after - confirmed by a temporary
-	// debug print (removed before committing) of both calls' real
-	// `refdef_t` contents each frame, matching the real
-	// RDF_SKYBOXPORTAL/RDF_DRAWSKYBOX bit values exactly. Skipping the call
-	// outright - not attempting a translation this renderer couldn't
-	// correctly composite into just a sky background anyway - leaves the
-	// framebuffer exactly as it was before this call, which the
-	// immediately-following real scene render (same frame, same target, its
-	// own full opaque geometry and skybox) always completely overwrites
-	// regardless - so there is no missing content, only a correctly-scoped
-	// no-op instead of an actively wrong second scene. See README.md.
+	VK_RenderSceneView( fd );
+	// As vanilla (r_firstSceneEntity etc.): a scene uses what was added since
+	// the previous one, so the portal scene's own entities - added for it
+	// alone - don't reach the real scene.
+	VK_ConsumeSceneLists();
+}
+
+static void VK_RenderSceneView( const refdef_t *fd )
+{
 	if ( fd->rdflags & RDF_SKYBOXPORTAL )
 	{
-		return;
+		s_skyboxPortal = true;
 	}
 	if ( !vk.frameActive )
 	{
@@ -3919,7 +4083,7 @@ void RE_RenderScene( const refdef_t *fd )
 	// the same frame (a UI model drawn over the menu, or over a paused
 	// game's world) would otherwise be depth-tested against the first.
 	VkClearAttachment depthClear = {};
-	depthClear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	depthClear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | ( vk.depthHasStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0 );
 	depthClear.clearValue.depthStencil = { 1.0f, 0 };
 	VkClearRect depthRect = { scissor, 0, 1 };
 	vkCmdClearAttachments( cmd, 1, &depthClear, 1, &depthRect );
@@ -3927,8 +4091,10 @@ void RE_RenderScene( const refdef_t *fd )
 	if ( noWorld )
 	{
 		VK_DrawGhoul2Entities( mvp, fd );
+		VK_DrawStencilShadows( mvp );
 		VK_DrawScenePolys( mvp, fd );
-		VK_RestoreFullViewport( cmd );
+		VK_DrawDistortionEntities( mvp, fd, viewport, scissor );
+		VK_RestoreFullViewport( vk.activeCommandBuffer );
 		return;
 	}
 
@@ -3938,7 +4104,7 @@ void RE_RenderScene( const refdef_t *fd )
 	// exists. Uses a translation-stripped view matrix (origin forced to 0,
 	// same rotation) so the box is always camera-centered regardless of
 	// player position, i.e. reads as infinitely distant.
-	if ( s_skyLoaded )
+	if ( s_skyLoaded && !( s_skyboxPortal && !( fd->rdflags & RDF_SKYBOXPORTAL ) ) )
 	{
 		refdef_t skyFd = *fd;
 		VectorClear( skyFd.vieworg );
@@ -4093,6 +4259,7 @@ void RE_RenderScene( const refdef_t *fd )
 
 	static int s_debugCullLogsRemaining = 3;
 	int culledCount = 0;
+	VK_MarkVisibleSurfaces( fd );
 
 	float timeSeconds = (float)fd->time / 1000.0f;
 	// Rebuild every visible deformed surface for this frame.
@@ -4552,7 +4719,7 @@ void RE_RenderScene( const refdef_t *fd )
 		{
 			continue;
 		}
-		if ( VK_AABBOutsideFrustum( batch.mins, batch.maxs, frustumPlanes ) )
+		if ( !VK_SurfaceInPVS( batch.groupId ) || VK_AABBOutsideFrustum( batch.mins, batch.maxs, frustumPlanes ) )
 		{
 			culledCount++;
 			continue;
@@ -4588,6 +4755,7 @@ void RE_RenderScene( const refdef_t *fd )
 	// model matrix on top of it, see VK_DrawGhoul2Entities). fd->time drives
 	// each entity's live animation frame (VK_GetGhoul2PoseFrame).
 	VK_DrawGhoul2Entities( mvp, fd );
+	VK_DrawStencilShadows( mvp );
 
 	// Runtime polys (RE_AddPolyToScene) and sprite/oriented-quad entities -
 	// world-space so they use the same mvp directly (no per-entity model
@@ -4609,7 +4777,12 @@ void RE_RenderScene( const refdef_t *fd )
 	// called once per rendered scene, right after everything else), so a
 	// portal/mirror's separate scene render gets its own weather draw too,
 	// matching real behavior.
-	VK_DrawWeatherEffects( mvp, fd );
+	VK_DrawDistortionEntities( mvp, fd, viewport, scissor );
+
+	if ( !( fd->rdflags & RDF_SKYBOXPORTAL ) )
+	{
+		VK_DrawWeatherEffects( mvp, fd );
+	}
 
 	// Restore the full-screen viewport/scissor for any 2D drawing
 	// (RE_StretchPic) that follows this scene render within the same frame -
@@ -4827,7 +5000,7 @@ static uint32_t VK_PackSnorm4x8( float x, float y, float z )
 // comment, tr_local.h), which evaluates RB_CalcDiffuseColor per vertex.
 // tr.identityLight is 1 here (overbright bits are always 0, see
 // VK_ColorShiftLightingBytes).
-void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push )
+void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push, float *outLocalLightDir )
 {
 	const float *lightOrigin = ( ent.renderfx & RF_LIGHTING_ORIGIN ) ? ent.lightingOrigin : ent.origin;
 	float ambient[3], directed[3], dir[3];
@@ -4903,6 +5076,10 @@ void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWor
 	push.directedPacked = VK_PackUnorm4x8( std::min( directed[0] / directedScale, 1.0f ), std::min( directed[1] / directedScale, 1.0f ),
 		std::min( directed[2] / directedScale, 1.0f ), 1.0f );
 	push.lightDirPacked = VK_PackSnorm4x8( localDir[0], localDir[1], localDir[2] );
+	if ( outLocalLightDir )
+	{
+		VectorCopy( localDir, outLocalLightDir );
+	}
 }
 
 void VK_GetWorldFogColor( float outColor[3] )

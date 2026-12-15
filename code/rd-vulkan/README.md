@@ -4519,6 +4519,8 @@ it did.
 
 ### 5. `RDF_SKYBOXPORTAL` drawn as an ordinary second scene
 
+*Superseded: the portal scene is drawn as vanilla draws it now, see "Sky portals and PVS". Kept for the history.*
+
 **Symptom**: yavin1's and vjun1's opening cockpit scenes both showed a large
 "hole" - unrelated outdoor jungle terrain (yavin1) or a flat sky-blue patch
 (vjun1) where solid interior wall/window geometry belongs, in a way that
@@ -6399,6 +6401,138 @@ harness, which runs `screenshot_png` and `quit` in the same frame.
 path), and save/load gives the same picture and save file as before. The
 gain can't be measured here: lavapipe's "video memory" is host memory.
 
+## Sky portals and PVS
+
+Nine of the 35 SP maps (kor2, t1_danger, t1_sour, t2_rogue, t3_hevil, vjun2,
+yavin1, yavin1b, yavin2) have a `misc_skyportal`: a camera in a sealed room
+of the map holding the distant scenery. Each frame cgame first renders that
+camera's scene (`RDF_SKYBOXPORTAL`, `CG_DrawSkyBoxPortal`), then the real
+one. rd-vulkan used to skip the portal scene, so those maps showed only the
+skybox. Now as vanilla (tr_scene.cpp, tr_shade.cpp, tr_sky.cpp):
+
+- The portal scene is drawn like any scene, with its own sky and without
+  weather.
+- Once a map has rendered a portal scene (until the next map load), the
+  real scene draws no sky, so the portal scene shows wherever it has sky.
+- A scene only uses the entities, polys and lights added since the
+  previous scene (vanilla's `r_firstSceneEntity` etc.;
+  `VK_ConsumeSceneLists`). Before, the entities cgame adds for the portal
+  view alone (`CG_AddPacketEntities( qtrue )`) were drawn in the real
+  scene too, at their positions in the sky room.
+
+**PVS.** The portal camera sits in a sealed room, but rd-vulkan draws the
+world's sky surfaces as a separate skybox rather than as occluders, so the
+rest of yavin2 showed through the room's walls. Vanilla only draws what the
+map's visibility data allows. rd-vulkan now does the same for world surfaces:
+- It loads the BSP planes, nodes, leafs, leaf-surface lists and visibility
+  lump.
+- Per scene, it finds the view's cluster and marks the surfaces of the
+  leaves in that cluster's PVS row whose area the refdef's area mask leaves
+  open (doors), as `R_MarkLeaves`/`R_RecursiveWorldNode` do. Without
+  visibility data, or outside the map, everything is visible.
+- It recomputes only when the cluster or the area mask changes.
+- Dlight, deform, surface-sprite and flare lists still use frustum culling
+  only.
+
+PVS is also the performance item it was listed as (lavapipe, steady state):
+
+| map | before | now |
+|---|---|---|
+| t2_rancor | 12,471 world batches, ~27.5 ms/frame | 953 batches, ~17 ms |
+| academy1 | 112 batches, ~26.5 ms | 112 batches, ~25.5 ms |
+| yavin1 | 2,150 batches, ~37 ms | 1,343 batches, ~51 ms |
+
+yavin1 got slower because it now renders its portal scene every frame, as
+vanilla does.
+
+**Verified** against vanilla on the nine maps' spawn views:
+- yavin1b: the planet in the sky now matches (mean 4.22 -> 1.61).
+- yavin2: plain clouds like vanilla (3.25 -> 2.46). With the portal but
+  before PVS it had a lit structure in the sky (4.33).
+- The other seven spawn views show no sky and are unchanged.
+- yavin1's and vjun1's opening cockpits (the scenes the old skip was made
+  for) match vanilla (1.05 and 0.87), with no hole.
+- The 14 reference scenes pass.
+
+## Force push refraction (`RF_DISTORTION`) and entity shader time
+
+With `cg_renderToTextureFX 1` (the default), a force push draws a half
+sphere (`testboom.md3`, shader `effects/refraction`) at the pushing hand.
+Vanilla draws it last in the scene with a copy of the screen around it as
+its texture: `RB_RenderDrawSurfList`'s post-render list, `tr.screenImage`.
+The shader's own image is `$whiteimage`, so rd-vulkan drew a brightening
+white bubble. Now:
+
+- `RF_DISTORTION` entities are drawn after everything else in the scene
+  (`VK_DrawDistortionEntities`).
+- Before each one, the scene's render pass ends, the screen square around
+  the entity is blitted into a 256x256 "screen" texture, and the pass
+  resumes with color and depth kept (`vk.renderPassResume`;
+  `VK_CaptureScreenRegion`, tr_cmds.cpp). The square is `e.radius` pixels,
+  the region vanilla picks with the same arithmetic. Rows are bottom-up,
+  as `qglCopyTexImage2D` gives them, and scaled to fill the texture so the
+  model's 0..1 texture coordinates span it.
+- The entity is then drawn with that texture in place of its stages'
+  images.
+
+The effect at first showed the wrong part of the captured image. The cause
+was a general bug: vanilla evaluates an entity's shader at the scene time
+minus the entity's `shaderTime` (`backEnd.refdef.floatTime = originalTime -
+e.shaderTime`). cgame sets that to the effect's start, so the shader's
+`tcMod rotate 15` turns about 1.5 degrees in the first 100 ms. rd-vulkan
+used the absolute Ghoul2 clock for MD3 and Ghoul2 entities, hundreds of
+degrees. Poly entities already did it right. Model entities now use
+vanilla's time too, which affects every model effect whose shader animates.
+
+**Verified** on t3_rift, 100/250/400 ms after `force_throw`:
+- The effect covers the same pixels as vanilla's.
+- Within it, the difference went from 18.75 to 5.11 mean, and the whole
+  frame from 1.58 to 1.03. It shows vanilla's ghost of the player, an
+  artifact of vanilla's own capture region.
+- The 14 reference scenes pass.
+
+Also: `RE_GetLightStyle` returns what `RE_SetLightStyle` stored, as
+vanilla. No SP code calls it.
+
+## Stencil shadows (`cg_shadows 2`)
+
+Vanilla's stencil shadows (tr_shadows.cpp), ported:
+
+- **The volumes.** For each opaque visible surface of a Ghoul2 entity
+  that cgame flags `RF_SHADOW_PLANE`, every vertex is pushed down along
+  the entity's horizontal light direction * 0.3 plus straight down. The
+  distance is its height above `e.shadowPlane` plus 16. Each triangle
+  facing that direction contributes its edge quads and its two caps.
+  Interior edges cancel, as in `R_RenderShadowEdges`.
+- **The stencil pass.** The volumes go into the stencil only: depth-fail
+  increments on front faces and decrements on back faces (z-fail, vanilla's
+  one-draw-call variant).
+- **The darkening.** One quad over the view then blends black at alpha 0.5
+  wherever the stencil isn't 0 (`RB_ShadowFinish`), after all of the
+  scene's entities, so overlapping shadows don't double up.
+- **Personal models.** A personal model (the player's body in first
+  person) still casts a shadow, as in vanilla.
+
+Supporting changes:
+- The depth buffer has a stencil part now: `D32_SFLOAT_S8_UINT`, else
+  `D24_UNORM_S8_UINT`; a device with neither draws no stencil shadows.
+- The stencil is cleared with depth per scene and kept across the screen
+  copy above.
+- The Ghoul2 LODs keep their index lists on the CPU for building the
+  volumes.
+
+Difference: vanilla darkens before its translucent surfaces;
+rd-vulkan draws translucent world surfaces in the world pass, so these are
+darkened too where a shadow falls on them. rd-vulkan still reports 0
+stencil bits to cgame. With 4 or more, cgame would draw cloaked
+characters with vanilla's stencil-based refraction (`customShader = 2`),
+which isn't implemented; with 0 it uses the cloak shader, as before.
+
+**Verified** with `cg_shadows 2` on t2_rancor and t3_rift against vanilla
+(which has 8 stencil bits here): the same shadow shapes at the player's
+feet, for example the legs and skirt on t2_rancor (difference in the feet
+area 1.93, whole frame 0.92 and 0.87). The 14 reference scenes pass.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -6519,8 +6653,9 @@ been done since, see their sections above):
 4. (Fixed: t3_rift's crystals - see "Single-stage shaders on models".)
 5. **Log noise:** "no drawable surfaces" for some `model.glm` loads with
    skin 0, and failed model loads aren't negatively cached.
-6. **Performance follow-ups:** batching or instancing MD3 props; PVS
-   culling (see "Performance: profiling and first optimizations"). (Done:
+6. **Performance follow-ups:** batching or instancing MD3 props (see
+   "Performance: profiling and first optimizations"). (Done: PVS culling,
+   see "Sky portals and PVS";
    the frame no longer goes to host memory every frame - see "Screenshot
    readback on demand".)
 7. **Surface-sprite grass, unconfirmed:** one t2_rancor comparison shot
@@ -6570,10 +6705,11 @@ the same).
   EXP2/gradient-texture falloff curve rd-vanilla's real fog uses (a linear
   distance ramp approximates it instead, same simplification as the base
   global-fog work).
-- Shadows: dynamic lights are drawn now (see "Dynamic lights"), but
-  nothing casts or receives a dynamic shadow beyond what's baked into the
-  lightmaps.
-- BSP visibility (PVS) culling. (Back-face culling for world geometry *is*
+- Shadows: blob shadows (`cg_shadows 1`, cgame's marks) and stencil
+  shadows (`cg_shadows 2`, see "Stencil shadows") are drawn. Projected
+  shadows (`cg_shadows 3`) aren't.
+- (Done since: PVS culling of world surfaces - see "Sky portals and PVS".)
+  BSP visibility (PVS) culling. (Back-face culling for world geometry *is*
   implemented now - see "Back-face culling for world geometry" above; the
   history below is kept for why the first attempt was reverted.) Formerly:
   BSP visibility (PVS) culling and back-face culling for world geometry -
@@ -6618,9 +6754,8 @@ the same).
   is a flat, non-subdivided skybox using the sky shader's *name* as its
   basename - no `.shader` `skyparms` parsing (so a level whose sky script
   points at a different-named basename won't find its faces), no dome
-  warping/subdivision (visible seams at box edges), no `RDF_SKYBOXPORTAL`
-  (a portal showing a miniature separate scene - a distinct, unimplemented
-  feature from the base skybox).
+  warping/subdivision (visible seams at box edges). (`RDF_SKYBOXPORTAL` is
+  drawn now - see "Sky portals and PVS".)
 - Full `.shader` script parsing: only a defined shader's first stage's
   `map`/`clampmap`/`blendFunc`/`alphaFunc`/`depthWrite`/`tcMod scroll`/
   `tcMod scale`/`tcMod turb`/`rgbGen const`/`rgbGen wave sin`/`alphaGen

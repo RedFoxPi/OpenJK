@@ -322,6 +322,8 @@ typedef struct
 	std::vector<VkFramebuffer> swapchainFramebuffers;
 
 	VkRenderPass renderPass = VK_NULL_HANDLE;
+	VkRenderPass renderPassResume = VK_NULL_HANDLE;	// after a mid-frame screen copy
+	bool depthHasStencil = false;	// the depth format has a stencil part (stencil shadows)
 
 	// 2D (UI/font) draw path - the only path that actually draws anything yet
 	VkDescriptorSetLayout uiDescriptorSetLayout = VK_NULL_HANDLE;
@@ -559,6 +561,8 @@ void VK_EndOneShotCommands( VkCommandBuffer cmd );
 // separately.
 void RE_LoadWorldMap( const char *name );
 void RE_RenderScene( const refdef_t *fd );
+// Empties the scene's entity, poly and dlight lists (tr_model.cpp).
+void VK_ConsumeSceneLists( void );
 void VK_ShutdownWorld( void );
 // Static MST_FLARE surfaces parsed by RE_LoadWorldMap - see this function's
 // own comment (tr_world.cpp) for the full picture; RE_RenderScene is the
@@ -588,7 +592,11 @@ void VK_MultiplyMatrix( const float *a, const float *b, float *out );
 bool VK_HasWorldFog( void );
 // Fills camPos.xyz (entity-local) and the global fog for one RT_MODEL draw.
 // Fills the packed light-grid lighting for one RT_MODEL draw (tr_world.cpp).
-void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push );
+// outLocalLightDir: the entity-space light direction (vanilla's ent->lightDir),
+// for stencil shadows.
+void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push,
+	float *outLocalLightDir = nullptr );
+void VK_GetLightStyle( int style, byte color[4] );
 void VK_SetLightStyle( int style, int color );
 void VK_DecodeLatLong( int lat, int lng, float out[3] );
 // True if a model surface with this shader is lit by the entity's light
@@ -621,6 +629,10 @@ void RE_AddPolyToScene( qhandle_t hShader, int numVerts, const polyVert_t *verts
 void RE_AddLightToScene( const vec3_t org, float intensity, float r, float g, float b );
 qboolean RE_GetLighting( const vec3_t origin, vec3_t ambientLight, vec3_t directedLight, vec3_t lightDir );
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd );
+// RF_DISTORTION entities, deferred by VK_DrawGhoul2Entities: last in a scene.
+void VK_DrawDistortionEntities( const float *mvp, const refdef_t *fd, const VkViewport &viewport, const VkRect2D &scissor );
+// Stencil shadows (cg_shadows 2) collected by VK_DrawGhoul2Entities.
+void VK_DrawStencilShadows( const float *mvp );
 // Draws every poly queued this scene via RE_AddPolyToScene, plus every
 // RT_SPRITE/RT_ORIENTED_QUAD entity queued via RE_AddRefEntityToScene - see
 // its own comment in tr_model.cpp for the fan-to-triangle-list expansion,
@@ -905,6 +917,9 @@ const std::vector<vkShaderStage_t> *VK_GetShaderStages( const char *name );
 float VK_EvalStageWave( const vkStageWave_t &wave, float timeSeconds );
 // A 2D (UI) pipeline for a shader stage's blend factors (tr_init.cpp).
 VkPipeline VK_GetUiStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst );
+// Stencil shadow pipelines (cg_shadows 2), tr_init.cpp.
+VkPipeline VK_GetShadowVolumePipeline( void );
+VkPipeline VK_GetShadowFinishPipeline( void );
 VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst );
 // A stage's affine tcMods composed for this frame, as s' = m[0]s + m[1]t +
 // m[2], t' = m[3]s + m[4]t + m[5] (rd-vanilla's ComputeTexCoords order).
@@ -1004,6 +1019,8 @@ image_t *VK_FindImage( const char *name, bool allowMipmap = true );
 bool VK_IsNoMipImage( const char *name );
 image_t *VK_CreateSolidImage( const char *name, byte r, byte g, byte b, byte a );
 void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bool mipmap = false );
+// A rectangle of the frame drawn so far into dst, mid-frame (tr_cmds.cpp).
+bool VK_CaptureScreenRegion( int x, int y, int w, int h, image_t *dst, const VkViewport &viewport, const VkRect2D &scissor );
 void VK_ShutdownImages( void );
 // hShader == 0 (RE_RegisterShader's failure return) or an out-of-range
 // index both fall back to vk.whiteImage rather than a null dereference -
