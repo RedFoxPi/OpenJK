@@ -202,6 +202,15 @@
       "notes": "Cloak refraction: a shadowtrooper cloaks when it spawns (customShader 2, vanilla's distortion marker) - its surfaces mark the stencil, then the centre of the screen is copied and drawn stretched where it's marked. notarget keeps it from attacking (which uncloaks it)."
     },
     {
+      "id": "sp_t3_rift_saber_glow",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 60, "cg_thirdPersonPitchOffset": 30, "r_DynamicGlow": 1},
+      "commands": ["helpusobi 1", "setviewpos 2261 6820 2900 270", "give all", "weapon 1", "waittime 5000"],
+      "notes": "Dynamic glow (r_DynamicGlow 1, off by default): the scene again with only glow stages, blurred and added - here the ignited saber's halo."
+    },
+    {
       "id": "mp_ctf1_spawn",
       "binary": "mp",
       "map": "ctf1",

@@ -6600,6 +6600,50 @@ code. It has no reference scene for the same reason. The level-start
 dissolve, from the loading screen, is over long before any reference
 screenshot.
 
+## Dynamic glow (`r_DynamicGlow`)
+
+rd-vanilla's dynamic glow, off by default as in vanilla (`r_DynamicGlow 1`
+turns it on; the other `r_DynamicGlow*` cvars are vanilla's with its
+defaults). After a scene with a world (`RB_DrawSurfs`) vanilla copies the
+view away, clears it to black and draws the scene again with only the
+stages marked `glow` in the shader scripts - lamps, screens, saber blades,
+some eyes - keeping the depth buffer, so walls still hide what's behind
+them. That picture is copied, then blurred in the view's bottom-left
+320x240 corner in 5 passes: four taps at the corners of a square that grows
+by `r_DynamicGlowDelta` (0.8) texels per pass, each weighted by
+`r_DynamicGlowIntensity` / 4 (so each pass also brightens by 1.13). Last
+the scene copy is drawn back and the blur stretched over it, added softly
+(`GL_ONE, GL_ONE_MINUS_SRC_COLOR`; `r_DynamicGlowSoft 0`: `GL_ONE, GL_ONE`).
+`r_DynamicGlow 2` shows the blur alone.
+
+rd-vulkan does the same steps:
+- The `glow` stage keyword is parsed. With `vk.glowPass` set,
+  `VK_RenderSceneView` runs again and every draw keeps only glow stages:
+  world batches, inline models, MD3s, effects and sprites (by their shader
+  stages), Ghoul2 surfaces. It skips the depth clear, the sky, surface
+  sprites, dynamic lights, shadows, flares, refraction and weather.
+- Ghoul2 surfaces with a glow stage are recorded while the scene's own pass
+  draws them and replayed in the glow pass. Setting the entities up again
+  would transform their bones a second time, which advances the core's
+  bone smoothing. The skinned vertices are still valid: each instance has
+  its own slot for the frame.
+- The copies are the mid-frame screen copy (`VK_CaptureScreenRegion`, bottom
+  row first like GL's), so vanilla's texture coordinates carry over. The
+  blur has its own small shader pair (`glowblur.vert/.frag`, vanilla's ARB
+  fragment program); the overlay is the poly pipeline without depth test.
+
+**Verified** against vanilla with `r_DynamicGlow 1` on three reference
+views (t3_rift's ignited saber, t2_rancor's start, yavin1's cockpit). Vanilla
+supports the glow here (llvmpipe has the ARB programs it needs). What the
+glow adds - glow-on picture minus glow-off picture - is the same in both:
+the saber's yellow halo, the halo round t2_rancor's ceiling lamp, the
+glowing strips of the cockpit, with the same shape and strength (mean added
+0.22/0.18/0.50 in vanilla, 0.25/0.10/0.60 here, out of 255). The gap
+between the two renderers is the same with the glow on as off (1.42 vs
+1.41 on t3_rift). No validation messages. New reference scene
+`sp_t3_rift_saber_glow`. With the glow off nothing changes: the other
+scenes are unchanged.
+
 ## Game divergence: what's left
 
 The same method as for the explosion (see "Explosion edge"): log every

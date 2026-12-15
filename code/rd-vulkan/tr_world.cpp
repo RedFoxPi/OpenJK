@@ -4032,9 +4032,39 @@ static void VK_RestoreFullViewport( VkCommandBuffer cmd )
 
 static void VK_RenderSceneView( const refdef_t *fd );
 
+// The scene's rectangle in pixels, top-down, clamped to the framebuffer, and
+// its (Y-flipped) viewport.
+static void VK_SceneRect( const refdef_t *fd, VkViewport &viewport, VkRect2D &scissor )
+{
+	viewport = { (float)fd->x, (float)( fd->y + fd->height ), (float)fd->width, -(float)fd->height, 0.0f, 1.0f };
+	const int scissorX0 = std::max( fd->x, 0 ), scissorY0 = std::max( fd->y, 0 );
+	const int scissorX1 = std::min( fd->x + fd->width, (int)vk.swapchainExtent.width );
+	const int scissorY1 = std::min( fd->y + fd->height, (int)vk.swapchainExtent.height );
+	scissor = { { scissorX0, scissorY0 },
+		{ (uint32_t)std::max( scissorX1 - scissorX0, 0 ), (uint32_t)std::max( scissorY1 - scissorY0, 0 ) } };
+}
+
 void RE_RenderScene( const refdef_t *fd )
 {
+	// Dynamic glow (r_DynamicGlow): like vanilla, for scenes with a world.
+	const bool glow = r_DynamicGlow->integer && vk.frameActive && s_worldLoaded && !( fd->rdflags & RDF_NOWORLDMODEL );
+	vk.glowRecord = glow;
 	VK_RenderSceneView( fd );
+	vk.glowRecord = false;
+	if ( glow )
+	{
+		VkViewport viewport;
+		VkRect2D view;
+		VK_SceneRect( fd, viewport, view );
+		if ( VK_DynamicGlowBegin( view, viewport ) )
+		{
+			vk.glowPass = true;
+			VK_RenderSceneView( fd );
+			vk.glowPass = false;
+			VK_DynamicGlowEnd( view, viewport );
+		}
+		VK_RestoreFullViewport( vk.activeCommandBuffer );
+	}
 	// As vanilla (r_firstSceneEntity etc.): a scene uses what was added since
 	// the previous one, so the portal scene's own entities - added for it
 	// alone - don't reach the real scene.
@@ -4076,15 +4106,12 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	// (core since Vulkan 1.1, which this renderer already requires) flips Y
 	// back without touching the projection matrix, so VK_BuildProjectionMatrix
 	// above can otherwise mirror rd-vanilla's formulas directly.
-	VkViewport viewport = { (float)fd->x, (float)( fd->y + fd->height ), (float)fd->width, -(float)fd->height, 0.0f, 1.0f };
 	// Clamped to the framebuffer: a UI model's view rectangle can reach past
 	// the screen edge, and a clear rectangle (below) must lie inside the
 	// render area.
-	const int scissorX0 = std::max( fd->x, 0 ), scissorY0 = std::max( fd->y, 0 );
-	const int scissorX1 = std::min( fd->x + fd->width, (int)vk.swapchainExtent.width );
-	const int scissorY1 = std::min( fd->y + fd->height, (int)vk.swapchainExtent.height );
-	VkRect2D scissor = { { scissorX0, scissorY0 },
-		{ (uint32_t)std::max( scissorX1 - scissorX0, 0 ), (uint32_t)std::max( scissorY1 - scissorY0, 0 ) } };
+	VkViewport viewport;
+	VkRect2D scissor;
+	VK_SceneRect( fd, viewport, scissor );
 	vkCmdSetViewport( cmd, 0, 1, &viewport );
 	vkCmdSetScissor( cmd, 0, 1, &scissor );
 	VK_SetSceneViewport( viewport );
@@ -4099,7 +4126,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	depthClear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | ( vk.depthHasStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0 );
 	depthClear.clearValue.depthStencil = { 1.0f, 0 };
 	VkClearRect depthRect = { scissor, 0, 1 };
-	if ( scissor.extent.width && scissor.extent.height )
+	if ( scissor.extent.width && scissor.extent.height && !vk.glowPass )
 	{
 		vkCmdClearAttachments( cmd, 1, &depthClear, 1, &depthRect );
 	}
@@ -4121,7 +4148,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	// exists. Uses a translation-stripped view matrix (origin forced to 0,
 	// same rotation) so the box is always camera-centered regardless of
 	// player position, i.e. reads as infinitely distant.
-	if ( s_skyLoaded && !( s_skyboxPortal && !( fd->rdflags & RDF_SKYBOXPORTAL ) ) )
+	if ( s_skyLoaded && !( s_skyboxPortal && !( fd->rdflags & RDF_SKYBOXPORTAL ) ) && !vk.glowPass )
 	{
 		refdef_t skyFd = *fd;
 		VectorClear( skyFd.vieworg );
@@ -4323,6 +4350,10 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		if ( batch.forceSight && !( fd->rdflags & RDF_ForceSightOn ) )
 		{
 			return;
+		}
+		if ( vk.glowPass && !( batch.stage && batch.stage->glow ) )
+		{
+			return;	// the glow pass draws `glow` stages only
 		}
 		// s_worldSurfaces is sorted by blend mode (RE_LoadWorldMap), so this
 		// switches at most a handful of times per frame in practice, not
@@ -4726,10 +4757,16 @@ static void VK_RenderSceneView( const refdef_t *fd )
 				vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
 				deformBufferBound = false;
 			}
-			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
+			if ( !vk.glowPass )
+			{
+				VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
+			}
 			boundSet = VK_NULL_HANDLE;
 			drawBrushEntities( false );
-			drawDlights();
+			if ( !vk.glowPass )
+			{
+				drawDlights();
+			}
 			spritesDrawn = true;
 		}
 		if ( batch.bmodel )
@@ -4753,10 +4790,16 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
 			deformBufferBound = false;
 		}
-		VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
+		if ( !vk.glowPass )
+		{
+			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
+		}
 		boundSet = VK_NULL_HANDLE;
 		drawBrushEntities( false );
-		drawDlights();
+		if ( !vk.glowPass )
+		{
+			drawDlights();
+		}
 	}
 	drawBrushEntities( true );
 	flushPending();
@@ -4772,6 +4815,13 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	// model matrix on top of it, see VK_DrawGhoul2Entities). fd->time drives
 	// each entity's live animation frame (VK_GetGhoul2PoseFrame).
 	VK_DrawGhoul2Entities( mvp, fd );
+	if ( vk.glowPass )
+	{
+		// The glow pass (VK_DrawDynamicGlow): models and effects with glow
+		// stages; no shadows, flares, refraction or weather.
+		VK_DrawScenePolys( mvp, fd );
+		return;
+	}
 	VK_DrawStencilShadows( mvp );
 
 	// Runtime polys (RE_AddPolyToScene) and sprite/oriented-quad entities -

@@ -60,6 +60,8 @@ extern cvar_t *r_lodbias;
 extern cvar_t *r_ghoul2AnimDebug;
 extern cvar_t *r_mapOverBrightBits;
 extern cvar_t *r_dynamiclight;
+extern cvar_t *r_DynamicGlow, *r_DynamicGlowPasses, *r_DynamicGlowDelta, *r_DynamicGlowIntensity,
+	*r_DynamicGlowSoft, *r_DynamicGlowWidth, *r_DynamicGlowHeight;
 
 #define MAX_VK_IMAGES 4096
 // vk.worldDescriptorPool/vk.ghoul2DescriptorPool's maxSets - deliberately a
@@ -324,6 +326,11 @@ typedef struct
 	VkRenderPass renderPass = VK_NULL_HANDLE;
 	VkRenderPass renderPassResume = VK_NULL_HANDLE;	// after a mid-frame screen copy
 	bool depthHasStencil = false;	// the depth format has a stencil part (stencil shadows)
+	// The dynamic glow pass (r_DynamicGlow, VK_DrawDynamicGlow): the scene is
+	// drawn again with only `glow` stages, over black.
+	bool glowPass = false;
+	// The scene's own pass records what the glow pass will draw again.
+	bool glowRecord = false;
 
 	// 2D (UI/font) draw path - the only path that actually draws anything yet
 	VkDescriptorSetLayout uiDescriptorSetLayout = VK_NULL_HANDLE;
@@ -884,6 +891,8 @@ struct vkShaderStage_t
 	// Stage can't be drawn here (videoMap, surfaceSprites, tcGen vector/
 	// lightmap on an image, alphaGen lightingSpecular/dot, ...) - skipped.
 	bool unsupported = false;
+	// `glow`: drawn again in the dynamic glow pass (r_DynamicGlow).
+	bool glow = false;
 };
 // One shader-level `deformVertexes` (rd-vanilla's deformStage_t), applied
 // in script order to the geometry every stage then draws - see
@@ -916,6 +925,7 @@ void VK_ApplyVertexDeforms( const std::vector<vkDeform_t> &deforms, WorldVertex 
 // Every stage of a shader's script definition, or nullptr if the shader has
 // no script (an implicit default shader).
 const std::vector<vkShaderStage_t> *VK_GetShaderStages( const char *name );
+bool VK_ShaderHasGlow( const char *name );
 // Evaluates a shader wave (rd-vanilla's EvalWaveForm, tr_shade_calc.cpp).
 float VK_EvalStageWave( const vkStageWave_t &wave, float timeSeconds );
 // A 2D (UI) pipeline for a shader stage's blend factors (tr_init.cpp).
@@ -937,6 +947,14 @@ extern float vk_distortionAlpha, vk_distortionStretch;
 extern qboolean vk_distortionPrePost, vk_distortionNegate;
 VkPipeline VK_GetShadowFinishPipeline( void );
 VkPipeline VK_GetDissolvePipeline( bool imagePass );
+VkPipeline VK_GetGlowPipeline( int mode );
+VkPipelineLayout VK_GetGlowBlurLayout( void );
+// The dynamic glow around a scene's glow pass (tr_model.cpp): Begin copies
+// the drawn scene and clears the view to black, End copies the glow, blurs
+// it and draws the scene back with the blur added. view: the scene's
+// rectangle in pixels, top-down.
+bool VK_DynamicGlowBegin( const VkRect2D &view, const VkViewport &viewport );
+void VK_DynamicGlowEnd( const VkRect2D &view, const VkViewport &viewport );
 // The last frame drawn (tr_cmds.cpp's device-local copy) blitted into dst,
 // which must be the swapchain's size. False before any frame, or if the
 // swapchain format can't be blitted from.

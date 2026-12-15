@@ -508,6 +508,10 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 		{
 			stage.depthWrite = true;
 		}
+		else if ( !Q_stricmp( tok, "glow" ) )
+		{
+			stage.glow = true;
+		}
 		else if ( !Q_stricmp( tok, "blendFunc" ) )
 		{
 			const char *a = COM_ParseExt( p, qfalse );
@@ -831,6 +835,24 @@ const std::vector<vkShaderStage_t> *VK_GetShaderStages( const char *name )
 
 	auto it = s_shaderStages.find( VK_LowerShaderKey( name ) );
 	return it == s_shaderStages.end() ? nullptr : &it->second;
+}
+
+// Whether any of the shader's stages is a `glow` stage (rd-vanilla's
+// shader->hasGlow) - for surfaces drawn in one pass.
+bool VK_ShaderHasGlow( const char *name )
+{
+	const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( name );
+	if ( stages )
+	{
+		for ( const vkShaderStage_t &st : *stages )
+		{
+			if ( st.glow )
+			{
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 // rd-vanilla's EvalWaveForm (tr_shade_calc.cpp): base + table(phase +

@@ -139,7 +139,7 @@ failure in a single scene can still be a capture flake (a view that
 hadn't fully settled once). Re-run `check` before investigating; a real
 regression fails again, in the same place.
 
-**Scenes for newer rd-vulkan features** (23 SP scenes now): a sky portal
+**Scenes for newer rd-vulkan features** (24 SP scenes now): a sky portal
 (`sp_yavin1b_portal`), the force push refraction (`sp_t3_rift_push`),
 stencil shadows (`sp_t2_rancor_shadows`), the character menu's 3D model
 (`sp_charmenu`), save and load in one run (`sp_t3_rift_saveload`), three
@@ -158,6 +158,9 @@ The other new scenes stayed identical.
 Later: the cloak refraction (`sp_hoth2_cloak`, a cloaked shadowtrooper).
 With the refraction fill switched off it failed, narrowly (frac16
 0.0021/0.0020, blob 15/12): refracted snow looks much like snow.
+The dynamic glow (`sp_t3_rift_saber_glow`, the saber scene with
+`r_DynamicGlow 1`): the glow-off picture of the same view fails it (frac16
+0.0087/0.0020, blob 261/12).
 
 **Scenes don't inherit each other's settings.** The engine saves archived
 cvars (`seta`) to `openjk*.cfg` in the homepath, which all scenes of a run

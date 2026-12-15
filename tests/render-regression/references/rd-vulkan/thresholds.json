@@ -220,6 +220,19 @@
       "mean": 0.0
     }
   },
+  "sp_t3_rift_saber_glow": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
   "sp_t3_rift_saveload": {
     "downsample": 4,
     "limits": {

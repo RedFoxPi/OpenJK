@@ -103,6 +103,8 @@ struct GhoulSurfaceDraw
 	std::vector<ModelStagePass> stagePasses;
 	// Casts a stencil shadow: vanilla's shader->sort == SS_OPAQUE.
 	bool shadowCaster = false;
+	// Its single pass is a `glow` stage (the dynamic glow pass draws it).
+	bool glow = false;
 };
 
 // One vertex's CPU-side skinning inputs, parallel (same index) to the
@@ -470,6 +472,8 @@ static bool s_distortionStencilled = false;
 static image_t *s_distortionImage = nullptr;
 // The screen dissolve's copy of the old screen (RE_InitDissolve).
 static image_t *s_dissolveImage = nullptr;
+// The dynamic glow's copies: the scene, its glow pass, the blur.
+static image_t *s_glowSceneImage = nullptr, *s_glowImage = nullptr, *s_glowBlurImage = nullptr;
 
 // See VK_GetCustomShaderDraw.
 struct CustomShaderDraw
@@ -805,6 +809,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 			m.draw.entityColor = VK_ShaderUsesEntityColor( shaderName->c_str() );
 			m.draw.stagePasses = std::move( stagePasses );
 			m.draw.shadowCaster = VK_GetShaderBlendMode( shaderName->c_str() ) == BLEND_OPAQUE;
+			m.draw.glow = VK_ShaderHasGlow( shaderName->c_str() );
 		}
 		return m;
 	};
@@ -1423,6 +1428,7 @@ void VK_ShutdownGhoul2Models( bool restarting )
 	s_screenImage = nullptr;	// in vk.images, freed with them
 	s_distortionImage = nullptr;
 	s_dissolveImage = nullptr;	// a running dissolve stops drawing
+	s_glowSceneImage = s_glowImage = s_glowBlurImage = nullptr;
 	s_customShaderDraws.clear();
 	for ( VulkanGhoul2Model &model : s_ghoul2Models )
 	{
@@ -1559,7 +1565,7 @@ static bool VK_DrawPolyStages( VkCommandBuffer cmd, const image_t *img, uint32_t
 	for ( const vkShaderStage_t &st : *stages )
 	{
 		if ( st.unsupported || st.ss.type != SURFSPRITE_TYPE_NONE || st.mapType == STAGEMAP_VIDEO ||
-			st.mapType == STAGEMAP_LIGHTMAP )
+			st.mapType == STAGEMAP_LIGHTMAP || ( vk.glowPass && !st.glow ) )
 		{
 			continue;
 		}
@@ -1690,6 +1696,10 @@ static void VK_DrawPolyRange( VkCommandBuffer cmd, image_t *img, uint32_t firstV
 	if ( !forcedPipeline && VK_DrawPolyStages( cmd, img, firstVertex, vertexCount, shaderTime ) )
 	{
 		return;
+	}
+	if ( vk.glowPass )
+	{
+		return;	// no script, so no `glow` stage
 	}
 	VkPipeline pipeline = forcedPipeline;
 	if ( !pipeline )
@@ -3102,6 +3112,10 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 	static const vkShaderStage_t s_identityStage;
 	for ( const ModelStagePass &pass : passes )
 	{
+		if ( vk.glowPass && !( pass.stage && pass.stage->glow ) )
+		{
+			continue;	// the glow pass draws `glow` stages only
+		}
 		vkWorldPushConstants_t p = push;
 		const vkShaderStage_t &st = pass.stage ? *pass.stage : s_identityStage;
 		// Texture matrix and flags exactly as for world passes (see
@@ -3531,6 +3545,10 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 				shaderSeconds );
 			continue;
 		}
+		if ( vk.glowPass && !surface.glow )
+		{
+			continue;
+		}
 		VK_SetModelSurfaceState( cmd, staticPush, staticLight, surface );
 		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
 			0, 1, &surface.descriptorSet, 0, nullptr );
@@ -3824,6 +3842,147 @@ void VK_DrawDistortionFill( const refdef_t *fd, const VkViewport &viewport, cons
 	vk.lastBoundPipeline = VK_NULL_HANDLE;
 }
 
+// ---- Dynamic glow ----------------------------------------------------------
+// rd-vanilla's r_DynamicGlow (RB_DrawSurfs, tr_backend.cpp): after a scene
+// with a world, the scene is copied away, the view cleared to black and the
+// scene drawn again with only its `glow` stages (keeping the depth buffer,
+// so walls still hide glows behind them). That is copied, then blurred at
+// r_DynamicGlowWidth x Height (320x240) in r_DynamicGlowPasses passes in the
+// view's bottom-left corner, each of four taps at the corners of a square
+// that grows by r_DynamicGlowDelta texels per pass, weighted by
+// r_DynamicGlowIntensity / 4 (so each pass also brightens by the
+// intensity), and copied back. Last the scene copy is drawn back and the
+// blur added over it, softly (GL_ONE, GL_ONE_MINUS_SRC_COLOR) with
+// r_DynamicGlowSoft, else plainly; r_DynamicGlow 2 shows the blur alone.
+// The copies are vanilla's GL convention (bottom row first,
+// VK_CaptureScreenRegion), so the texture coordinates are vanilla's.
+static image_t *VK_GlowImage( image_t *&img, int w, int h, const char *name )
+{
+	if ( !img || img->width != w || img->height != h )
+	{
+		// In vk.images (freed with them); a new size gets a new image.
+		std::vector<byte> black( (size_t)w * h * 4, 0 );
+		img = new image_t();
+		img->name = name;
+		VK_UploadImage( img, black.data(), w, h, false, true );
+		vk.images.push_back( img );
+	}
+	return img;
+}
+
+// A quad over the whole viewport in the poly vertex format: top-left takes
+// texture (0,1), as the copies' bottom row comes first.
+static void VK_GlowQuad( VkCommandBuffer cmd )
+{
+	static const float corners[6][4] = {
+		{ -1, -1, 0, 1 }, { 1, -1, 1, 1 }, { 1, 1, 1, 0 },
+		{ -1, -1, 0, 1 }, { 1, 1, 1, 0 }, { -1, 1, 0, 0 } };
+	PolyVertex v[6];
+	for ( int i = 0; i < 6; i++ )
+	{
+		v[i] = {};
+		v[i].pos[0] = corners[i][0];
+		v[i].pos[1] = corners[i][1];
+		v[i].uv[0] = corners[i][2];
+		v[i].uv[1] = corners[i][3];
+		v[i].color[0] = v[i].color[1] = v[i].color[2] = v[i].color[3] = 1.0f;
+	}
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceSize offset = 0;
+	byte *dst = VK_AllocGoreStream( sizeof( v ), &buffer, &offset );
+	memcpy( dst, v, sizeof( v ) );
+	vkCmdBindVertexBuffers( cmd, 0, 1, &buffer, &offset );
+	vkCmdDraw( cmd, 6, 1, 0, 0 );
+}
+
+static void VK_GlowSetViewport( VkCommandBuffer cmd, const VkRect2D &rect )
+{
+	const VkViewport viewport = { (float)rect.offset.x, (float)rect.offset.y, (float)rect.extent.width, (float)rect.extent.height, 0.0f, 1.0f };
+	vkCmdSetViewport( cmd, 0, 1, &viewport );
+	vkCmdSetScissor( cmd, 0, 1, &rect );
+}
+
+static void VK_GlowClear( VkCommandBuffer cmd, const VkRect2D &rect )
+{
+	VkClearAttachment clear = {};
+	clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	clear.colorAttachment = 0;
+	clear.clearValue.color = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+	const VkClearRect clearRect = { rect, 0, 1 };
+	vkCmdClearAttachments( cmd, 1, &clear, 1, &clearRect );
+}
+
+bool VK_DynamicGlowBegin( const VkRect2D &view, const VkViewport &viewport )
+{
+	if ( !vk.frameActive || !view.extent.width || !view.extent.height )
+	{
+		return false;
+	}
+	VK_GlowImage( s_glowSceneImage, (int)view.extent.width, (int)view.extent.height, "*glowScene" );
+	if ( !VK_CaptureScreenRegion( view.offset.x, view.offset.y, (int)view.extent.width, (int)view.extent.height,
+		s_glowSceneImage, viewport, view ) )
+	{
+		return false;
+	}
+	VK_GlowClear( vk.activeCommandBuffer, view );
+	return true;
+}
+
+void VK_DynamicGlowEnd( const VkRect2D &view, const VkViewport &viewport )
+{
+	VK_GlowImage( s_glowImage, (int)view.extent.width, (int)view.extent.height, "*glow" );
+	VK_CaptureScreenRegion( view.offset.x, view.offset.y, (int)view.extent.width, (int)view.extent.height,
+		s_glowImage, viewport, view );
+
+	// The blur, in the view's bottom-left corner.
+	const int gw = std::max( 1, std::min( r_DynamicGlowWidth->integer, (int)view.extent.width ) );
+	const int gh = std::max( 1, std::min( r_DynamicGlowHeight->integer, (int)view.extent.height ) );
+	VK_GlowImage( s_glowBlurImage, gw, gh, "*glowBlur" );
+	const VkRect2D blurRect = { { view.offset.x, view.offset.y + (int)view.extent.height - gh }, { (uint32_t)gw, (uint32_t)gh } };
+	const VkViewport blurViewport = { (float)blurRect.offset.x, (float)blurRect.offset.y, (float)gw, (float)gh, 0.0f, 1.0f };
+	VkCommandBuffer cmd = vk.activeCommandBuffer;
+	VK_GlowSetViewport( cmd, blurRect );
+	const float intensity = r_DynamicGlowIntensity->value * 0.25f;
+	float texel = 0.1f;
+	const int passes = r_DynamicGlowPasses->integer;
+	for ( int i = 0; i < passes; i++ )
+	{
+		// The first pass reads the full-size glow, the others the blur.
+		const image_t *src = i == 0 ? s_glowImage : s_glowBlurImage;
+		const float du = texel / src->width, dv = texel / src->height;
+		const float push[12] = { -du, -dv, -du, dv, du, -dv, du, dv, intensity, intensity, intensity, 1.0f };
+		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetGlowPipeline( 3 ) );
+		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetGlowBlurLayout(), 0, 1, &src->descriptorSet, 0, nullptr );
+		vkCmdPushConstants( cmd, VK_GetGlowBlurLayout(), VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof( push ), push );
+		VK_GlowQuad( cmd );
+		VK_CaptureScreenRegion( blurRect.offset.x, blurRect.offset.y, gw, gh, s_glowBlurImage, blurViewport, blurRect );
+		cmd = vk.activeCommandBuffer;
+		texel += r_DynamicGlowDelta->value;
+	}
+	if ( passes <= 0 )
+	{
+		VK_CaptureScreenRegion( blurRect.offset.x, blurRect.offset.y, gw, gh, s_glowBlurImage, blurViewport, blurRect );
+	}
+
+	// The scene back, and the blur over it.
+	VK_GlowSetViewport( cmd, view );
+	VK_GlowClear( cmd, view );
+	static const float identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	vkPolyPushConstants_t polyPush;
+	VK_PolyPushIdentity( polyPush, identity );
+	vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( polyPush ), &polyPush );
+	if ( r_DynamicGlow->integer != 2 )
+	{
+		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetGlowPipeline( 0 ) );
+		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineLayout, 0, 1, &s_glowSceneImage->descriptorSet, 0, nullptr );
+		VK_GlowQuad( cmd );
+	}
+	vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetGlowPipeline( r_DynamicGlowSoft->integer ? 1 : 2 ) );
+	vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineLayout, 0, 1, &s_glowBlurImage->descriptorSet, 0, nullptr );
+	VK_GlowQuad( cmd );
+	vk.lastBoundPipeline = VK_NULL_HANDLE;
+}
+
 // ---- Screen dissolve -------------------------------------------------------
 // rd-vanilla's RE_InitDissolve / RE_ProcessDissolve (tr_draw.cpp): when a
 // level has loaded, an in-game cinematic ends or a script sends
@@ -4040,12 +4199,82 @@ qboolean RE_ProcessDissolve( void )
 	return qfalse;
 }
 
+// The dynamic glow pass's Ghoul2 surfaces, recorded while the scene's own
+// pass draws them (vk.glowRecord) and drawn again in the glow pass with only
+// their `glow` stages. Replayed rather than set up again: transforming the
+// bones a second time would advance the core's bone smoothing. The skinned
+// vertices stay valid - each instance has its own slot for the frame.
+struct GlowGhoulDraw
+{
+	VkBuffer vertexBuffer;
+	VkDeviceSize vertexOffset;
+	VkBuffer indexBuffer;
+	vkWorldPushConstants_t push;
+	ModelLight light;
+	int renderfx;
+	float shaderSeconds;
+	const std::vector<ModelStagePass> *passes;	// null: the surface's single pass
+	const GhoulSurfaceDraw *surface;
+};
+static std::vector<GlowGhoulDraw> s_glowGhoulDraws;
+
+static bool VK_PassesGlow( const std::vector<ModelStagePass> &passes )
+{
+	for ( const ModelStagePass &pass : passes )
+	{
+		if ( pass.stage && pass.stage->glow )
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static void VK_DrawGlowGhoulDraws( VkCommandBuffer cmd )
+{
+	VkBuffer boundVb = VK_NULL_HANDLE, boundIb = VK_NULL_HANDLE;
+	VkDeviceSize boundOffset = 0;
+	for ( const GlowGhoulDraw &d : s_glowGhoulDraws )
+	{
+		VK_ApplyEntityDepthRange( cmd, d.renderfx );
+		if ( d.vertexBuffer != boundVb || d.vertexOffset != boundOffset )
+		{
+			vkCmdBindVertexBuffers( cmd, 0, 1, &d.vertexBuffer, &d.vertexOffset );
+			boundVb = d.vertexBuffer;
+			boundOffset = d.vertexOffset;
+		}
+		if ( d.indexBuffer != boundIb )
+		{
+			vkCmdBindIndexBuffer( cmd, d.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
+			boundIb = d.indexBuffer;
+		}
+		vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+			0, sizeof( d.push ), &d.push );
+		if ( d.passes )
+		{
+			VK_DrawModelStagePasses( cmd, d.push, d.light, *d.passes, d.surface->indexCount, d.surface->firstIndex,
+				d.shaderSeconds );
+			continue;
+		}
+		vkWorldPushConstants_t push = d.push;
+		VK_SetModelSurfaceState( cmd, push, d.light, *d.surface );
+		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
+			0, 1, &d.surface->descriptorSet, 0, nullptr );
+		vkCmdDrawIndexed( cmd, d.surface->indexCount, 1, d.surface->firstIndex, 0, 0 );
+	}
+	VK_ApplyEntityDepthRange( cmd, 0 );
+}
+
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 {
 	// rd-vanilla animates at G2API_GetTime too (RB_SurfaceGhoul's
 	// currentTime), not at the refdef's own time.
 	const int currentTime = G2API_GetTime( fd->time );
 	s_distortionEntities.clear();
+	if ( !vk.glowPass )
+	{
+		s_glowGhoulDraws.clear();
+	}
 	if ( s_sceneEntities.empty() || !vk.frameActive )
 	{
 		return;
@@ -4111,6 +4340,10 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				drawnStaticModelCount++;
 			}
 			continue;
+		}
+		if ( vk.glowPass )
+		{
+			continue;	// replayed below (VK_DrawGlowGhoulDraws)
 		}
 		rtModelCount++;
 
@@ -4296,6 +4529,16 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				{
 					continue;
 				}
+				if ( vk.glowRecord )
+				{
+					const std::vector<ModelStagePass> *passes = custom ? &custom->passes
+						: !surface.stagePasses.empty() ? &surface.stagePasses : nullptr;
+					if ( passes ? VK_PassesGlow( *passes ) : surface.glow )
+					{
+						s_glowGhoulDraws.push_back( { skinSlot.buffer, skinSlot.offset, drawLod.indexBuffer, entityPush,
+							entityLight, ent.renderfx, shaderSeconds, passes, &surface } );
+					}
+				}
 				if ( custom )
 				{
 					VK_DrawModelStagePasses( cmd, entityPush, entityLight, custom->passes, surface.indexCount, surface.firstIndex,
@@ -4328,6 +4571,11 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 	}
 
 	VK_ApplyEntityDepthRange( cmd, 0 );
+	if ( vk.glowPass )
+	{
+		VK_DrawGlowGhoulDraws( cmd );
+		return;
+	}
 	if ( s_debugEntityLogsRemaining > 0 )
 	{
 		s_debugEntityLogsRemaining--;

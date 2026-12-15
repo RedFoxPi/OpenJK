@@ -39,6 +39,13 @@ cvar_t *r_lodbias = nullptr;
 cvar_t *r_ghoul2AnimDebug = nullptr;
 cvar_t *r_mapOverBrightBits = nullptr;
 cvar_t *r_dynamiclight = nullptr;
+cvar_t *r_DynamicGlow = nullptr;
+cvar_t *r_DynamicGlowPasses = nullptr;
+cvar_t *r_DynamicGlowDelta = nullptr;
+cvar_t *r_DynamicGlowIntensity = nullptr;
+cvar_t *r_DynamicGlowSoft = nullptr;
+cvar_t *r_DynamicGlowWidth = nullptr;
+cvar_t *r_DynamicGlowHeight = nullptr;
 
 extern void R_InitFonts( void );
 extern void R_ShutdownFonts( void );
@@ -1471,6 +1478,8 @@ static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkB
 // Embedded SPIR-V for runtime polys (RE_AddPolyToScene) - see
 // shaders/poly.vert/poly.frag and VulkanGlobals_t::polyPipeline's comment.
 #include "poly_vert_spv.h"
+#include "glowblur_vert_spv.h"
+#include "glowblur_frag_spv.h"
 #include "poly_frag_spv.h"
 
 // Poly pipelines (runtime polys, sprites and other generated entity
@@ -1480,16 +1489,18 @@ static VkShaderModule s_polyVertModule = VK_NULL_HANDLE, s_polyFragModule = VK_N
 static std::unordered_map<uint32_t, VkPipeline> s_polyStagePipelines;
 
 static VkPipeline VK_BuildPolyPipeline( const VkPipelineColorBlendAttachmentState &blendAttachment,
-	const VkPipelineDepthStencilStateCreateInfo *depthStencilOverride = nullptr )
+	const VkPipelineDepthStencilStateCreateInfo *depthStencilOverride = nullptr,
+	VkShaderModule vertModule = VK_NULL_HANDLE, VkShaderModule fragModule = VK_NULL_HANDLE,
+	VkPipelineLayout layout = VK_NULL_HANDLE )
 {
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	stages[0].module = s_polyVertModule;
+	stages[0].module = vertModule ? vertModule : s_polyVertModule;
 	stages[0].pName = "main";
 	stages[1] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-	stages[1].module = s_polyFragModule;
+	stages[1].module = fragModule ? fragModule : s_polyFragModule;
 	stages[1].pName = "main";
 
 	VkVertexInputBindingDescription binding = { 0, sizeof( PolyVertex ), VK_VERTEX_INPUT_RATE_VERTEX };
@@ -1551,7 +1562,7 @@ static VkPipeline VK_BuildPolyPipeline( const VkPipelineColorBlendAttachmentStat
 	info.pDepthStencilState = depthStencilOverride ? depthStencilOverride : &depthStencil;
 	info.pColorBlendState = &colorBlend;
 	info.pDynamicState = &dynState;
-	info.layout = vk.polyPipelineLayout;
+	info.layout = layout ? layout : vk.polyPipelineLayout;
 	info.renderPass = vk.renderPass;
 	info.subpass = 0;
 
@@ -1638,6 +1649,71 @@ VkPipeline VK_GetDissolvePipeline( bool imagePass )
 	ds.depthWriteEnable = imagePass ? VK_FALSE : VK_TRUE;
 	ds.depthCompareOp = imagePass ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL;
 	VkPipeline pipeline = VK_BuildPolyPipeline( blendAttachment, &ds );
+	s_polyStagePipelines[key] = pipeline;
+	return pipeline;
+}
+
+// The dynamic glow (VK_DrawDynamicGlow, tr_model.cpp). The blur passes'
+// pipeline has its own shaders and layout (push constants for the
+// fragment stage), created on first use; the overlay is the poly pipeline:
+// mode 0 the scene copy, opaque; 1 the blur added softly (r_DynamicGlowSoft,
+// GL_ONE, GL_ONE_MINUS_SRC_COLOR); 2 added (GL_ONE, GL_ONE). No depth test.
+static VkShaderModule s_glowBlurVertModule = VK_NULL_HANDLE, s_glowBlurFragModule = VK_NULL_HANDLE;
+static VkPipelineLayout s_glowBlurLayout = VK_NULL_HANDLE;
+
+VkPipelineLayout VK_GetGlowBlurLayout( void )
+{
+	if ( !s_glowBlurLayout )
+	{
+		VkPushConstantRange pushRange = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof( float ) * 12 };
+		VkPipelineLayoutCreateInfo plInfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+		plInfo.setLayoutCount = 1;
+		plInfo.pSetLayouts = &vk.uiDescriptorSetLayout;
+		plInfo.pushConstantRangeCount = 1;
+		plInfo.pPushConstantRanges = &pushRange;
+		VK_Check( vkCreatePipelineLayout( vk.device, &plInfo, nullptr, &s_glowBlurLayout ), "vkCreatePipelineLayout (glow blur)" );
+	}
+	return s_glowBlurLayout;
+}
+
+VkPipeline VK_GetGlowPipeline( int mode )
+{
+	const uint32_t key = 0x40000020u | (uint32_t)mode;
+	auto it = s_polyStagePipelines.find( key );
+	if ( it != s_polyStagePipelines.end() )
+	{
+		return it->second;
+	}
+	VkPipelineColorBlendAttachmentState blendAttachment = {};
+	blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	if ( mode == 1 || mode == 2 )
+	{
+		blendAttachment.blendEnable = VK_TRUE;
+		blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+		blendAttachment.dstColorBlendFactor = mode == 1 ? VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR : VK_BLEND_FACTOR_ONE;
+		blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+		blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+		blendAttachment.dstAlphaBlendFactor = mode == 1 ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE;
+		blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+	}
+	VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+	ds.depthTestEnable = VK_FALSE;
+	VkPipeline pipeline;
+	if ( mode == 3 )
+	{
+		// The blur.
+		if ( !s_glowBlurVertModule )
+		{
+			s_glowBlurVertModule = VK_CreateShaderModule( glowblur_vert_spv, sizeof( glowblur_vert_spv ) );
+			s_glowBlurFragModule = VK_CreateShaderModule( glowblur_frag_spv, sizeof( glowblur_frag_spv ) );
+		}
+		pipeline = VK_BuildPolyPipeline( blendAttachment, &ds, s_glowBlurVertModule, s_glowBlurFragModule, VK_GetGlowBlurLayout() );
+	}
+	else
+	{
+		pipeline = VK_BuildPolyPipeline( blendAttachment, &ds );
+	}
 	s_polyStagePipelines[key] = pipeline;
 	return pipeline;
 }
@@ -1836,6 +1912,14 @@ void R_Init( void )
 	// rd-vanilla's switch for dynamic lights (RE_RenderScene drops the
 	// scene's dlights when it is 0).
 	r_dynamiclight = ri.Cvar_Get( "r_dynamiclight", "1", CVAR_ARCHIVE );
+	// Dynamic glow, rd-vanilla's cvars and defaults (off by default).
+	r_DynamicGlow = ri.Cvar_Get( "r_DynamicGlow", "0", CVAR_ARCHIVE_ND );
+	r_DynamicGlowPasses = ri.Cvar_Get( "r_DynamicGlowPasses", "5", CVAR_ARCHIVE_ND );
+	r_DynamicGlowDelta = ri.Cvar_Get( "r_DynamicGlowDelta", "0.8f", CVAR_ARCHIVE_ND );
+	r_DynamicGlowIntensity = ri.Cvar_Get( "r_DynamicGlowIntensity", "1.13f", CVAR_ARCHIVE_ND );
+	r_DynamicGlowSoft = ri.Cvar_Get( "r_DynamicGlowSoft", "1", CVAR_ARCHIVE_ND );
+	r_DynamicGlowWidth = ri.Cvar_Get( "r_DynamicGlowWidth", "320", CVAR_ARCHIVE_ND | CVAR_LATCH );
+	r_DynamicGlowHeight = ri.Cvar_Get( "r_DynamicGlowHeight", "240", CVAR_ARCHIVE_ND | CVAR_LATCH );
 
 	// The vanilla Ghoul2 core's cvars (vanilla names/defaults) and model
 	// registry.
@@ -1946,6 +2030,9 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	}
 	s_polyStagePipelines.clear();
 	if ( s_polyVertModule ) { vkDestroyShaderModule( vk.device, s_polyVertModule, nullptr ); s_polyVertModule = VK_NULL_HANDLE; }
+	if ( s_glowBlurVertModule ) { vkDestroyShaderModule( vk.device, s_glowBlurVertModule, nullptr ); s_glowBlurVertModule = VK_NULL_HANDLE; }
+	if ( s_glowBlurFragModule ) { vkDestroyShaderModule( vk.device, s_glowBlurFragModule, nullptr ); s_glowBlurFragModule = VK_NULL_HANDLE; }
+	if ( s_glowBlurLayout ) { vkDestroyPipelineLayout( vk.device, s_glowBlurLayout, nullptr ); s_glowBlurLayout = VK_NULL_HANDLE; }
 	if ( s_polyFragModule ) { vkDestroyShaderModule( vk.device, s_polyFragModule, nullptr ); s_polyFragModule = VK_NULL_HANDLE; }
 	if ( vk.polyPipelineLayout ) vkDestroyPipelineLayout( vk.device, vk.polyPipelineLayout, nullptr );
 	VK_DestroyStreamBuffers( vk.polyStream );
