@@ -2129,9 +2129,9 @@ void RE_BeginRegistration( glconfig_t *config )
 // aborts map loading entirely before RE_RenderScene ever gets a chance to
 // draw the world. So a .md3 that fails to actually load (VK_LoadMD3Model
 // returns 0 - bad ident/version, unreadable file, no drawable surfaces)
-// still falls through to the same fake non-zero handle every other model
-// kind gets, rather than propagating that failure - "never renders" is an
-// acceptable outcome here, aborting map load over it is not.
+// still gets a fake non-zero handle, rather than propagating that failure -
+// "never renders" is an acceptable outcome here, aborting map load over it
+// is not. A file that doesn't exist at all is 0, as in vanilla (below).
 //
 // Real .md3 loading (VK_LoadMD3Model, tr_model.cpp) was added after this
 // always-fake-handle stub turned out to be hiding an actual, confirmed
@@ -2140,9 +2140,7 @@ void RE_BeginRegistration( glconfig_t *config )
 // (models/map_objects/cinematics/raven_cockpit.md3) is exactly this kind of
 // entity, and with every non-Ghoul2 RT_MODEL entity unconditionally skipped
 // at draw time (see VK_DrawGhoul2Entities, tr_model.cpp), it silently never
-// rendered at all - see README.md. Other non-Ghoul2 model kinds this engine
-// doesn't otherwise use for anything real (no other extension shows up in
-// practice) still get the harmless fake handle unchanged.
+// rendered at all - see README.md.
 qhandle_t RE_RegisterModel( const char *name ) {
 	// Inline BSP models, like rd-vanilla's R_LoadSubmodels "*N" model_t's.
 	// A name that looks inline but isn't one of the map's (e.g. misc_bsp's
@@ -2153,13 +2151,9 @@ qhandle_t RE_RegisterModel( const char *name ) {
 		const int index = VK_BrushModelIndex( name );
 		return index > 0 ? VK_BRUSH_MODEL_HANDLE_BASE + index : 0;
 	}
-	if ( name && COM_CompareExtension( name, ".md3" ) )
+	if ( !name || !name[0] )
 	{
-		int idx = VK_LoadMD3Model( name );
-		if ( idx > 0 )
-		{
-			return VK_STATIC_MODEL_HANDLE_BASE + idx;
-		}
+		return 0;
 	}
 	// Ghoul2 meshes and skeletons belong to the vanilla Ghoul2 core's own
 	// registry (rd-vanilla's tr_model.cpp, g2core/): the handle is a real
@@ -2169,7 +2163,37 @@ qhandle_t RE_RegisterModel( const char *name ) {
 	{
 		return G2Core_RE_RegisterModel( name );
 	}
-	return 1;
+	// Anything else is drawn here if it's an MD3 - vanilla goes by the
+	// file's header, not its extension. A model file that doesn't exist, or
+	// isn't a kind vanilla loads, is 0 as in vanilla, and cgame relies on
+	// that: it registers a non-Ghoul2 character's "lower.mdr" first and
+	// only falls back to "lower.md3" when that fails
+	// (CG_RegisterClientModelname) - the training remote,
+	// models/players/remote_sp. A fake non-zero handle here left the remote
+	// with no model at all: invisible.
+	if ( ri.FS_ReadFile( name, nullptr ) <= 0 )
+	{
+		return 0;
+	}
+	if ( !COM_CompareExtension( name, ".md3" ) )
+	{
+		void *buffer = nullptr;
+		const long len = ri.FS_ReadFile( name, &buffer );
+		const bool isMD3 = buffer && len >= 4 && *(const int *)buffer == MD3_IDENT;
+		if ( buffer )
+		{
+			ri.FS_FreeFile( buffer );
+		}
+		if ( !isMD3 )
+		{
+			return 0;
+		}
+	}
+	// An MD3 that exists but this renderer can't draw (no surface with a
+	// usable shader) still gets the fake handle: vanilla would load it, and
+	// cgame treats some failed registrations as fatal (see above).
+	const int idx = VK_LoadMD3Model( name );
+	return idx > 0 ? VK_STATIC_MODEL_HANDLE_BASE + idx : 1;
 }
 // Real implementation (tr_model.cpp: VK_RegisterSkin) - Ghoul2 humanoid
 // models need it to resolve any texture at all, see VulkanSkin's comment in

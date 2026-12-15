@@ -6644,6 +6644,33 @@ between the two renderers is the same with the glow on as off (1.42 vs
 `sp_t3_rift_saber_glow`. With the glow off nothing changes: the other
 scenes are unchanged.
 
+## The training remote was invisible: missing models must return 0
+
+Reported from a real play-through: in yavin2's saber training the remote
+(the small floating ball that shoots at the player) couldn't be seen, only
+its shots. The remote is one of the few non-Ghoul2 characters: NPC
+`remote_sp` has just a legs model, `models/players/remote_sp/lower.md3`.
+cgame registers a non-Ghoul2 character's model as `lower.mdr` first and
+falls back to `lower.md3` only when that returns 0
+(`CG_RegisterClientModelname`). There is no `lower.mdr`. Vanilla returns 0
+for a model file that doesn't exist; `RE_RegisterModel` here returned a fake
+handle `1` for every name it didn't know, so cgame took the `.mdr` as
+loaded, never tried the `.md3`, and drew the remote with a handle that
+draws nothing.
+
+`RE_RegisterModel` now returns 0, as vanilla does, when the file doesn't
+exist or isn't an MD3, `.glm` or `.gla`, and loads an MD3 whatever its
+extension (vanilla goes by the file's header). The fake handle stays only
+for an MD3 that exists but that rd-vulkan can't draw (no surface with a
+usable shader): vanilla would load it, and cgame treats some failed
+registrations as fatal.
+
+**Verified**: a spawned `remote_sp` seen from the side on t2_rancor and in
+yavin2's courtyard - before the fix vanilla shows the ball and rd-vulkan
+doesn't, after it both do, with the same texture. New reference scene
+`sp_t2_rancor_remote` (the build before the fix fails it, blob 30/12); all
+25 scenes pass.
+
 ## Game divergence: what's left
 
 The same method as for the explosion (see "Explosion edge"): log every

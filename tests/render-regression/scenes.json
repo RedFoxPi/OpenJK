@@ -211,6 +211,15 @@
       "notes": "Dynamic glow (r_DynamicGlow 1, off by default): the scene again with only glow stages, blurred and added - here the ignited saber's halo."
     },
     {
+      "id": "sp_t2_rancor_remote",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "con_notifytime": 0, "cg_thirdperson": 1, "cg_thirdPersonAngle": 50, "cg_thirdPersonRange": 100},
+      "script": ["notarget", "npc spawn remote_sp", "waittime 1500"],
+      "notes": "The training remote (yavin2's saber training): a non-Ghoul2 character, models/players/remote_sp/lower.md3. cgame registers lower.mdr first and falls back to the .md3 only if that returns 0; rd-vulkan used to return a fake handle for missing models, and the remote was invisible."
+    },
+    {
       "id": "mp_ctf1_spawn",
       "binary": "mp",
       "map": "ctf1",
