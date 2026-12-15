@@ -6658,10 +6658,13 @@ been done since, see their sections above):
    see "Sky portals and PVS";
    the frame no longer goes to host memory every frame - see "Screenshot
    readback on demand".)
-7. **Surface-sprite grass, unconfirmed:** one t2_rancor comparison shot
-   showed denser, greener grass than vanilla, but the players stood in
-   different places; the `sp_t2_rancor_canyon` view matches vanilla. Worth a
-   closer look at sprite distance fading.
+7. (Checked, not a bug: surface-sprite grass. Eight views of t2_rancor's
+   canyon grass from the same position - four directions, and from 60 and
+   200 units higher for distance fading - show the same bushes and blades
+   at the same places in both renderers. The average colour of the
+   grass-covered lower half matches vanilla's within 1 of 255 in every
+   view. The earlier "denser, greener" shot compared two different player
+   positions.)
 
 8. **Renderer stubs that change the game.** Most are fixed now (see
    "Explosion edge: renderer stubs that changed the game", "Ghoul2
