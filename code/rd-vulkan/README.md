@@ -4494,6 +4494,9 @@ that skin's variant has loaded once).
 drew - but two of the three were flat black silhouettes instead of their
 real texture, while the third looked correct.
 
+(Since "The vanilla Ghoul2 core" there is no load-time copy any more: every
+slot starts uninitialized and `VK_SkinGhoul2Model` writes all of it.)
+
 **Root cause**: all three NPCs share one cached `VulkanGhoul2Model` (same
 file, same resolved skin), which needs `GHOUL2_SKIN_SLOTS_PER_MODEL`
 independent vertex-buffer "slots" so simultaneous instances at different
@@ -6136,6 +6139,31 @@ A bug from the previous commit turned up here. The patch triangulation
 appending to it. That worked while the freed memory stayed mapped, and
 crashed on vjun1 and t2_rancor once the core changed the heap layout. It
 copies the vertex now.
+
+**Leftovers removed afterwards.** Code of the old implementation that
+survived the first pass, found with a linker analysis build
+(`-ffunction-sections -Wl,--gc-sections,--print-gc-sections`, plus
+`-Wunused-*`) and a scan for header identifiers and struct fields no code
+reads:
+- `VK_SkinGhoul2Model`'s unskinned bind-pose fallback for an empty pose.
+  The core always gives one matrix per bone, and a model without a bone
+  cache isn't drawn.
+- The load-time copy of every Ghoul2 vertex into slot 0 (`cpuVerts` in
+  `VK_LoadGhoul2Model`). A slot is always fully skinned before it's drawn.
+- `VulkanGhoul2Model::surfaceNames` (only for the old
+  `G2API_SetSurfaceOnOff`), and the bone-decompression include
+  (`matcomp.h`).
+- Unrelated stale state found on the way: the `vk.*VertexBufferMemory`
+  fields (set each frame, never read) and the surface-sprite `ssWind` value
+  (parsed, never used: only `ssWindidle` sway is implemented).
+
+The linker analysis now finds no unused function or data in rd-vulkan's
+own files. What it still lists is vanilla's own `tr_ghoul2.cpp` code that
+rd-vulkan doesn't call (the GL draw path, a few functions vanilla itself
+never calls). It also lists the six shim definitions that path needs to
+link: `tess`, `glConfig`, `R_AddDrawSurf`, `R_FogParmsMatch`,
+`RB_CheckOverflow` and `R_SetupEntityLighting`. Those stay as long as the
+vanilla files are compiled unmodified.
 
 Next steps, from the plan this started: GPU skinning (the bone matrices
 are a plain per-model array now, ready to upload), drawing at the LOD the

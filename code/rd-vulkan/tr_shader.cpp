@@ -474,7 +474,7 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 		}
 		else if ( !Q_stricmp( tok, "ssWind" ) )
 		{
-			stage.ss.wind = (float)atof( COM_ParseExt( p, qfalse ) );
+			COM_ParseExt( p, qfalse );	// wind response isn't implemented (only ssWindidle sway is)
 		}
 		else if ( !Q_stricmp( tok, "ssWindidle" ) )
 		{

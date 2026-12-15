@@ -20,15 +20,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
-// First-pass Vulkan renderer. See README.md in this directory for exactly
-// what is and is not implemented yet - in short: window/instance/device/
-// swapchain setup, a 2D textured-quad draw path (RE_StretchPic, used for
-// the whole UI/menu layer and for font glyphs), static world/BSP geometry,
-// and Ghoul2 (character/weapon model) rendering in a fixed bind pose are
-// real; skeletal animation and everything downstream of it (bolts, LOD
-// selection, surface on/off overrides, gore, ragdoll), dynamic lights, and
-// BSP visibility culling are not implemented yet and are deliberately safe
-// no-ops for now.
+// Vulkan renderer for the SP engine. See README.md in this directory for
+// what is and is not implemented. Ghoul2 animation, bolts, collision,
+// ragdoll and the rest of G2API are rd-vanilla's own code (g2core/).
 
 #include <vulkan/vulkan.h>
 #include <vector>
@@ -353,7 +347,6 @@ typedef struct
 	vkStreamBuffer uiStream[VK_FRAMES_IN_FLIGHT], polyStream[VK_FRAMES_IN_FLIGHT], weatherStream[VK_FRAMES_IN_FLIGHT],
 		spriteStream[VK_FRAMES_IN_FLIGHT], flareStream[VK_FRAMES_IN_FLIGHT];
 	VkBuffer uiVertexBuffer = VK_NULL_HANDLE;
-	VkDeviceMemory uiVertexBufferMemory = VK_NULL_HANDLE;
 	void *uiVertexBufferMapped = nullptr;
 
 	// Depth buffer - one persistent image reused across frames (safe because
@@ -478,7 +471,6 @@ typedef struct
 	// same "per-frame CPU scratch buffer" pattern as vk.uiVertexBuffer, not
 	// a one-time upload like tr_world.cpp's static geometry.
 	VkBuffer polyVertexBuffer = VK_NULL_HANDLE;
-	VkDeviceMemory polyVertexBufferMemory = VK_NULL_HANDLE;
 	void *polyVertexBufferMapped = nullptr;
 
 	// Weather particles (tr_weather.cpp) - rain/snow/fog/etc world effects.
@@ -497,10 +489,8 @@ typedef struct
 	// drawn with the world pipelines; same host-visible, persistently mapped
 	// scratch pattern as polyVertexBuffer.
 	VkBuffer spriteVertexBuffer = VK_NULL_HANDLE;
-	VkDeviceMemory spriteVertexBufferMemory = VK_NULL_HANDLE;
 	void *spriteVertexBufferMapped = nullptr;
 	VkBuffer weatherVertexBuffer = VK_NULL_HANDLE;
-	VkDeviceMemory weatherVertexBufferMemory = VK_NULL_HANDLE;
 	void *weatherVertexBufferMapped = nullptr;
 
 	// Static-geometry flares (MST_FLARE, tr_world.cpp's VK_DrawWorldFlares) -
@@ -513,7 +503,6 @@ typedef struct
 	// separate depth-readback pass needed, unlike rd-vanilla's real
 	// RB_TestZFlare (see VK_DrawWorldFlares' own comment).
 	VkBuffer flareVertexBuffer = VK_NULL_HANDLE;
-	VkDeviceMemory flareVertexBufferMemory = VK_NULL_HANDLE;
 	void *flareVertexBufferMapped = nullptr;
 
 	// Shared across tr_cmds.cpp's and tr_world.cpp's draw calls (both bind
@@ -615,9 +604,9 @@ void VK_SetRangedFog( float dist );
 
 // tr_model.cpp
 //
-// Ghoul2 (character/weapon model) rendering - bind pose only, see README.md
-// for exactly what that means and what's still missing (animation, bolts,
-// LOD selection, surface on/off overrides, gore).
+// Scene queue and model drawing: Ghoul2 meshes skinned with the vanilla
+// core's bone matrices, MD3 models, ref-entity effects. Not yet drawn: Ghoul2
+// LOD selection and skin gore (see README.md).
 void RE_ClearScene( void );
 void RE_AddRefEntityToScene( const refEntity_t *re );
 // Queues a copy of numVerts polyVert_t (a triangle fan, vertex 0 is the
@@ -704,8 +693,8 @@ const std::vector<vkDlight_t> &VK_GetSceneDlights( void );
 // embedded shader names are empty - see VulkanSkin's comment in tr_model.cpp
 // for why that's the common case for humanoid models. Returns 0 - never a
 // valid index, see the model cache's comment in tr_model.cpp - if the file
-// can't be read/parsed or has no drawable surfaces. Called from
-// G2API_InitGhoul2Model below.
+// can't be read/parsed or has no drawable surfaces. Called from the draw
+// path (VK_DrawGhoul2Entities) with the instance's file and skin.
 int VK_LoadGhoul2Model( const char *fileName, int skinHandle );
 // Parses a .skin file into a surfacename->shader override map (see
 // VulkanSkin in tr_model.cpp), returns a handle usable as VK_LoadGhoul2Model's
@@ -846,7 +835,7 @@ struct vkSurfaceSprite_t
 	vkSurfaceSpriteType_t type = SURFSPRITE_TYPE_NONE;
 	float width = 0.0f, height = 0.0f, density = 0.0f;
 	float fadeDist = 0.0f, fadeMax = 0.0f, fadeScale = 0.0f;
-	float wind = 0.0f, windIdle = 0.0f;
+	float windIdle = 0.0f;
 	float variance[2] = { 0.0f, 0.0f };
 	float vertSkew = 0.0f;
 	// 0 normal, 1 up (ssFaceup), 2 down (ssHangdown), 3 any (ssAnyangle) -

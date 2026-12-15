@@ -42,11 +42,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 #include "tr_local.h"
 #include "../rd-common/mdx_format.h"
-#include "../qcommon/matcomp.h"
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <deque>
 #include <map>
 #include <vector>
 #include <unordered_map>
@@ -106,10 +104,8 @@ struct GhoulSurfaceDraw
 };
 
 // One vertex's CPU-side skinning inputs, parallel (same index) to the
-// uploaded vertex buffer's contents - VK_SkinGhoul2Model re-derives that
-// buffer's positions from these every time a model's pose changes, instead
-// of the fixed-at-load-time WorldVertex the bind-pose-only version of this
-// file baked once and never touched again. boneIndex entries are already
+// uploaded vertex buffer's contents - VK_SkinGhoul2Model derives a slot's
+// vertices from these on every draw. boneIndex entries are already
 // remapped from the surface-local indices G2_GetVertBoneIndex returns to
 // global skeleton bone indices (via that surface's own ofsBoneReferences
 // table) at load time, once, rather than needing that indirection redone
@@ -139,8 +135,7 @@ struct VulkanGhoul2Model
 {
 	std::vector<GhoulSurfaceDraw> surfaces;
 	// Sized for GHOUL2_SKIN_SLOTS_PER_MODEL independent copies of this
-	// model's vertex data, not just one - now that animation is live (see
-	// VK_SetGhoul2BoneAnim), two entities sharing this one cached model
+	// model's vertex data, not just one: two entities sharing this one cached model
 	// (keyed by file+skin - see s_ghoul2ModelsByKey's comment, not by
 	// entity) can legitimately be at two different frames in the same
 	// drawn scene, and a *single* shared buffer would be a real bug, not
@@ -171,11 +166,9 @@ struct VulkanGhoul2Model
 	// crash or corruption) - accepted as a rare-scene edge case rather than
 	// an unbounded dynamic allocation.
 	uint32_t nextSkinSlot = 0;
-	// Surface name (lowercased) and baked-default G2SURFACEFLAG_* flags,
-	// indexed by the same original mdxmSurfHierarchy_t index
-	// (thisSurfaceIndex) GhoulSurfaceDraw::surfIndex carries - for skin
-	// lookups and the visible-surface walk (VK_GetGhoul2VisibleSurfaces).
-	std::vector<std::string> surfaceNames;
+	// Baked-default G2SURFACEFLAG_* flags, indexed by the same original
+	// mdxmSurfHierarchy_t index (thisSurfaceIndex) GhoulSurfaceDraw::surfIndex
+	// carries - for the visible-surface walk (VK_GetGhoul2VisibleSurfaces).
 	std::vector<unsigned int> surfaceFlags;
 	// Each surface's children in .glm order (mdxmSurfHierarchy_t::
 	// childIndexes), for the draw walk from mSurfaceRoot.
@@ -734,7 +727,6 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	const mdxmSurface_t *surf = (const mdxmSurface_t *)
 		( (const byte *)lod + sizeof( mdxmLOD_t ) + (size_t)hdr->numSurfaces * sizeof( mdxmLODSurfOffset_t ) );
 
-	std::vector<WorldVertex> cpuVerts;
 	std::vector<uint32_t> cpuIndexes;
 	std::vector<GhoulSurfaceDraw> drawSurfaces;
 	std::vector<GhoulSkinVertex> skinSource;
@@ -812,27 +804,9 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 				// load time, so VK_SkinGhoul2Model never needs this table.
 				const int *boneReferences = (const int *)( (const byte *)surf + surf->ofsBoneReferences );
 
-				uint32_t vertBase = (uint32_t)cpuVerts.size();
+				uint32_t vertBase = (uint32_t)skinSource.size();
 				for ( int v = 0; v < surf->numVerts; v++ )
 				{
-					WorldVertex wv = {};
-					wv.pos[0] = verts[v].vertCoords[0];
-					wv.pos[1] = verts[v].vertCoords[1];
-					wv.pos[2] = verts[v].vertCoords[2];
-					wv.normal[0] = verts[v].normal[0];
-					wv.normal[1] = verts[v].normal[1];
-					wv.normal[2] = verts[v].normal[2];
-					wv.uv[0] = texCoords[v].texCoords[0];
-					wv.uv[1] = texCoords[v].texCoords[1];
-					wv.lightmapUV[0] = 0.0f;
-					wv.lightmapUV[1] = 0.0f;
-					// `WorldVertex wv = {}` above zero-inits colour to
-					// black, not white - see WorldVertex::color's own
-					// comment (tr_local.h) for why Ghoul2 meshes need this
-					// set explicitly.
-					wv.color[0] = wv.color[1] = wv.color[2] = wv.color[3] = 1.0f;
-					cpuVerts.push_back( wv );
-
 					GhoulSkinVertex sv = {};
 					sv.bindPos[0] = verts[v].vertCoords[0];
 					sv.bindPos[1] = verts[v].vertCoords[1];
@@ -885,7 +859,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 
 	ri.FS_FreeFile( buffer );
 
-	if ( cpuVerts.empty() || cpuIndexes.empty() )
+	if ( skinSource.empty() || cpuIndexes.empty() )
 	{
 		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: VK_LoadGhoul2Model: %s has no drawable surfaces\n", fileName );
 		return 0;
@@ -894,7 +868,6 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	VulkanGhoul2Model model;
 	model.surfaces = std::move( drawSurfaces );
 	model.skinSource = std::move( skinSource );
-	model.surfaceNames = std::move( surfaceNames );
 	model.surfaceFlags = std::move( surfaceFlags );
 	model.surfaceChildren = std::move( surfaceChildren );
 
@@ -905,20 +878,15 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	// VK_SkinGhoul2Model rewrites a slot's contents directly from the CPU
 	// on every draw, so there's no benefit to device-local memory's faster
 	// GPU-side read here, only the cost of a staging-buffer round trip on
-	// every re-skin. Only slot 0 is initialized here (the raw bind pose,
-	// cpuVerts) - every slot is always fully rewritten by VK_SkinGhoul2Model
-	// before anything reads it (pos/uv/lightmapUV/color, all four - a real
-	// bug once had color as the one silent exception, since it never
-	// changes per-pose and so was easy to forget when writing this
-	// function; see VK_SkinGhoul2Model's own comment for the real visual
-	// bug that caused), so the rest starting uninitialized is fine.
-	VkDeviceSize slotSize = cpuVerts.size() * sizeof( WorldVertex );
+	// every re-skin. Slots start uninitialized: VK_SkinGhoul2Model fully
+	// rewrites a slot (every WorldVertex field, colour included - see its
+	// comment) before any draw reads it.
+	VkDeviceSize slotSize = model.skinSource.size() * sizeof( WorldVertex );
 	VkDeviceSize vbSize = slotSize * GHOUL2_SKIN_SLOTS_PER_MODEL;
 	VK_CreateBuffer( vbSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
 		&model.vertexBuffer, &model.vertexBufferMemory );
 	vkMapMemory( vk.device, model.vertexBufferMemory, 0, vbSize, 0, &model.vertexBufferMapped );
-	memcpy( model.vertexBufferMapped, cpuVerts.data(), (size_t)slotSize );
 
 	VK_UploadDeviceLocalBuffer( cpuIndexes.data(), cpuIndexes.size() * sizeof( uint32_t ),
 		VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &model.indexBuffer, &model.indexBufferMemory );
@@ -932,7 +900,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	s_ghoul2ModelsByKey[cacheKey] = index;
 
 	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: loaded Ghoul2 model %s (skin %d): %d surfaces, %d verts, %d indexes\n",
-		fileName, skinHandle, (int)s_ghoul2Models[index].surfaces.size(), (int)cpuVerts.size(), (int)cpuIndexes.size() );
+		fileName, skinHandle, (int)s_ghoul2Models[index].surfaces.size(), (int)s_ghoul2Models[index].skinSource.size(), (int)cpuIndexes.size() );
 
 	return index;
 }
@@ -1298,14 +1266,10 @@ bool VK_ModelBounds( qhandle_t handle, float mins[3], float maxs[3] )
 
 // Recomputes one model instance's vertex buffer for a given pose - linear
 // blend skinning, weighted sum of (bone.matrix applied to bindPos) over
-// each vertex's up-to-4 weighted bones. Formula (including applying the
-// pose matrix directly to bindPos with no extra bind-pose-inverse step, and
-// the 1/2/generic-N weight cases) copied verbatim from rd-vanilla's real
-// RB_SurfaceGhoul (tr_ghoul2.cpp): the pose matrices are the bone cache's
-// EvalRender output, which already includes BasePoseMatInv. A model with no valid skeleton
-// (pose.empty()) falls back to unskinned bind pose - the original
-// behavior, still correct for e.g. single-bone weapon models attached via
-// a bolt rather than posed themselves.
+// each vertex's up-to-4 weighted bones, as rd-vanilla's RB_SurfaceGhoul
+// (tr_ghoul2.cpp) does: the pose matrices are the bone cache's EvalRender
+// output (G2Core_EvalRenderBones, one per skeleton bone), which already
+// includes BasePoseMatInv.
 // Writes into the given slot's byte range of model.vertexBufferMapped
 // (slot < GHOUL2_SKIN_SLOTS_PER_MODEL) rather than always slot 0 - see
 // VulkanGhoul2Model::vertexBuffer's comment for why a single shared slot
@@ -1319,35 +1283,23 @@ static void VK_SkinGhoul2Model( VulkanGhoul2Model &model, const std::vector<mdxa
 		float pos[3] = { 0.0f, 0.0f, 0.0f };
 		float normal[3] = { 0.0f, 0.0f, 0.0f };
 
-		if ( !pose.empty() )
+		for ( int k = 0; k < sv.numWeights; k++ )
 		{
-			for ( int k = 0; k < sv.numWeights; k++ )
+			int boneIndex = sv.boneIndex[k];
+			if ( boneIndex < 0 || (size_t)boneIndex >= pose.size() )
 			{
-				int boneIndex = sv.boneIndex[k];
-				if ( boneIndex < 0 || (size_t)boneIndex >= pose.size() )
-				{
-					continue;
-				}
-				const mdxaBone_t &m = pose[boneIndex];
-				float w = sv.boneWeight[k];
-				pos[0] += w * ( m.matrix[0][0] * sv.bindPos[0] + m.matrix[0][1] * sv.bindPos[1] + m.matrix[0][2] * sv.bindPos[2] + m.matrix[0][3] );
-				pos[1] += w * ( m.matrix[1][0] * sv.bindPos[0] + m.matrix[1][1] * sv.bindPos[1] + m.matrix[1][2] * sv.bindPos[2] + m.matrix[1][3] );
-				pos[2] += w * ( m.matrix[2][0] * sv.bindPos[0] + m.matrix[2][1] * sv.bindPos[1] + m.matrix[2][2] * sv.bindPos[2] + m.matrix[2][3] );
-				// Rotation part only, weighted like the position - the
-				// same normal skinning rd-vanilla's RB_SurfaceGhoul does.
-				normal[0] += w * ( m.matrix[0][0] * sv.bindNormal[0] + m.matrix[0][1] * sv.bindNormal[1] + m.matrix[0][2] * sv.bindNormal[2] );
-				normal[1] += w * ( m.matrix[1][0] * sv.bindNormal[0] + m.matrix[1][1] * sv.bindNormal[1] + m.matrix[1][2] * sv.bindNormal[2] );
-				normal[2] += w * ( m.matrix[2][0] * sv.bindNormal[0] + m.matrix[2][1] * sv.bindNormal[1] + m.matrix[2][2] * sv.bindNormal[2] );
+				continue;
 			}
-		}
-		else
-		{
-			pos[0] = sv.bindPos[0];
-			pos[1] = sv.bindPos[1];
-			pos[2] = sv.bindPos[2];
-			normal[0] = sv.bindNormal[0];
-			normal[1] = sv.bindNormal[1];
-			normal[2] = sv.bindNormal[2];
+			const mdxaBone_t &m = pose[boneIndex];
+			float w = sv.boneWeight[k];
+			pos[0] += w * ( m.matrix[0][0] * sv.bindPos[0] + m.matrix[0][1] * sv.bindPos[1] + m.matrix[0][2] * sv.bindPos[2] + m.matrix[0][3] );
+			pos[1] += w * ( m.matrix[1][0] * sv.bindPos[0] + m.matrix[1][1] * sv.bindPos[1] + m.matrix[1][2] * sv.bindPos[2] + m.matrix[1][3] );
+			pos[2] += w * ( m.matrix[2][0] * sv.bindPos[0] + m.matrix[2][1] * sv.bindPos[1] + m.matrix[2][2] * sv.bindPos[2] + m.matrix[2][3] );
+			// Rotation part only, weighted like the position - the
+			// same normal skinning rd-vanilla's RB_SurfaceGhoul does.
+			normal[0] += w * ( m.matrix[0][0] * sv.bindNormal[0] + m.matrix[0][1] * sv.bindNormal[1] + m.matrix[0][2] * sv.bindNormal[2] );
+			normal[1] += w * ( m.matrix[1][0] * sv.bindNormal[0] + m.matrix[1][1] * sv.bindNormal[1] + m.matrix[1][2] * sv.bindNormal[2] );
+			normal[2] += w * ( m.matrix[2][0] * sv.bindNormal[0] + m.matrix[2][1] * sv.bindNormal[1] + m.matrix[2][2] * sv.bindNormal[2] );
 		}
 
 		out[v].pos[0] = pos[0];
@@ -1360,23 +1312,9 @@ static void VK_SkinGhoul2Model( VulkanGhoul2Model &model, const std::vector<mdxa
 		out[v].normal[2] = normal[2];
 		out[v].lightmapUV[0] = 0.0f;
 		out[v].lightmapUV[1] = 0.0f;
-		// Real, confirmed bug: this function did not write `color` at all,
-		// even though the comment at this model's vertexBuffer allocation
-		// site (VK_LoadGhoul2Model) claims "every slot is always fully
-		// rewritten by VK_SkinGhoul2Model before anything reads it" - that
-		// was true for every field except this one. Slot 0 happens to look
-		// correct only because VK_LoadGhoul2Model's own initial `memcpy`
-		// seeds it from cpuVerts (color already 1,1,1,1 there - see
-		// WorldVertex::color's own comment) - every OTHER slot's colour
-		// channel is whatever the freshly Vulkan-allocated host-visible
-		// memory happened to contain (commonly zero-initialized, at least
-		// under Mesa's lavapipe), silently multiplying that instance's
-		// entire diffuse texture to solid black. Confirmed the real,
-		// concrete cause of 2 of hoth2's 3 simultaneously-visible
-		// WildTauntaun NPCs (all three sharing one cached model+skin, so
-		// only the one drawn from skin-slot 0 this frame looked right)
-		// rendering as flat black silhouettes instead of their real
-		// texture - see README.md.
+		// White, written every time: slots start uninitialized, and a slot
+		// left with zero colour multiplies its whole texture to black (once
+		// the cause of black hoth2 tauntauns - see README.md).
 		out[v].color[0] = 1.0f;
 		out[v].color[1] = 1.0f;
 		out[v].color[2] = 1.0f;
@@ -2172,9 +2110,8 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 	// (gfx/effects/sabers/<colour>_glow: an additive glow texture), like
 	// every reType in R_AddEntitySurfaces' generated-surface bucket
 	// (tr_main.cpp). This used to draw plain white additive quads, which
-	// went unnoticed while the player's blade wasn't drawn at all (see
-	// G2API_GetSurfaceRenderStatus) and showed as a solid white bar once it
-	// was.
+	// went unnoticed while the player's blade wasn't drawn at all and
+	// showed as a solid white bar once it was.
 	static int s_debugSaberGlowLogsRemaining = 3;
 	int drawnSaberGlowCount = 0;
 	for ( const refEntity_t &ent : s_sceneEntities )

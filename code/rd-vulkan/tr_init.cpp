@@ -700,19 +700,14 @@ static void VK_DestroyStreamBuffers( vkGlobals_t::vkStreamBuffer *streams )
 void VK_SelectFrameStreamBuffers( int frame )
 {
 	vk.uiVertexBuffer = vk.uiStream[frame].buffer;
-	vk.uiVertexBufferMemory = vk.uiStream[frame].memory;
 	vk.uiVertexBufferMapped = vk.uiStream[frame].mapped;
 	vk.polyVertexBuffer = vk.polyStream[frame].buffer;
-	vk.polyVertexBufferMemory = vk.polyStream[frame].memory;
 	vk.polyVertexBufferMapped = vk.polyStream[frame].mapped;
 	vk.weatherVertexBuffer = vk.weatherStream[frame].buffer;
-	vk.weatherVertexBufferMemory = vk.weatherStream[frame].memory;
 	vk.weatherVertexBufferMapped = vk.weatherStream[frame].mapped;
 	vk.spriteVertexBuffer = vk.spriteStream[frame].buffer;
-	vk.spriteVertexBufferMemory = vk.spriteStream[frame].memory;
 	vk.spriteVertexBufferMapped = vk.spriteStream[frame].mapped;
 	vk.flareVertexBuffer = vk.flareStream[frame].buffer;
-	vk.flareVertexBufferMemory = vk.flareStream[frame].memory;
 	vk.flareVertexBufferMapped = vk.flareStream[frame].mapped;
 }
 
@@ -1802,13 +1797,9 @@ void RE_BeginRegistration( glconfig_t *config )
 	vk.registered = qtrue;
 }
 
-// Everything below this point is 3D world/model rendering. Static opaque
-// world geometry (tr_world.cpp) and Ghoul2 character/weapon models in their
-// bind pose (tr_model.cpp) are real now - everything else here (dynamic
-// lights, polys, effects) is still a deliberately safe no-op rather than
-// left NULL, so the plugin doesn't crash when e.g. a map is loaded; they
-// just won't draw anything. See README.md for exactly what's real vs
-// stubbed.
+// Everything below this point is 3D world/model rendering (tr_world.cpp,
+// tr_model.cpp, the Ghoul2 core in g2core/). Entry points that are still
+// stubs are safe no-ops rather than NULL; README.md lists them.
 
 // Returning 0 ("failed to register") here isn't just "no model renders" -
 // some game-side code (e.g. cg_main.cpp's misc_model_static spawning) treats
@@ -1859,8 +1850,8 @@ qhandle_t RE_RegisterModel( const char *name ) {
 	return 1;
 }
 // Real implementation (tr_model.cpp: VK_RegisterSkin) - Ghoul2 humanoid
-// models need it to resolve any texture at all, see G2API_InitGhoul2Model
-// below and VulkanSkin's comment in tr_model.cpp.
+// models need it to resolve any texture at all, see VulkanSkin's comment in
+// tr_model.cpp.
 qhandle_t RE_RegisterSkin( const char *name ) { return (qhandle_t)VK_RegisterSkin( name ); }
 // Real implementation (rd-vanilla's RE_GetAnimationCFG, tr_skin.cpp): reads
 // a *.cfg file (a skeleton's own <name>.cfg, or its animation.cfg fallback)
@@ -1876,13 +1867,7 @@ qhandle_t RE_RegisterSkin( const char *name ) { return (qhandle_t)VK_RegisterSki
 // PM_SetAnimFinal were a no-op for every character, every time, with no
 // exceptions - the real root cause of "every character shows the same
 // strange, non-gameplay pose in every screenshot" (see README.md's
-// character-animation investigation section). Not the G2API_GetBoneIndex/
-// per-bone-animation-state bug fixed alongside this one (real, but never
-// actually reached - PM_SetAnimFinal returned here long before getting to
-// the bodyBone/torsBone gates that bug affects), and not the fixedtime
-// cvar-name test-harness bug (real too, but orthogonal - it affects how
-// comparable two *correctly playing* animations are across renderers, not
-// whether animation plays at all). rd-vanilla caches file contents by
+// character-animation investigation section). rd-vanilla caches file contents by
 // filename as a documented dev-mode hot-reload convenience, not something
 // correctness depends on - not reproduced here since the caller
 // (G_ParseAnimationFile) already only calls this once per distinct
