@@ -2,8 +2,8 @@
   "renderer": "rd-vulkan",
   "device": "llvmpipe (LLVM 20.1.2, 256 bits)",
   "runs": 3,
-  "commit": "fab2e88",
-  "date": "2026-12-13",
+  "commit": "9dc3349",
+  "date": "2026-12-15",
   "metric": {
     "downsample": 4,
     "pixel_threshold": 16,

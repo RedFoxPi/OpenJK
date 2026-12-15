@@ -123,6 +123,76 @@
       "notes": "Opening cutscene: NPCs with attached saber hilts (Ghoul2 bolt-ons on the *default skeleton), light grid lighting indoors."
     },
     {
+      "id": "sp_yavin1b_portal",
+      "binary": "sp",
+      "map": "yavin1b",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16},
+      "notes": "Sky portal (RDF_SKYBOXPORTAL): the planet above the trees is the misc_skyportal camera's scene, drawn first, with the real scene's sky left out. Needs PVS culling to keep the portal view to its sky room."
+    },
+    {
+      "id": "sp_t3_rift_push",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 120, "con_notifytime": 0},
+      "script": ["give all", "waittime 1500", "force_throw", "waittime 100"],
+      "notes": "Force push refraction 100 ms after the push (RF_DISTORTION): a half sphere at the hand drawn with a copy of the screen around it (mid-frame screen copy, resumed render pass), and entity shader time (e.shaderTime). con_notifytime 0: the screenshot comes 100 ms after the script runs, while its \"execing\" console line would still show."
+    },
+    {
+      "id": "sp_t2_rancor_shadows",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_shadows": 2, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 120},
+      "notes": "Stencil shadows (cg_shadows 2): shadow volumes of the player and the distant NPC, darkened through the stencil."
+    },
+    {
+      "id": "sp_charmenu",
+      "binary": "sp",
+      "map": null,
+      "wait_frames": 60,
+      "extra_set": {"fixedtime": 16},
+      "commands": ["uimenu characterMenu", "wait 120"],
+      "notes": "Character creation menu without a map: the UI's 3D player model is an RDF_NOWORLDMODEL scene drawn over the menu (per-scene depth clear)."
+    },
+    {
+      "id": "sp_t3_rift_saveload",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 120},
+      "script": ["waittime 1500", "save rr_saveload", "waittime 1500", "load rr_saveload", "waittime 4000"],
+      "notes": "Save and load in one run: the Ghoul2 instances go through G2API_SaveGhoul2Models/LoadGhoul2Models (vanilla's format) and the player is drawn after the load."
+    },
+    {
+      "id": "sp_t3_rift_vidrestart",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 120},
+      "script": ["vid_restart", "wait 30", "vid_restart", "wait 30", "vid_restart", "wait 200"],
+      "notes": "Three vid_restarts in a row: Ghoul2 instances saved and restored across the renderer restart, MD3 handles replayed, frame counter kept."
+    },
+    {
+      "id": "sp_t2_rancor_dismember",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 160, "g_dismemberment": 3, "g_saberMoreRealistic": 2, "cg_g2Marks": 0},
+      "script": ["give all", "weapon 1", "waittime 1500", "npc spawn stormtrooper", "waittime 300", "d_npcfreeze 1", "+forward", "waittime 800", "-forward", "+attack", "waittime 2500", "-attack", "waittime 1500"],
+      "notes": "Scripted saber attack on a frozen stormtrooper, gore marks off: Ghoul2 collision, dismemberment, ragdoll. Matches vanilla's outcome."
+    },
+    {
+      "id": "sp_t2_rancor_dismember_gore",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 160, "g_dismemberment": 3, "g_saberMoreRealistic": 2},
+      "script": ["give all", "weapon 1", "waittime 1500", "npc spawn stormtrooper", "waittime 300", "d_npcfreeze 1", "+forward", "waittime 800", "-forward", "+attack", "waittime 2500", "-attack", "waittime 1500"],
+      "notes": "The same attack with gore marks on (the default): skin gore is drawn. The fight's outcome differs from vanilla's (rd-vulkan README, open point 12); this guards rd-vulkan's own result."
+    },
+    {
       "id": "mp_ctf1_spawn",
       "binary": "mp",
       "map": "ctf1",

@@ -58,6 +58,10 @@ def find_screenshot(homepath: Path, scene_id: str) -> Path | None:
     return None
 
 
+def script_name(scene: dict) -> str:
+    return f"rr_{scene['id']}.cfg"
+
+
 def build_args(scene: dict, basepath: Path, homepath: Path, renderer: str | None) -> list[str]:
     args = [
         "+set", "fs_basepath", str(basepath),
@@ -92,7 +96,7 @@ def build_args(scene: dict, basepath: Path, homepath: Path, renderer: str | None
         # of which renderer --bindir was actually built for - silently
         # testing the wrong one with no error. See "Known gotcha" below.
         args += ["+set", "cl_renderer", renderer]
-    loads_save = any(c.split()[:1] == ["load"] for c in scene.get("commands", []))
+    loads_save = any(c.split()[:1] == ["load"] for c in scene.get("commands", []) + scene.get("script", []))
     if scene.get("map") or loads_save:
         # fixedtime is a cheat cvar. When the client joins a server that
         # doesn't report helpUsObi (SP's cheat switch), CL_SystemInfoChanged
@@ -137,6 +141,14 @@ def build_args(scene: dict, basepath: Path, homepath: Path, renderer: str | None
     for command in scene.get("commands", []):
         tokens = command.split()
         args += ["+" + tokens[0], *tokens[1:]]
+    # Optional console script, run after "commands": written to a .cfg in
+    # the homepath by run_scene and exec'd. For anything longer than a few
+    # lines - the engine keeps only the first 32 "+command" entries of its
+    # command line (MAX_CONSOLE_LINES, qcommon/common.cpp) and silently
+    # drops the rest, the screenshot included; the settings above already
+    # use about 20.
+    if scene.get("script"):
+        args += ["+exec", script_name(scene)]
     args += ["+screenshot_png", scene["id"]]
     args += ["+quit"]
     return args
@@ -153,6 +165,17 @@ def run_scene(scene: dict, bindir: Path, basepath: Path, homepath: Path,
     old_shot = find_screenshot(homepath, scene["id"])
     if old_shot:
         old_shot.unlink()
+    # Each scene starts from the defaults: the engine saves archived cvars
+    # (seta) to openjk*.cfg in the homepath, and all scenes of a run share
+    # it, so a scene's extra_set (cg_shadows 2, cg_thirdperson 1, ...) used
+    # to stay in force for every later scene - results depended on which
+    # scenes ran before, and a --filter run of one scene differed from the
+    # full run.
+    for saved in homepath.glob("*/openjk*.cfg"):
+        saved.unlink()
+    if scene.get("script"):
+        (homepath / "base").mkdir(parents=True, exist_ok=True)
+        (homepath / "base" / script_name(scene)).write_text("\n".join(scene["script"]) + "\n")
 
     try:
         proc = subprocess.run(

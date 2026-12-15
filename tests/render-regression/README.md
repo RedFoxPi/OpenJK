@@ -139,6 +139,33 @@ failure in a single scene can still be a capture flake (a view that
 hadn't fully settled once). Re-run `check` before investigating; a real
 regression fails again, in the same place.
 
+**Scenes for newer rd-vulkan features** (22 SP scenes now): a sky portal
+(`sp_yavin1b_portal`), the force push refraction (`sp_t3_rift_push`),
+stencil shadows (`sp_t2_rancor_shadows`), the character menu's 3D model
+(`sp_charmenu`), save and load in one run (`sp_t3_rift_saveload`), three
+`vid_restart`s (`sp_t3_rift_vidrestart`) and the scripted dismemberment
+with gore marks off and on (`sp_t2_rancor_dismember`, `..._gore`). All
+capture identically run to run (`sp_charmenu` within its UI's wall-clock
+noise). With three regressions injected into rd-vulkan at once:
+- **Stencil shadows not drawn:** `sp_t2_rancor_shadows` failed (blob 39/12).
+- **No screen copy for the refraction:** `sp_t3_rift_push` failed (mean
+  1.97/0.50, blob 515/12).
+- **The sky portal scene skipped:** `sp_yavin1b_portal` failed (mean
+  3.13/0.50, blob 604/12).
+
+The other new scenes stayed identical.
+
+**Scenes don't inherit each other's settings.** The engine saves archived
+cvars (`seta`) to `openjk*.cfg` in the homepath, which all scenes of a run
+share. `capture.py` deletes it before each scene now. Before, a scene's
+`extra_set` stayed in force for every later scene, for example
+`cg_shadows 2` from the shadows scene. The first blessing of the new scenes
+caught that: the later t3_rift and t2_rancor scenes were captured with
+stencil shadows, and the "gore on" dismemberment with `cg_g2Marks 0` from
+the scene before it. A single scene run with `--filter` didn't reproduce
+its reference. The 14 older scenes didn't depend on it (they pass
+unchanged).
+
 **Re-blessing one scene.** `bless` keeps the references and limits of
 scenes not in the runs it's given. To re-bless only `sp_menu`, capture it
 three times (`run_capture.sh rd-vulkan <stage> <basepath> <home> <out> sp_menu`
@@ -245,8 +272,13 @@ which executable/renderer), `map` (BSP name, or `null` for a menu-only
 scene), a settle time before the screenshot (`wait_ms` for any scene with
 a `map` - see below for why `wait_frames` isn't enough for those - or
 `wait_frames` for a menu-only scene, where there's no map-load/ICARUS
-timing to get wrong), optional `extra_set` (cvar overrides), and `notes`
-describing what it's meant to exercise. The starter set covers: UI/2D-only,
+timing to get wrong), optional `extra_set` (cvar overrides), optional
+`commands` (console commands after the settle time, each a separate
+`+command` on the command line), optional `script` (console lines written
+to `rr_<id>.cfg` in the homepath and `exec`'d after `commands` - for
+anything longer than a few lines, since the engine keeps only 32
+`+command` entries and the fixed settings already use about 20), and
+`notes` describing what it's meant to exercise. The starter set covers: UI/2D-only,
 indoor+outdoor static geometry with a skeletal NPC, snow/outdoor terrain,
 foliage/vegetation, dark atmospheric lighting/fog, and both the SP and MP
 renderer code copies (`code/rd-vanilla` vs `codemp/rd-vanilla` are
