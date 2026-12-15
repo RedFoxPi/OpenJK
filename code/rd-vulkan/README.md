@@ -6381,6 +6381,24 @@ its screenshot later in game time, after the game had removed the corpse.
 That looked like a missing body in rd-vulkan. `capture.py` now sets
 `helpusobi` for `load` scenes too; see tests/render-regression/README.md.
 
+## Screenshot readback on demand
+
+Every frame was copied into a host-visible, linear image so that
+`screenshot`/`screenshot_png` and `GetScreenShot` (save thumbnails, the
+loading screen) could read it at any moment. On a discrete GPU that's the
+whole frame over PCIe every frame - 2 MB at 800x600, 33 MB at 4K.
+
+Now the per-frame copy goes into a device-local image (a copy within video
+memory), and only a request copies that image into the host-visible one
+and waits for it (`VK_FetchLastFrame`, tr_cmds.cpp). The semantics are
+unchanged and match rd-vanilla's `RB_ReadPixels`: the last frame drawn, at
+the moment of the request. That matters for scripts such as the capture
+harness, which runs `screenshot_png` and `quit` in the same frame.
+
+**Verified:** the 14 reference scenes pass (they're captured through this
+path), and save/load gives the same picture and save file as before. The
+gain can't be measured here: lavapipe's "video memory" is host memory.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -6501,9 +6519,10 @@ been done since, see their sections above):
 4. (Fixed: t3_rift's crystals - see "Single-stage shaders on models".)
 5. **Log noise:** "no drawable surfaces" for some `model.glm` loads with
    skin 0, and failed model loads aren't negatively cached.
-6. **Performance follow-ups:** batching or instancing MD3 props; copying
-   the swapchain to the readback image only when a screenshot is pending;
-   PVS culling (see "Performance: profiling and first optimizations").
+6. **Performance follow-ups:** batching or instancing MD3 props; PVS
+   culling (see "Performance: profiling and first optimizations"). (Done:
+   the frame no longer goes to host memory every frame - see "Screenshot
+   readback on demand".)
 7. **Surface-sprite grass, unconfirmed:** one t2_rancor comparison shot
    showed denser, greener grass than vanilla, but the players stood in
    different places; the `sp_t2_rancor_canyon` view matches vanilla. Worth a

@@ -485,11 +485,13 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 // ============================================================================
 // Screenshot readback
 //
-// A persistent host-visible linear-tiling image, sized to match the
-// swapchain, that every EndFrame() copies the just-rendered frame into (see
-// VK_CopySwapchainImageToReadback above). screenshot_png and GetScreenShot
-// both just read pixels back out of this, decoupling them entirely from
-// swapchain/present timing.
+// Every EndFrame() copies the just-rendered frame into s_lastFrameImage, a
+// device-local image (VK_CopySwapchainImageToReadback): on a GPU that's a
+// copy within video memory. Only when a screenshot or GetScreenShot asks
+// for pixels is that image copied into s_readbackImage, host-visible and
+// linear, and read (VK_FetchLastFrame). Like rd-vanilla's RB_ReadPixels,
+// that's the last frame drawn, at the moment of the request; the frame
+// doesn't cross into host memory otherwise.
 // ============================================================================
 
 static VkImage s_readbackImage = VK_NULL_HANDLE;
@@ -497,6 +499,9 @@ static VkDeviceMemory s_readbackMemory = VK_NULL_HANDLE;
 static void *s_readbackMapped = nullptr;
 static VkSubresourceLayout s_readbackLayout = {};
 static bool s_readbackIsBGRA = true;
+static VkImage s_lastFrameImage = VK_NULL_HANDLE;
+static VkDeviceMemory s_lastFrameMemory = VK_NULL_HANDLE;
+static bool s_lastFrameValid = false;
 
 static void VK_CreateReadbackImage( void )
 {
@@ -542,6 +547,27 @@ static void VK_CreateReadbackImage( void )
 	vkMapMemory( vk.device, s_readbackMemory, 0, VK_WHOLE_SIZE, 0, &s_readbackMapped );
 
 	s_readbackIsBGRA = ( vk.swapchainFormat == VK_FORMAT_B8G8R8A8_UNORM || vk.swapchainFormat == VK_FORMAT_B8G8R8A8_SRGB );
+
+	VkImageCreateInfo lastInfo = imgInfo;
+	lastInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+	lastInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	vkCreateImage( vk.device, &lastInfo, nullptr, &s_lastFrameImage );
+	VkMemoryRequirements lastReq;
+	vkGetImageMemoryRequirements( vk.device, s_lastFrameImage, &lastReq );
+	VkMemoryAllocateInfo lastAlloc = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	lastAlloc.allocationSize = lastReq.size;
+	lastAlloc.memoryTypeIndex = 0;
+	for ( uint32_t i = 0; i < memProps.memoryTypeCount; i++ )
+	{
+		if ( ( lastReq.memoryTypeBits & ( 1u << i ) ) && ( memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ) )
+		{
+			lastAlloc.memoryTypeIndex = i;
+			break;
+		}
+	}
+	vkAllocateMemory( vk.device, &lastAlloc, nullptr, &s_lastFrameMemory );
+	vkBindImageMemory( vk.device, s_lastFrameImage, s_lastFrameMemory, 0 );
+	s_lastFrameValid = false;
 }
 
 void VK_DestroyReadbackImage( void )
@@ -549,6 +575,9 @@ void VK_DestroyReadbackImage( void )
 	if ( s_readbackMapped ) { vkUnmapMemory( vk.device, s_readbackMemory ); s_readbackMapped = nullptr; }
 	if ( s_readbackImage ) { vkDestroyImage( vk.device, s_readbackImage, nullptr ); s_readbackImage = VK_NULL_HANDLE; }
 	if ( s_readbackMemory ) { vkFreeMemory( vk.device, s_readbackMemory, nullptr ); s_readbackMemory = VK_NULL_HANDLE; }
+	if ( s_lastFrameImage ) { vkDestroyImage( vk.device, s_lastFrameImage, nullptr ); s_lastFrameImage = VK_NULL_HANDLE; }
+	if ( s_lastFrameMemory ) { vkFreeMemory( vk.device, s_lastFrameMemory, nullptr ); s_lastFrameMemory = VK_NULL_HANDLE; }
+	s_lastFrameValid = false;
 }
 
 void VK_CopySwapchainImageToReadback( VkCommandBuffer cmd, VkImage swapImage )
@@ -559,13 +588,13 @@ void VK_CopySwapchainImageToReadback( VkCommandBuffer cmd, VkImage swapImage )
 	}
 
 	VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-	toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; // overwritten whole
 	toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 	toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	toDst.image = s_readbackImage;
+	toDst.image = s_lastFrameImage;
 	toDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-	// After the previous frame's copy into the same image (frames overlap).
+	// After the previous frame's copy into it (frames overlap).
 	toDst.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -576,19 +605,58 @@ void VK_CopySwapchainImageToReadback( VkCommandBuffer cmd, VkImage swapImage )
 	region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 	region.extent = { vk.swapchainExtent.width, vk.swapchainExtent.height, 1 };
 	vkCmdCopyImage( cmd, swapImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		s_lastFrameImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region );
+
+	VkImageMemoryBarrier toSrc = toDst;
+	toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &toSrc );
+	s_lastFrameValid = true;
+}
+
+// The last frame drawn into the host-visible s_readbackImage, for reading
+// with VK_ReadbackPixelRGB. False before any frame was drawn.
+static bool VK_FetchLastFrame( void )
+{
+	vkQueueWaitIdle( vk.graphicsQueue );
+	if ( !s_lastFrameValid || !s_readbackMapped )
+	{
+		return false;
+	}
+	VkCommandBuffer cmd = VK_BeginOneShotCommands();
+
+	VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	toDst.image = s_readbackImage;
+	toDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	toDst.srcAccessMask = 0;
+	toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &toDst );
+
+	VkImageCopy region = {};
+	region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	region.extent = { vk.swapchainExtent.width, vk.swapchainExtent.height, 1 };
+	vkCmdCopyImage( cmd, s_lastFrameImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 		s_readbackImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region );
 
-	VkImageMemoryBarrier toGeneral = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-	toGeneral.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	toGeneral.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	toGeneral.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	toGeneral.image = s_readbackImage;
-	toGeneral.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-	toGeneral.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	toGeneral.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	VkImageMemoryBarrier toHost = toDst;
+	toHost.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	toHost.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+	toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
 	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-		0, 0, nullptr, 0, nullptr, 1, &toGeneral );
+		0, 0, nullptr, 0, nullptr, 1, &toHost );
+
+	VK_EndOneShotCommands( cmd ); // waits for it
+	return true;
 }
 
 // Fetches one RGB (3 bytes/pixel) pixel from the readback image, converting
@@ -614,9 +682,7 @@ static void R_ScreenshotFilename( char *buf, int bufSize, const char *ext )
 
 void R_ScreenShotPNG_f( void )
 {
-	// The last submitted frame's copy may still be in flight.
-	vkQueueWaitIdle( vk.graphicsQueue );
-	if ( !s_readbackMapped )
+	if ( !VK_FetchLastFrame() )
 	{
 		Com_Printf( "ScreenShot: no frame has been rendered yet\n" );
 		return;
@@ -660,8 +726,7 @@ void R_ScreenShotPNG_f( void )
 
 void RE_GetScreenShot( byte *buffer, int w, int h )
 {
-	vkQueueWaitIdle( vk.graphicsQueue );
-	if ( !s_readbackMapped || w <= 0 || h <= 0 )
+	if ( w <= 0 || h <= 0 || !VK_FetchLastFrame() )
 	{
 		return;
 	}
