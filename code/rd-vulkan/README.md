@@ -6257,6 +6257,34 @@ like vanilla's, where it showed none before. A pixel comparison with
 vanilla isn't meaningful for this scene, since the fight itself ends
 differently (open point 12). The 14 reference scenes are unchanged.
 
+## Scenes without a world (`RDF_NOWORLDMODEL`): UI models
+
+The character, saber and force-power menus show a 3D model: the UI's
+`ITEM_TYPE_MODEL` items call `RE_RenderScene` with `RDF_NOWORLDMODEL`
+(`ui_shared.cpp`), often with no map loaded. `RE_RenderScene` returned
+early for that flag, so those panels were empty. Now such a scene draws
+its entities (Ghoul2, MD3, ref-entity polys) in its own viewport with no
+world, light grid or fog, as vanilla does.
+
+Two things a second scene in one frame needed:
+- **Depth clear per scene.** Vanilla's `RB_BeginDrawingView` clears depth
+  in the view's rectangle for every scene. rd-vulkan only cleared it when
+  the frame's render pass began, so a model drawn over the menu (or over a
+  paused game's world) would have been depth-tested against the previous
+  scene. Each scene now clears depth in its scissor rectangle
+  (`vkCmdClearAttachments`).
+- **Stream write positions per frame.** The runtime-poly, weather and
+  surface-sprite streams started writing at offset 0 on every
+  `RE_RenderScene`. A second scene in the same frame overwrote vertices the
+  first scene's draws still read when the frame executes. They now reset
+  once per frame (`vk.frameSerial`), like the skin slots and the gore
+  stream.
+
+**Verified** on the character menu (no map, `uimenu characterMenu`):
+rd-vulkan now shows the Twi'lek model like vanilla, the same pose, size
+and lighting; mean difference 2.2 over the whole screen. The 14 reference
+scenes are unchanged.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render

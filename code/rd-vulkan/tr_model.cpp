@@ -1977,18 +1977,19 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( polyPush ), &polyPush );
 	}
 
-	// Reset once per scene, not once per poly/sprite - see POLY_VERTEX_
-	// BUFFER_CAPACITY's comment (tr_local.h): unlike the UI path's
-	// per-frame, many-interleaved-draws cursor, RE_RenderScene draws the
-	// whole queue in one pass here. Shared by both loops below (rather than
-	// each resetting its own) because both write into the same
-	// vk.polyVertexBuffer during command *recording*, but the GPU only
-	// reads it at *execution* time, after every write below has already
-	// happened - two independently-reset cursors could have the sprite
-	// loop's writes silently clobber data an earlier poly draw call still
-	// needs, the same class of bug documented in README.md's "Live
-	// animation" section for Ghoul2's per-instance skin buffers.
-	uint32_t cursor = 0;
+	// The write position in this frame's vk.polyVertexBuffer, shared by
+	// every loop below and kept across the frame's scenes: the buffer is
+	// written while commands are recorded and read only when the frame is
+	// submitted, so a later scene (a menu model over the game view) must not
+	// start again at 0 and overwrite what an earlier draw still needs.
+	static uint32_t s_polyCursor = 0;
+	static uint64_t s_polyCursorFrame = 0;
+	if ( s_polyCursorFrame != vk.frameSerial )
+	{
+		s_polyCursorFrame = vk.frameSerial;
+		s_polyCursor = 0;
+	}
+	uint32_t &cursor = s_polyCursor;
 
 	for ( const VulkanScenePoly &poly : s_scenePolys )
 	{

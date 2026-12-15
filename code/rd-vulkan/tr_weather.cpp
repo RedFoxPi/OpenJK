@@ -730,10 +730,19 @@ void VK_DrawWeatherEffects( const float *mvp, const refdef_t *fd )
 
 	VkCommandBuffer cmd = vk.activeCommandBuffer;
 
-	uint32_t cursor = 0;
+	// This frame's write position in vk.weatherVertexBuffer, kept across the
+	// frame's scenes (the buffer is read only when the frame is submitted).
+	static uint32_t s_weatherCursor = 0;
+	static uint64_t s_weatherCursorFrame = 0;
+	if ( s_weatherCursorFrame != vk.frameSerial )
+	{
+		s_weatherCursorFrame = vk.frameSerial;
+		s_weatherCursor = 0;
+	}
+	uint32_t &cursor = s_weatherCursor;
 	int lastBlendMode = -1;
 	image_t *lastImage = nullptr;
-	uint32_t drawStart = 0;
+	uint32_t drawStart = cursor;
 
 	auto flushDraw = [&]( uint32_t drawEnd )
 	{

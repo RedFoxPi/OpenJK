@@ -1896,7 +1896,16 @@ static void VK_DrawWorldSurfaceSprites( VkCommandBuffer cmd, const refdef_t *fd,
 	const float timeMs = (float)fd->time;
 
 	WorldVertex *out = (WorldVertex *)vk.spriteVertexBufferMapped;
-	uint32_t cursor = 0;
+	// This frame's write position, kept across the frame's scenes (the
+	// buffer is read only when the frame is submitted).
+	static uint32_t s_spriteCursor = 0;
+	static uint64_t s_spriteCursorFrame = 0;
+	if ( s_spriteCursorFrame != vk.frameSerial )
+	{
+		s_spriteCursorFrame = vk.frameSerial;
+		s_spriteCursor = 0;
+	}
+	uint32_t &cursor = s_spriteCursor;
 	std::vector<float> vertAlpha;
 	bool drewAny = false;
 	for ( const WorldSpriteGroup &group : s_spriteGroups )
@@ -3824,6 +3833,16 @@ void VK_DrawWorldFlares( const float *mvp, const refdef_t *fd )
 	flushDraw( cursor );
 }
 
+// Back to the full-screen viewport/scissor after a scene: 2D drawing
+// (RE_StretchPic) that follows in the same frame doesn't set its own.
+static void VK_RestoreFullViewport( VkCommandBuffer cmd )
+{
+	VkViewport fullViewport = { 0, 0, (float)vk.swapchainExtent.width, (float)vk.swapchainExtent.height, 0.0f, 1.0f };
+	VkRect2D fullScissor = { { 0, 0 }, vk.swapchainExtent };
+	vkCmdSetViewport( cmd, 0, 1, &fullViewport );
+	vkCmdSetScissor( cmd, 0, 1, &fullScissor );
+}
+
 void RE_RenderScene( const refdef_t *fd )
 {
 	// RDF_SKYBOXPORTAL: real Quake3/JKA calls RE_RenderScene a *second* time
@@ -3858,7 +3877,17 @@ void RE_RenderScene( const refdef_t *fd )
 	{
 		return;
 	}
-	if ( !vk.frameActive || !s_worldLoaded || ( fd->rdflags & RDF_NOWORLDMODEL ) )
+	if ( !vk.frameActive )
+	{
+		return;
+	}
+	// RDF_NOWORLDMODEL: a scene of entities only, no map geometry - the UI's
+	// 3D model items (the character, saber and force-power menus) and
+	// cgame's own model views. rd-vanilla draws these with no world loaded
+	// at all; here they take the early-out branch after the depth clear
+	// below. A normal scene needs the map.
+	const bool noWorld = ( fd->rdflags & RDF_NOWORLDMODEL ) != 0;
+	if ( !noWorld && !s_worldLoaded )
 	{
 		return;
 	}
@@ -3882,6 +3911,26 @@ void RE_RenderScene( const refdef_t *fd )
 	vkCmdSetViewport( cmd, 0, 1, &viewport );
 	vkCmdSetScissor( cmd, 0, 1, &scissor );
 	VK_SetSceneViewport( viewport );
+
+	// Every scene starts with a fresh depth buffer in its own rectangle,
+	// like rd-vanilla's RB_BeginDrawingView (qglClear of GL_DEPTH_BUFFER_BIT
+	// with the scissor set to the view). The render pass already clears
+	// depth once per frame, which covers a single scene; a second scene in
+	// the same frame (a UI model drawn over the menu, or over a paused
+	// game's world) would otherwise be depth-tested against the first.
+	VkClearAttachment depthClear = {};
+	depthClear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	depthClear.clearValue.depthStencil = { 1.0f, 0 };
+	VkClearRect depthRect = { scissor, 0, 1 };
+	vkCmdClearAttachments( cmd, 1, &depthClear, 1, &depthRect );
+
+	if ( noWorld )
+	{
+		VK_DrawGhoul2Entities( mvp, fd );
+		VK_DrawScenePolys( mvp, fd );
+		VK_RestoreFullViewport( cmd );
+		return;
+	}
 
 	// Sky, drawn first with depth test/write both off (vk.skyPipeline) so it
 	// never occludes or is occluded by anything - normal depth-tested world
@@ -4566,10 +4615,7 @@ void RE_RenderScene( const refdef_t *fd )
 	// (RE_StretchPic) that follows this scene render within the same frame -
 	// it doesn't set its own, it relies on whatever RE_BeginFrame or the
 	// last RE_RenderScene left bound.
-	VkViewport fullViewport = { 0, 0, (float)vk.swapchainExtent.width, (float)vk.swapchainExtent.height, 0.0f, 1.0f };
-	VkRect2D fullScissor = { { 0, 0 }, vk.swapchainExtent };
-	vkCmdSetViewport( cmd, 0, 1, &fullViewport );
-	vkCmdSetScissor( cmd, 0, 1, &fullScissor );
+	VK_RestoreFullViewport( cmd );
 }
 
 // Used only by tr_weather.cpp's VK_SetTempGlobalFogColor - see that
