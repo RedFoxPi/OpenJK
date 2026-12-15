@@ -6165,9 +6165,43 @@ link: `tess`, `glConfig`, `R_AddDrawSurf`, `R_FogParmsMatch`,
 `RB_CheckOverflow` and `R_SetupEntityLighting`. Those stay as long as the
 vanilla files are compiled unmodified.
 
-Next steps, from the plan this started: GPU skinning (the bone matrices
-are a plain per-model array now, ready to upload), drawing at the LOD the
-core picks (bones already follow it), and drawing skin gore.
+## GPU skinning measured, not done; the skin-slot limit fixed
+
+The plan after the vanilla Ghoul2 core was GPU skinning, measured first.
+`perf` on academy1 (the scene with the most NPCs, about 20): rd-vulkan
+is 1.9% of the CPU time, 74% is lavapipe's rasteriser. Skinning
+(`VK_SkinGhoul2Model`, inlined into `VK_DrawGhoul2Entities`) is 1.1%, about
+0.4 ms of a 32 ms frame. Doing it on the GPU would need a second descriptor
+set on every world pipeline (world geometry included, since a descriptor a
+shader references must be bound), vertex pulling in `world.vert`, and
+either `deformVertexes` in the shader too or CPU skinning kept for
+force-power shells, whose deforms work on the skinned vertices. That's a
+large change for the measured gain, so it was decided against for now. A
+profile on real GPU hardware showing CPU-bound frames would reopen it.
+
+What GPU skinning would also have removed is a real limit. A cached model
+(one `.glm` with one skin) had 8 vertex-buffer slots per frame in flight,
+and the 9th and later instances drawn in a frame reused a slot already
+written that frame. Every draw executes only at submit, so those instances
+were drawn with another instance's pose. The round-robin was also reset
+once per *scene*, so a frame with two scenes (a sky portal and the main
+view) reused slots across them the same way.
+
+Now slots are handed out per frame (`vk.frameSerial`, counted in
+`RE_EndFrame`) from chunks of 8 slots per frame in flight. A model gets
+another chunk when a frame needs more (`VK_AllocGhoul2SkinSlot`); chunks
+live until the model is freed, so no buffer the GPU may still read is
+destroyed.
+
+**Verified** on a scripted t2_rancor scene with twelve spawned
+stormtroopers that the companion Jedi fights. Game state is the same for
+the previous and the new build (same seed and inputs), so the pictures
+differ only in drawing. The previous build drew several dead troopers
+standing (other instances' poses); the new one draws them where they lie,
+as vanilla does. The 14 reference scenes are unchanged.
+
+Next: drawing skin gore, and drawing the LOD the core picks (the bones
+already follow it).
 
 ## What's actually implemented
 

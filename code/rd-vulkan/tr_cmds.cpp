@@ -474,6 +474,7 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 	vk.frameActive = false;
 	vk.activeCommandBuffer = VK_NULL_HANDLE;
 	vk.currentFrame = ( vk.currentFrame + 1 ) % VK_FRAMES_IN_FLIGHT;
+	vk.frameSerial++;
 	if ( s_frameStats.started )
 	{
 		s_frameStats.endUs += VK_ElapsedUs( endStart );

@@ -122,20 +122,25 @@ struct GhoulSkinVertex
 	float boneWeight[iMAX_G2_BONEWEIGHTS_PER_VERT];
 };
 
-// How many independent poses one cached model's vertex buffer can hold at
-// once - see VulkanGhoul2Model::vertexBuffer's comment for why a model
-// needs more than one. Chosen generously for "a handful of the same NPC
-// visible at once" test scenes, not derived from any hard engine limit.
-// Instances per model per frame; each frame in flight has its own slots,
-// since the GPU may still read the previous frame's.
-static const uint32_t GHOUL2_SKIN_SLOTS_PER_FRAME = 8;
-static const uint32_t GHOUL2_SKIN_SLOTS_PER_MODEL = GHOUL2_SKIN_SLOTS_PER_FRAME * VK_FRAMES_IN_FLIGHT;
+// Skinned vertices of one model, for GHOUL2_SKIN_SLOTS_PER_CHUNK instances
+// per frame in flight (each frame in flight has its own slots, since the GPU
+// may still read the previous frame's). A model gets another chunk when a
+// frame draws more instances of it than its chunks hold; chunks live until
+// the model is freed, so a buffer the GPU may still read is never destroyed
+// early.
+static const uint32_t GHOUL2_SKIN_SLOTS_PER_CHUNK = 8;
+struct GhoulSkinChunk
+{
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	void *mapped = nullptr;
+};
 
 struct VulkanGhoul2Model
 {
 	std::vector<GhoulSurfaceDraw> surfaces;
-	// Sized for GHOUL2_SKIN_SLOTS_PER_MODEL independent copies of this
-	// model's vertex data, not just one: two entities sharing this one cached model
+	// One slot of skinned vertex data per drawn instance per frame, not one
+	// shared copy: two entities sharing this one cached model
 	// (keyed by file+skin - see s_ghoul2ModelsByKey's comment, not by
 	// entity) can legitimately be at two different frames in the same
 	// drawn scene, and a *single* shared buffer would be a real bug, not
@@ -144,28 +149,22 @@ struct VulkanGhoul2Model
 	// land last, because a Vulkan command buffer's recorded commands don't
 	// actually execute until the whole buffer is submitted - by then every
 	// CPU memcpy this frame has already happened. Writing each entity's
-	// skin to its own byte range (see nextSkinSlot) instead of the same one
+	// skin to its own slot (see VK_AllocGhoul2SkinSlot) instead of the same one
 	// avoids that entirely. Host-visible/coherent and persistently mapped
 	// (unlike tr_world.cpp's device-local geometry, which never changes
 	// post-upload), since VK_SkinGhoul2Model rewrites a slot's contents
 	// from the CPU on every draw, not just once at load time.
-	VkBuffer vertexBuffer = VK_NULL_HANDLE;
-	VkDeviceMemory vertexBufferMemory = VK_NULL_HANDLE;
-	void *vertexBufferMapped = nullptr;
+	std::vector<GhoulSkinChunk> skinChunks;
 	VkBuffer indexBuffer = VK_NULL_HANDLE;
 	VkDeviceMemory indexBufferMemory = VK_NULL_HANDLE;
-	// Parallel to one slot's worth of the vertex buffer's contents - see
+	// Parallel to one slot's worth of skinned vertices - see
 	// GhoulSkinVertex. skinSource.size() vertices per slot.
 	std::vector<GhoulSkinVertex> skinSource;
-	// Round-robins across this model's GHOUL2_SKIN_SLOTS_PER_MODEL vertex-
-	// buffer slots, one per drawn sub-model instance this frame - reset to
-	// 0 at the top of VK_DrawGhoul2Entities. Wrapping past
-	// GHOUL2_SKIN_SLOTS_PER_MODEL distinct simultaneous instances of the
-	// *same* cached model in one frame reuses an already-drawn-this-frame
-	// slot (a stale-for-one-frame pose on an instance beyond the 8th, not a
-	// crash or corruption) - accepted as a rare-scene edge case rather than
-	// an unbounded dynamic allocation.
-	uint32_t nextSkinSlot = 0;
+	// Instances drawn in frame skinFrameSerial (vk.frameSerial) - all
+	// scenes of a frame count, since every draw of the frame executes only
+	// when the frame is submitted.
+	uint32_t skinSlotsUsed = 0;
+	uint64_t skinFrameSerial = 0;
 	// Baked-default G2SURFACEFLAG_* flags, indexed by the same original
 	// mdxmSurfHierarchy_t index (thisSurfaceIndex) GhoulSurfaceDraw::surfIndex
 	// carries - for the visible-surface walk (VK_GetGhoul2VisibleSurfaces).
@@ -871,23 +870,6 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	model.surfaceFlags = std::move( surfaceFlags );
 	model.surfaceChildren = std::move( surfaceChildren );
 
-	// Sized for GHOUL2_SKIN_SLOTS_PER_MODEL independent slots - see
-	// VulkanGhoul2Model::vertexBuffer's comment for why one slot isn't
-	// enough once animation is live. Host-visible/coherent and persistently
-	// mapped, not device-local like tr_world.cpp's static geometry -
-	// VK_SkinGhoul2Model rewrites a slot's contents directly from the CPU
-	// on every draw, so there's no benefit to device-local memory's faster
-	// GPU-side read here, only the cost of a staging-buffer round trip on
-	// every re-skin. Slots start uninitialized: VK_SkinGhoul2Model fully
-	// rewrites a slot (every WorldVertex field, colour included - see its
-	// comment) before any draw reads it.
-	VkDeviceSize slotSize = model.skinSource.size() * sizeof( WorldVertex );
-	VkDeviceSize vbSize = slotSize * GHOUL2_SKIN_SLOTS_PER_MODEL;
-	VK_CreateBuffer( vbSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-		&model.vertexBuffer, &model.vertexBufferMemory );
-	vkMapMemory( vk.device, model.vertexBufferMemory, 0, vbSize, 0, &model.vertexBufferMapped );
-
 	VK_UploadDeviceLocalBuffer( cpuIndexes.data(), cpuIndexes.size() * sizeof( uint32_t ),
 		VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &model.indexBuffer, &model.indexBufferMemory );
 
@@ -1264,19 +1246,59 @@ bool VK_ModelBounds( qhandle_t handle, float mins[3], float maxs[3] )
 	return true;
 }
 
+// One instance's skinned-vertex slot for this frame: the chunk's buffer and
+// the slot's byte offset in it (for vkCmdBindVertexBuffers), and its mapped
+// vertices (for VK_SkinGhoul2Model and deforms).
+struct GhoulSkinSlot
+{
+	VkBuffer buffer;
+	VkDeviceSize offset;
+	WorldVertex *verts;
+};
+
+// Hands out the next free slot of this frame, adding a chunk when all of the
+// model's chunks are taken. Host-visible/coherent and persistently mapped,
+// not device-local like tr_world.cpp's static geometry: VK_SkinGhoul2Model
+// rewrites a slot from the CPU on every draw. Slots start uninitialized;
+// VK_SkinGhoul2Model writes every field before a draw reads it.
+static GhoulSkinSlot VK_AllocGhoul2SkinSlot( VulkanGhoul2Model &model )
+{
+	if ( model.skinFrameSerial != vk.frameSerial )
+	{
+		model.skinFrameSerial = vk.frameSerial;
+		model.skinSlotsUsed = 0;
+	}
+	const uint32_t instance = model.skinSlotsUsed++;
+	const uint32_t chunkIndex = instance / GHOUL2_SKIN_SLOTS_PER_CHUNK;
+	const VkDeviceSize slotSize = model.skinSource.size() * sizeof( WorldVertex );
+	if ( chunkIndex >= model.skinChunks.size() )
+	{
+		GhoulSkinChunk chunk;
+		const VkDeviceSize chunkSize = slotSize * GHOUL2_SKIN_SLOTS_PER_CHUNK * VK_FRAMES_IN_FLIGHT;
+		VK_CreateBuffer( chunkSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			&chunk.buffer, &chunk.memory );
+		vkMapMemory( vk.device, chunk.memory, 0, chunkSize, 0, &chunk.mapped );
+		model.skinChunks.push_back( chunk );
+	}
+	const GhoulSkinChunk &chunk = model.skinChunks[chunkIndex];
+	const VkDeviceSize slot = (VkDeviceSize)vk.currentFrame * GHOUL2_SKIN_SLOTS_PER_CHUNK + instance % GHOUL2_SKIN_SLOTS_PER_CHUNK;
+	GhoulSkinSlot result;
+	result.buffer = chunk.buffer;
+	result.offset = slot * slotSize;
+	result.verts = (WorldVertex *)( (byte *)chunk.mapped + result.offset );
+	return result;
+}
+
 // Recomputes one model instance's vertex buffer for a given pose - linear
 // blend skinning, weighted sum of (bone.matrix applied to bindPos) over
 // each vertex's up-to-4 weighted bones, as rd-vanilla's RB_SurfaceGhoul
 // (tr_ghoul2.cpp) does: the pose matrices are the bone cache's EvalRender
 // output (G2Core_EvalRenderBones, one per skeleton bone), which already
 // includes BasePoseMatInv.
-// Writes into the given slot's byte range of model.vertexBufferMapped
-// (slot < GHOUL2_SKIN_SLOTS_PER_MODEL) rather than always slot 0 - see
-// VulkanGhoul2Model::vertexBuffer's comment for why a single shared slot
-// stopped being safe once animation went live.
-static void VK_SkinGhoul2Model( VulkanGhoul2Model &model, const std::vector<mdxaBone_t> &pose, uint32_t slot )
+// Writes the instance's own slot (VK_AllocGhoul2SkinSlot).
+static void VK_SkinGhoul2Model( const VulkanGhoul2Model &model, const std::vector<mdxaBone_t> &pose, WorldVertex *out )
 {
-	WorldVertex *out = (WorldVertex *)model.vertexBufferMapped + (size_t)slot * model.skinSource.size();
 	for ( size_t v = 0; v < model.skinSource.size(); v++ )
 	{
 		const GhoulSkinVertex &sv = model.skinSource[v];
@@ -1360,8 +1382,11 @@ void VK_ShutdownGhoul2Models( bool restarting )
 	s_customShaderDraws.clear();
 	for ( VulkanGhoul2Model &model : s_ghoul2Models )
 	{
-		if ( model.vertexBuffer ) vkDestroyBuffer( vk.device, model.vertexBuffer, nullptr );
-		if ( model.vertexBufferMemory ) vkFreeMemory( vk.device, model.vertexBufferMemory, nullptr );
+		for ( GhoulSkinChunk &chunk : model.skinChunks )
+		{
+			vkDestroyBuffer( vk.device, chunk.buffer, nullptr );
+			vkFreeMemory( vk.device, chunk.memory, nullptr );
+		}
 		if ( model.indexBuffer ) vkDestroyBuffer( vk.device, model.indexBuffer, nullptr );
 		if ( model.indexBufferMemory ) vkFreeMemory( vk.device, model.indexBufferMemory, nullptr );
 	}
@@ -3261,14 +3286,6 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 	// The view the vanilla Ghoul2 core culls and picks LODs against.
 	G2Core_SetView( *fd, VK_GetDistanceCull() );
 
-	// Reset every cached model's skin-slot round-robin once per drawn scene
-	// (not once per sub-model draw below) - see VulkanGhoul2Model::
-	// vertexBuffer's comment for why each drawn sub-model instance needs
-	// its own slot within a shared cache entry's buffer this frame.
-	for ( VulkanGhoul2Model &model : s_ghoul2Models )
-	{
-		model.nextSkinSlot = 0;
-	}
 
 	// Ghoul2 meshes reuse the world pipeline/vertex format wholesale (see
 	// this file's header comment) rather than a dedicated model pipeline -
@@ -3446,15 +3463,14 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				continue;
 			}
 
-			uint32_t skinSlot = vk.currentFrame * GHOUL2_SKIN_SLOTS_PER_FRAME + model.nextSkinSlot;
-			model.nextSkinSlot = ( model.nextSkinSlot + 1 ) % GHOUL2_SKIN_SLOTS_PER_FRAME;
+			const GhoulSkinSlot skinSlot = VK_AllocGhoul2SkinSlot( model );
 
 			// Visible surfaces (vanilla's RenderSurfaces walk), and the
 			// skinning matrices of the bones they use (EvalRender).
 			VK_GetGhoul2VisibleSurfaces( model, g2Instance, visibleSurfaces );
 			std::vector<mdxaBone_t> pose;
 			G2Core_EvalRenderBones( g2Instance, G2Core_ModelLod( subModelIdx ), visibleSurfaces, pose );
-			VK_SkinGhoul2Model( model, pose, skinSlot );
+			VK_SkinGhoul2Model( model, pose, skinSlot.verts );
 			const CustomShaderDraw *custom = ent.customShader ? VK_GetCustomShaderDraw( ent.customShader ) : nullptr;
 			if ( custom && custom->deforms )
 			{
@@ -3469,8 +3485,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 						localAxis[a][c] = DotProduct( fd->viewaxis[a], ent.axis[c] );
 					}
 				}
-				WorldVertex *slotVerts = (WorldVertex *)model.vertexBufferMapped + (size_t)skinSlot * model.skinSource.size();
-				VK_ApplyVertexDeforms( *custom->deforms, slotVerts, model.skinSource.size(), nullptr, 0, localAxis, currentTime );
+				VK_ApplyVertexDeforms( *custom->deforms, skinSlot.verts, model.skinSource.size(), nullptr, 0, localAxis, currentTime );
 			}
 			// Full push constant struct (mvp + camPos + fogColor), both
 			// stages - matching vk.worldPipelineLayout's actual range (see
@@ -3502,8 +3517,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 				0, sizeof( entityPush ), &entityPush );
 
-			VkDeviceSize vertexOffset = (VkDeviceSize)skinSlot * model.skinSource.size() * sizeof( WorldVertex );
-			vkCmdBindVertexBuffers( cmd, 0, 1, &model.vertexBuffer, &vertexOffset );
+			vkCmdBindVertexBuffers( cmd, 0, 1, &skinSlot.buffer, &skinSlot.offset );
 			vkCmdBindIndexBuffer( cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
 
 			for ( const GhoulSurfaceDraw &surface : model.surfaces )

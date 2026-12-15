@@ -513,6 +513,8 @@ typedef struct
 
 	vkFrame_t frames[VK_FRAMES_IN_FLIGHT];
 	uint32_t currentFrame = 0;
+	// Counts frames ended (RE_EndFrame), for per-frame bookkeeping.
+	uint64_t frameSerial = 0;
 	uint32_t currentSwapchainImage = 0;
 	VkCommandBuffer activeCommandBuffer = VK_NULL_HANDLE;
 	bool frameActive = false;
