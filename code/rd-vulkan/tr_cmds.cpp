@@ -659,6 +659,50 @@ static bool VK_FetchLastFrame( void )
 	return true;
 }
 
+bool VK_CopyLastFrameToImage( image_t *dst )
+{
+	vkQueueWaitIdle( vk.graphicsQueue );
+	if ( !s_lastFrameValid || !dst || dst->width != (int)vk.swapchainExtent.width || dst->height != (int)vk.swapchainExtent.height )
+	{
+		return false;
+	}
+	VkFormatProperties props;
+	vkGetPhysicalDeviceFormatProperties( vk.physicalDevice, vk.swapchainFormat, &props );
+	if ( !( props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT ) )
+	{
+		return false;
+	}
+	VkCommandBuffer cmd = VK_BeginOneShotCommands();
+	VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	toDst.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	toDst.image = dst->image;
+	toDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	toDst.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &toDst );
+	// A blit, not a copy: it converts the swapchain's channel order.
+	VkImageBlit blit = {};
+	blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	blit.srcOffsets[1] = { dst->width, dst->height, 1 };
+	blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	blit.dstOffsets[1] = { dst->width, dst->height, 1 };
+	vkCmdBlitImage( cmd, s_lastFrameImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST );
+	VkImageMemoryBarrier toRead = toDst;
+	toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &toRead );
+	VK_EndOneShotCommands( cmd );
+	return true;
+}
+
 // Fetches one RGB (3 bytes/pixel) pixel from the readback image, converting
 // from whatever channel order the swapchain format actually uses.
 static void VK_ReadbackPixelRGB( uint32_t x, uint32_t y, byte out[3] )

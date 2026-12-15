@@ -193,6 +193,15 @@
       "notes": "The same attack with gore marks on (the default): skin gore is drawn. The fight's outcome differs from vanilla's (rd-vulkan README, open point 12); this guards rd-vulkan's own result."
     },
     {
+      "id": "sp_hoth2_cloak",
+      "binary": "sp",
+      "map": "hoth2",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "con_notifytime": 0, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 200},
+      "script": ["notarget", "npc spawn shadowtrooper", "waittime 3500"],
+      "notes": "Cloak refraction: a shadowtrooper cloaks when it spawns (customShader 2, vanilla's distortion marker) - its surfaces mark the stencil, then the centre of the screen is copied and drawn stretched where it's marked. notarget keeps it from attacking (which uncloaks it)."
+    },
+    {
       "id": "mp_ctf1_spawn",
       "binary": "mp",
       "map": "ctf1",

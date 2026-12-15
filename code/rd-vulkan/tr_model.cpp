@@ -464,6 +464,12 @@ static std::map<std::pair<image_t *, bool>, VkDescriptorSet> s_modelStageDescrip
 // scaled to fill it, so the model's 0..1 texture coordinates span the
 // captured region as in vanilla.
 static image_t *s_screenImage = nullptr;
+// The cloak refraction's state: set when cloaked surfaces marked the
+// stencil, and the screen copy VK_DrawDistortionFill draws.
+static bool s_distortionStencilled = false;
+static image_t *s_distortionImage = nullptr;
+// The screen dissolve's copy of the old screen (RE_InitDissolve).
+static image_t *s_dissolveImage = nullptr;
 
 // See VK_GetCustomShaderDraw.
 struct CustomShaderDraw
@@ -1415,6 +1421,8 @@ void VK_ShutdownGhoul2Models( bool restarting )
 	// away with the renderer (vid_restart recreates it).
 	s_modelStageDescriptorSets.clear();
 	s_screenImage = nullptr;	// in vk.images, freed with them
+	s_distortionImage = nullptr;
+	s_dissolveImage = nullptr;	// a running dissolve stops drawing
 	s_customShaderDraws.clear();
 	for ( VulkanGhoul2Model &model : s_ghoul2Models )
 	{
@@ -3549,7 +3557,7 @@ void VK_DrawDistortionEntities( const float *mvp, const refdef_t *fd, const VkVi
 		std::vector<byte> black( 256 * 256 * 4, 0 );
 		image_t *img = new image_t();
 		img->name = "*screen";
-		VK_UploadImage( img, black.data(), 256, 256 );
+		VK_UploadImage( img, black.data(), 256, 256, false, true );
 		vk.images.push_back( img );
 		s_screenImage = img;
 	}
@@ -3706,6 +3714,330 @@ void VK_DrawStencilShadows( const float *mvp )
 	vkCmdDraw( cmd, 6, 1, (uint32_t)volumeCount, 0 );
 	vk.lastBoundPipeline = VK_NULL_HANDLE;
 	s_shadowVerts.clear();
+}
+
+// The cloak refraction: rd-vanilla's RB_CaptureScreenImage +
+// RB_DistortionFill (tr_shadows.cpp), once a scene's cloaked surfaces have
+// marked the stencil. The centre of the screen - the largest power of two
+// up to 2048 that fits each way, 512x512 at 800x600 - is copied, then
+// drawn over the whole view where the stencil is set, its texture
+// coordinates slowly stretching with time (or by vk_distortionStretch): an
+// opaque pass, then (without overrides) a second one blended at alpha 0.5
+// (or the "negate" blend). In vanilla's own ortho projection, which puts
+// the top edge 32 pixels below the screen's.
+
+void VK_DrawDistortionFill( const refdef_t *fd, const VkViewport &viewport, const VkRect2D &scissor )
+{
+	if ( !s_distortionStencilled || !vk.frameActive )
+	{
+		s_distortionStencilled = false;
+		return;
+	}
+	s_distortionStencilled = false;
+	const int vidWidth = (int)vk.swapchainExtent.width, vidHeight = (int)vk.swapchainExtent.height;
+	int radX = std::min( 2048, vk.glConfig.maxTextureSize ), radY = radX;
+	while ( vidWidth < radX ) radX /= 2;
+	while ( vidHeight < radY ) radY /= 2;
+	if ( !s_distortionImage || s_distortionImage->width != radX || s_distortionImage->height != radY )
+	{
+		// Kept in vk.images (freed with them); a new size gets a new image.
+		std::vector<byte> black( (size_t)radX * radY * 4, 0 );
+		s_distortionImage = new image_t();
+		s_distortionImage->name = "*distortion";
+		VK_UploadImage( s_distortionImage, black.data(), radX, radY, false, true );
+		vk.images.push_back( s_distortionImage );
+	}
+	// GL's bottom-up rectangle, clamped as vanilla, then top-down.
+	int cX = vidWidth / 2 - radX / 2, cY = vidHeight / 2 - radY / 2;
+	if ( cX + radX > vidWidth ) cX = vidWidth - radX; else if ( cX < 0 ) cX = 0;
+	if ( cY + radY > vidHeight ) cY = vidHeight - radY; else if ( cY < 0 ) cY = 0;
+	VK_CaptureScreenRegion( cX, vidHeight - cY - radY, radX, radY, s_distortionImage, viewport, scissor );
+	VkCommandBuffer cmd = vk.activeCommandBuffer;
+
+	const float t = (float)fd->time;
+	auto quad = [&]( float alpha, float spost, float spost2, PolyVertex *v )
+	{
+		// glOrtho( 0, W, H, 32, -1, 1 ): x 0..W -> -1..1, y H -> -1, 32 -> 1.
+		const float x[4] = { 0, 0, (float)vidWidth, (float)vidWidth };
+		const float y[4] = { 0, (float)vidHeight, (float)vidHeight, 0 };
+		const float s[4] = { spost2, spost2, 1 - spost2, 1 - spost2 };
+		const float tc[4] = { 1 - spost, spost, spost, 1 - spost };
+		PolyVertex c[4];
+		for ( int i = 0; i < 4; i++ )
+		{
+			c[i] = {};
+			c[i].pos[0] = 2.0f * x[i] / vidWidth - 1.0f;
+			c[i].pos[1] = 2.0f * ( y[i] - vidHeight ) / ( 32.0f - vidHeight ) - 1.0f;
+			c[i].uv[0] = s[i];
+			c[i].uv[1] = tc[i];
+			c[i].color[0] = c[i].color[1] = c[i].color[2] = 1.0f;
+			c[i].color[3] = alpha;
+		}
+		const int order[6] = { 0, 1, 2, 0, 2, 3 };
+		for ( int i = 0; i < 6; i++ )
+		{
+			v[i] = c[order[i]];
+		}
+	};
+	PolyVertex verts[12];
+	float spost, spost2;
+	if ( vk_distortionStretch )
+	{
+		spost = spost2 = vk_distortionStretch;
+	}
+	else
+	{
+		spost = fabsf( sinf( t * 0.0005f ) ) * 0.2f;
+		spost2 = fabsf( sinf( t * 0.0005f ) ) * 0.08f;
+	}
+	const float alpha = vk_distortionAlpha;
+	quad( alpha, spost, spost2, verts );
+	const bool second = vk_distortionAlpha == 1.0f && vk_distortionStretch == 0.0f;
+	float alpha2 = 0.5f;
+	if ( second )
+	{
+		alpha2 = vk_distortionNegate ? 0.8f : 0.5f;
+		quad( alpha2, fabsf( sinf( t * 0.0008f ) ) * 0.08f, fabsf( sinf( t * 0.0008f ) ) * 0.2f, verts + 6 );
+	}
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceSize offset = 0;
+	byte *dst = VK_AllocGoreStream( sizeof( verts ), &buffer, &offset );
+	memcpy( dst, verts, sizeof( verts ) );
+	static const float identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	vkPolyPushConstants_t push;
+	VK_PolyPushIdentity( push, identity );
+	vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineLayout, 0, 1, &s_distortionImage->descriptorSet, 0, nullptr );
+	vkCmdBindVertexBuffers( cmd, 0, 1, &buffer, &offset );
+	vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( push ), &push );
+	// GLS_SRCBLEND_SRC_ALPHA|GLS_DSTBLEND_SRC_ALPHA, or no blending at 1.0.
+	vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, alpha != 1.0f
+		? VK_GetStencilFillPipeline( true, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_SRC_ALPHA )
+		: VK_GetStencilFillPipeline( false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO ) );
+	vkCmdDraw( cmd, 6, 1, 0, 0 );
+	if ( second )
+	{
+		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_distortionNegate
+			? VK_GetStencilFillPipeline( true, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR )
+			: VK_GetStencilFillPipeline( true, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_SRC_ALPHA ) );
+		vkCmdDraw( cmd, 6, 1, 6, 0 );
+	}
+	vk.lastBoundPipeline = VK_NULL_HANDLE;
+}
+
+// ---- Screen dissolve -------------------------------------------------------
+// rd-vanilla's RE_InitDissolve / RE_ProcessDissolve (tr_draw.cpp): when a
+// level has loaded, an in-game cinematic ends or a script sends
+// `endscreendissolve`, the last frame is kept and, over the next 0.75 s
+// (real time), wiped away to the new one -
+// left, right, up or down behind a fuzzy edge (textures/common/dissolve),
+// or through a growing iris (gfx/2d/iris_mono); "circular extro" shrinks an
+// inverse iris (iris_mono_rev). Drawn after the game's 3D view, before the
+// menus (cl_scrn.cpp). Vanilla's mask is the depth buffer: cleared, then
+// the edge sprite (alpha test LT_80) and black quads write depth without
+// colour wherever the old screen still shows, then the old screen is drawn
+// with depth EQUAL. Same here, on the 640x480 virtual screen.
+enum
+{
+	DISSOLVE_RT_TO_LT, DISSOLVE_LT_TO_RT, DISSOLVE_TP_TO_BT, DISSOLVE_BT_TO_TP, DISSOLVE_CIRCULAR_OUT,
+	DISSOLVE_RAND_LIMIT,
+	DISSOLVE_CIRCULAR_IN
+};
+static struct
+{
+	image_t *sprite = nullptr;	// the fuzzy edge or the iris
+	int startTime = 0;			// 0 = none running
+	int type = 0;
+	bool touchNeeded = false;
+} s_dissolve;
+
+qboolean RE_InitDissolve( qboolean bForceCircularExtroWipe )
+{
+	if ( !vk.registered )
+	{
+		return qfalse;
+	}
+	s_dissolve.startTime = 0;
+	const int w = (int)vk.swapchainExtent.width, h = (int)vk.swapchainExtent.height;
+	if ( !s_dissolveImage || s_dissolveImage->width != w || s_dissolveImage->height != h )
+	{
+		// The old screen, kept in vk.images (freed with them); alpha 1 as
+		// vanilla stomps it to 255.
+		std::vector<byte> black( (size_t)w * h * 4, 0 );
+		s_dissolveImage = new image_t();
+		s_dissolveImage->name = "*DissolveImage";
+		VK_UploadImage( s_dissolveImage, black.data(), w, h, false, true );
+		vk.images.push_back( s_dissolveImage );
+	}
+	if ( !VK_CopyLastFrameToImage( s_dissolveImage ) )
+	{
+		return qfalse;
+	}
+	s_dissolve.type = Q_irand( 0, DISSOLVE_RAND_LIMIT - 1 );
+	if ( bForceCircularExtroWipe )
+	{
+		s_dissolve.type = DISSOLVE_CIRCULAR_IN;
+	}
+	// Vanilla primes iris_mono_rev whatever the type, for the circular
+	// extro at the end of the game.
+	s_dissolve.sprite = VK_FindImage( "gfx/2d/iris_mono_rev", false );
+	if ( s_dissolve.type == DISSOLVE_CIRCULAR_OUT )
+	{
+		s_dissolve.sprite = VK_FindImage( "gfx/2d/iris_mono", false );
+	}
+	else if ( s_dissolve.type != DISSOLVE_CIRCULAR_IN )
+	{
+		s_dissolve.sprite = VK_FindImage( "textures/common/dissolve", false );
+	}
+	if ( !s_dissolve.sprite )
+	{
+		return qfalse;
+	}
+	s_dissolve.startTime = ri.Milliseconds();	// restarted at the first draw
+	s_dissolve.touchNeeded = true;
+	return qtrue;
+}
+
+qboolean RE_ProcessDissolve( void )
+{
+	if ( !s_dissolve.startTime )
+	{
+		return qfalse;
+	}
+	if ( s_dissolve.touchNeeded )
+	{
+		// Counted from the first frame drawn, not from the (possibly slow)
+		// level start that set it up.
+		s_dissolve.touchNeeded = false;
+		s_dissolve.startTime = ri.Milliseconds();
+	}
+	const int percent = (int)( ( ri.Milliseconds() - s_dissolve.startTime ) * 100 / ( 1000.0f * 0.75f ) );
+	if ( percent > 100 )
+	{
+		s_dissolve.startTime = 0;
+		return qfalse;
+	}
+	if ( !vk.frameActive || !s_dissolveImage )
+	{
+		return qfalse;
+	}
+
+	// Quads in vanilla's order (TL, TR, BR, BL; texture 0,0 1,0 1,1 0,1),
+	// virtual-screen coordinates. The images' pixel sizes are vanilla's:
+	// iWidth/iHeight the screen, the sprite's width its edge's thickness.
+	struct DissolveQuad { float x[4], y[4]; image_t *img; int pass; };	// pass 0 sprite mask, 1 black mask, 2 old screen
+	DissolveQuad quads[6];
+	int numQuads = 0;
+	auto add = [&]( float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, image_t *img, int pass )
+	{
+		DissolveQuad &q = quads[numQuads++];
+		q.x[0] = x0; q.y[0] = y0; q.x[1] = x1; q.y[1] = y1; q.x[2] = x2; q.y[2] = y2; q.x[3] = x3; q.y[3] = y3;
+		q.img = img;
+		q.pass = pass;
+	};
+	const float iWidth = (float)s_dissolveImage->width, iHeight = (float)s_dissolveImage->height;
+	const float xs = (float)SCREEN_WIDTH / iWidth, ys = (float)SCREEN_HEIGHT / iHeight;
+	const float spriteW = (float)s_dissolve.sprite->width;
+	const float overlap = 2.0f;	// iSAFETY_SPRITE_OVERLAP
+	image_t *sprite = s_dissolve.sprite;
+	switch ( s_dissolve.type )
+	{
+	case DISSOLVE_RT_TO_LT:
+	{
+		const float b = iWidth - ( ( iWidth + spriteW ) * percent ) / 100.0f;
+		add( xs * b, 0, xs * ( b + spriteW ), 0, xs * ( b + spriteW ), ys * iHeight, xs * b, ys * iHeight, sprite, 0 );
+		add( 0, 0, xs * ( b + overlap ), 0, xs * ( b + overlap ), ys * iHeight, 0, ys * iHeight, nullptr, 1 );
+		break;
+	}
+	case DISSOLVE_LT_TO_RT:
+	{
+		const float b = ( ( iWidth + 2 * spriteW ) * percent ) / 100.0f - spriteW;
+		add( xs * ( b + spriteW ), 0, xs * b, 0, xs * b, ys * iHeight, xs * ( b + spriteW ), ys * iHeight, sprite, 0 );
+		add( xs * ( b + spriteW - overlap ), 0, xs * iWidth, 0, xs * iWidth, ys * iHeight, xs * ( b + spriteW - overlap ), ys * iHeight, nullptr, 1 );
+		break;
+	}
+	case DISSOLVE_TP_TO_BT:
+	{
+		const float b = ( ( iHeight + 2 * spriteW ) * percent ) / 100.0f - spriteW;
+		add( 0, ys * ( b + spriteW ), 0, ys * b, xs * iWidth, ys * b, xs * iWidth, ys * ( b + spriteW ), sprite, 0 );
+		add( 0, ys * ( b + spriteW - overlap ), xs * iWidth, ys * ( b + spriteW - overlap ), xs * iWidth, ys * iHeight, 0, ys * iHeight, nullptr, 1 );
+		break;
+	}
+	case DISSOLVE_BT_TO_TP:
+	{
+		const float b = iHeight - ( ( iHeight + spriteW ) * percent ) / 100.0f;
+		add( 0, ys * b, 0, ys * ( b + spriteW ), xs * iWidth, ys * ( b + spriteW ), xs * iWidth, ys * b, sprite, 0 );
+		add( 0, 0, xs * iWidth, 0, xs * iWidth, ys * ( b + overlap ), 0, ys * ( b + overlap ), nullptr, 1 );
+		break;
+	}
+	case DISSOLVE_CIRCULAR_IN:
+	case DISSOLVE_CIRCULAR_OUT:
+	{
+		const float zoom = ( iWidth * 0.8f * ( s_dissolve.type == DISSOLVE_CIRCULAR_IN ? 100 - percent : percent ) ) / 100.0f;
+		const float x0 = xs * ( (int)iWidth / 2 - zoom ), y0 = ys * ( (int)iHeight / 2 - zoom );
+		const float x1 = xs * ( (int)iWidth / 2 + zoom ), y2 = ys * ( (int)iHeight / 2 + zoom );
+		add( x0, y0, x1, y0, x1, y2, x0, y2, sprite, 0 );
+		if ( s_dissolve.type == DISSOLVE_CIRCULAR_OUT )
+		{
+			// The rest of the screen round the iris: left, right, top,
+			// bottom.
+			const float W = xs * iWidth, H = ys * iHeight;
+			add( 0, 0, x0 + overlap, 0, x0 + overlap, H, 0, H, nullptr, 1 );
+			add( x1 - overlap, 0, W, 0, W, H, x1 - overlap, H, nullptr, 1 );
+			add( x0 - overlap, 0, x1 + overlap, 0, x1 + overlap, y0 + overlap, x0 - overlap, y0 + overlap, nullptr, 1 );
+			add( x0 - overlap, y2 - overlap, x1 + overlap, y2 - overlap, x1 + overlap, H, x0 - overlap, H, nullptr, 1 );
+		}
+		break;
+	}
+	}
+	add( 0, 0, xs * iWidth, 0, xs * iWidth, ys * iHeight, 0, ys * iHeight, s_dissolveImage, 2 );
+
+	std::vector<PolyVertex> verts( (size_t)numQuads * 6 );
+	static const float quadU[4] = { 0, 1, 1, 0 }, quadV[4] = { 0, 0, 1, 1 };
+	static const int order[6] = { 0, 1, 2, 0, 2, 3 };
+	for ( int q = 0; q < numQuads; q++ )
+	{
+		for ( int i = 0; i < 6; i++ )
+		{
+			PolyVertex &v = verts[(size_t)q * 6 + i];
+			const int c = order[i];
+			v = {};
+			v.pos[0] = quads[q].x[c] / ( SCREEN_WIDTH * 0.5f ) - 1.0f;
+			v.pos[1] = quads[q].y[c] / ( SCREEN_HEIGHT * 0.5f ) - 1.0f;
+			v.uv[0] = quadU[c];
+			v.uv[1] = quadV[c];
+			v.color[0] = v.color[1] = v.color[2] = v.color[3] = 1.0f;
+		}
+	}
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceSize offset = 0;
+	byte *dst = VK_AllocGoreStream( sizeof( PolyVertex ) * verts.size(), &buffer, &offset );
+	memcpy( dst, verts.data(), sizeof( PolyVertex ) * verts.size() );
+
+	VkCommandBuffer cmd = vk.activeCommandBuffer;
+	VkViewport fullViewport = { 0, 0, (float)vk.swapchainExtent.width, (float)vk.swapchainExtent.height, 0.0f, 1.0f };
+	VkRect2D fullScissor = { { 0, 0 }, vk.swapchainExtent };
+	vkCmdSetViewport( cmd, 0, 1, &fullViewport );
+	vkCmdSetScissor( cmd, 0, 1, &fullScissor );
+	VkClearAttachment depthClear = {};
+	depthClear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	depthClear.clearValue.depthStencil = { 1.0f, 0 };
+	VkClearRect clearRect = { fullScissor, 0, 1 };
+	vkCmdClearAttachments( cmd, 1, &depthClear, 1, &clearRect );
+	vkCmdBindVertexBuffers( cmd, 0, 1, &buffer, &offset );
+	static const float identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	for ( int q = 0; q < numQuads; q++ )
+	{
+		image_t *img = quads[q].img ? quads[q].img : vk.whiteImage;
+		vkPolyPushConstants_t push;
+		VK_PolyPushIdentity( push, identity );
+		push.tex0[3] = quads[q].pass == 0 ? 4.0f : 0.0f;	// GLS_ATEST_LT_80
+		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetDissolvePipeline( quads[q].pass == 2 ) );
+		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineLayout, 0, 1, &img->descriptorSet, 0, nullptr );
+		vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( push ), &push );
+		vkCmdDraw( cmd, 6, 1, (uint32_t)q * 6, 0 );
+	}
+	vk.lastBoundPipeline = VK_NULL_HANDLE;
+	return qfalse;
 }
 
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
@@ -3931,6 +4263,31 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 
 			vkCmdBindVertexBuffers( cmd, 0, 1, &skinSlot.buffer, &skinSlot.offset );
 			vkCmdBindIndexBuffer( cmd, drawLod.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
+
+			if ( ent.customShader == VK_DISTORTION_SHADER_HANDLE )
+			{
+				// A cloaked character (vanilla's tr.distortionShader): its
+				// visible surfaces only mark the stencil, which
+				// VK_DrawDistortionFill fills with the refracted screen.
+				if ( vk.depthHasStencil )
+				{
+					const VkDescriptorSet white = VK_GetModelStageDescriptorSet( vk.whiteImage, false );
+					vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetStencilMarkPipeline() );
+					vk.lastBoundPipeline = VK_NULL_HANDLE;
+					vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout, 0, 1, &white, 0, nullptr );
+					for ( const GhoulSurfaceDraw &surface : drawLod.surfaces )
+					{
+						if ( surface.surfIndex >= 0 && (size_t)surface.surfIndex < visibleSurfaces.size() && visibleSurfaces[surface.surfIndex] )
+						{
+							vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
+						}
+					}
+					s_distortionStencilled = true;
+				}
+				drawnSubModelCount++;
+				drewAnySubModel = true;
+				continue;
+			}
 
 			for ( const GhoulSurfaceDraw &surface : drawLod.surfaces )
 			{

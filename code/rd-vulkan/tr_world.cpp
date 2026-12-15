@@ -4110,6 +4110,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		VK_DrawStencilShadows( mvp );
 		VK_DrawScenePolys( mvp, fd );
 		VK_DrawDistortionEntities( mvp, fd, viewport, scissor );
+		VK_DrawDistortionFill( fd, viewport, scissor );
 		VK_RestoreFullViewport( vk.activeCommandBuffer );
 		return;
 	}
@@ -4794,6 +4795,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	// portal/mirror's separate scene render gets its own weather draw too,
 	// matching real behavior.
 	VK_DrawDistortionEntities( mvp, fd, viewport, scissor );
+	VK_DrawDistortionFill( fd, viewport, scissor );
 
 	if ( !( fd->rdflags & RDF_SKYBOXPORTAL ) )
 	{

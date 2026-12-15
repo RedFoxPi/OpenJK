@@ -6523,15 +6523,82 @@ Supporting changes:
 
 Difference: vanilla darkens before its translucent surfaces;
 rd-vulkan draws translucent world surfaces in the world pass, so these are
-darkened too where a shadow falls on them. rd-vulkan still reports 0
-stencil bits to cgame. With 4 or more, cgame would draw cloaked
-characters with vanilla's stencil-based refraction (`customShader = 2`),
-which isn't implemented; with 0 it uses the cloak shader, as before.
+darkened too where a shadow falls on them. (Since then rd-vulkan reports
+8 stencil bits, for the cloak refraction - see the next section.)
 
 **Verified** with `cg_shadows 2` on t2_rancor and t3_rift against vanilla
 (which has 8 stencil bits here): the same shadow shapes at the player's
 feet, for example the legs and skirt on t2_rancor (difference in the feet
 area 1.93, whole frame 0.92 and 0.87). The 14 reference scenes pass.
+
+## Cloak refraction and the screen dissolve
+
+**Cloak refraction.** With stencil bits reported (8 now, when the depth
+format has a stencil part), cgame draws a cloaked character - a
+shadowtrooper, or anyone with `PW_CLOAKED` - with `customShader = 2`:
+vanilla's `tr.distortionShader`, a marker with no image. rd-vanilla draws
+its surfaces into the stencil only (two-sided, depth tested, no colour),
+and at the end of the view (`RB_DistortionFill`) copies the centre of the
+screen - the largest power of two up to 2048 that fits each way, 512x512
+at 800x600 - and draws it over the whole view where the stencil is set,
+stretched by an amount that slowly changes with time, then a second time
+blended at alpha 0.5 with a different stretch. `R_SetRefractProp` (alpha,
+stretch, negate, "pre-post") overrides those; its four values are real
+now instead of fixed zeros.
+
+rd-vulkan does the same: handle 2 is reserved for the marker (an alias
+image named `internal_distortion`), a Ghoul2 entity with it marks the
+stencil instead of drawing (`VK_GetStencilMarkPipeline`), and
+`VK_DrawDistortionFill` copies the screen region with the mid-frame copy
+the force push uses and draws the two quads in vanilla's own ortho
+projection (whose top edge is 32 pixels below the screen's, so the same
+texture coordinates land on the same pixels). One difference on purpose:
+vanilla's shadow volumes and cloak marks share the whole stencil, so a
+cloak would also refract into stencil shadows; here the shadows count in
+the low 7 bits and the cloak sets the top bit. cgame doesn't refract with
+`cg_shadows 2` anyway (it falls back to the cloak shader).
+
+Found while comparing: **screen copies must have alpha 1.** Vanilla's GL
+framebuffer has no alpha channel (`sdl_window.cpp` asks for none), so its
+copies read alpha 1. The swapchain's alpha holds whatever blending left
+there, often 0, and the second fill pass blends with `SRC_ALPHA,
+SRC_ALPHA` - with alpha 0 that is black. A shadowtrooper's head showed a
+black patch where the copy had a far character's hair. The screen copies
+(this one and the force push's) are sampled with alpha 1 now (an image view
+swizzle, `VK_UploadImage`'s new `opaqueAlpha`).
+
+**Verified** on hoth2 (new reference scene `sp_hoth2_cloak`: a
+shadowtrooper spawned in front of the player, with `notarget` so it doesn't
+attack and uncloak): the refracted silhouette matches vanilla's in shape
+and content. The same picture shows a lighter band of snow left of the
+player that vanilla doesn't have; it is there without the cloak too, so
+it's a separate world-surface difference (open point 14).
+
+**Screen dissolve.** `RE_InitDissolve` / `RE_ProcessDissolve` are vanilla's
+now (they returned false before). When a level has loaded (vanilla's
+`RE_RegisterMedia_LevelLoadEnd`, which the Ghoul2 core brings along), when
+an in-game cinematic ends, and when a script sends `endscreendissolve`
+(the end of the game), the last frame is kept and over 0.75 s of real time
+wiped away to the new one: left, right, up or down behind a fuzzy edge
+(`textures/common/dissolve`), through a growing iris (`gfx/2d/iris_mono`),
+or - always for `endscreendissolve` - an iris closing (`iris_mono_rev`).
+Otherwise the type is random, as in vanilla. Vanilla masks
+with the depth buffer: after clearing it, the edge sprite (alpha test: below
+0.5 passes) and black quads write depth without colour wherever the old
+picture still shows, then the old picture is drawn with depth `EQUAL`.
+rd-vulkan does the same on the poly pipeline (`VK_GetDissolvePipeline`; the
+poly shaders have an alpha-test flag for the sprite now). The old frame is
+blitted from the device-local copy of the last frame
+(`VK_CopyLastFrameToImage`), so it never goes through host memory.
+
+**Verified** with each of the six types forced at a fixed percentage
+(temporary code, removed): the old frame shows on the side the formulas
+put it, behind the fuzzy edge or the iris. Not compared against vanilla
+frame by frame: the dissolve runs on real time, so two runs never hit the
+same percentage, and capturing vanilla mid-dissolve would need changing its
+code. It has no reference scene for the same reason. The level-start
+dissolve, from the loading screen, is over long before any reference
+screenshot.
 
 ## Game divergence: what's left
 
@@ -6764,6 +6831,9 @@ been done since, see their sections above):
 
 13. (Fixed: Ghoul2 models draw at the LOD the core picks - see "Ghoul2
     LODs".)
+14. **A lighter band of snow on hoth2.** Seen in the cloak scene: left of
+    the player a strip of ground is lighter than vanilla's. It is there
+    without the cloak; not investigated yet.
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does
@@ -6885,7 +6955,8 @@ the same).
   alone). A `BLEND_ALPHA` shader needing the fallback is now covered
   too, under the same `tcGen` condition - see "Alpha-tested and
   alpha-blended surfaces that were skipped" above.
-- Cinematics (`DrawStretchRaw`/`UploadCinematic`), dissolves, tag queries
+- Cinematics (`DrawStretchRaw`/`UploadCinematic`), dissolves (done since,
+  see "Cloak refraction and the screen dissolve"), tag queries
   (`R_LerpTag` - real vanilla's own MD3-only implementation already returns
   identity/zero for every real Ghoul2 weapon model this game actually ships
   with, the same as this renderer's existing stub, so there is no real gap

@@ -1319,6 +1319,26 @@ static void VK_CreateWorldPipeline( void )
 // use is small.
 static std::unordered_map<uint32_t, VkPipeline> s_worldStagePipelines;
 
+static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
+	bool polygonOffset, bool dlight, bool stencilMark );
+
+// The cloak's distortion marker surfaces (customShader 2, vanilla's
+// tr.distortionShader with stencil): no colour, depth tested but not
+// written, two-sided (GL_Cull( CT_TWO_SIDED )), setting the stencil's
+// distortion bit where they're drawn (vanilla: GL_INCR).
+VkPipeline VK_GetStencilMarkPipeline( void )
+{
+	const uint32_t key = 0x80000000u;
+	auto it = s_worldStagePipelines.find( key );
+	if ( it != s_worldStagePipelines.end() )
+	{
+		return it->second;
+	}
+	VkPipeline pipeline = VK_BuildWorldStagePipeline( false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, false, false, false, false, true );
+	s_worldStagePipelines[key] = pipeline;
+	return pipeline;
+}
+
 VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
 	bool polygonOffset, bool dlight )
 {
@@ -1334,7 +1354,14 @@ VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFacto
 	{
 		return it->second;
 	}
+	VkPipeline pipeline = VK_BuildWorldStagePipeline( blend, src, dst, depthWrite, culled, polygonOffset, dlight, false );
+	s_worldStagePipelines[key] = pipeline;
+	return pipeline;
+}
 
+static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
+	bool polygonOffset, bool dlight, bool stencilMark )
+{
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -1390,6 +1417,12 @@ VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFacto
 	// triangles and must pass against the depth the first stage wrote. The
 	// dlight pass is GLS_DEPTHFUNC_EQUAL, so alpha-tested holes stay unlit.
 	depthStencil.depthCompareOp = dlight ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL;
+	if ( stencilMark )
+	{
+		depthStencil.stencilTestEnable = VK_TRUE;
+		depthStencil.front = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0, VK_STENCIL_DISTORTION_BIT, VK_STENCIL_DISTORTION_BIT };
+		depthStencil.back = depthStencil.front;
+	}
 
 	// glBlendFunc's factors apply to colour and alpha alike.
 	VkPipelineColorBlendAttachmentState blendAttachment = {};
@@ -1402,6 +1435,10 @@ VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFacto
 	blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
 	blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
 		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	if ( stencilMark )
+	{
+		blendAttachment.colorWriteMask = 0;
+	}
 	VkPipelineColorBlendStateCreateInfo colorBlend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
 	colorBlend.attachmentCount = 1;
 	colorBlend.pAttachments = &blendAttachment;
@@ -1428,7 +1465,6 @@ VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFacto
 
 	VkPipeline pipeline = VK_NULL_HANDLE;
 	VK_Check( vkCreateGraphicsPipelines( vk.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline ), "vkCreateGraphicsPipelines (world stage)" );
-	s_worldStagePipelines[key] = pipeline;
 	return pipeline;
 }
 
@@ -1545,8 +1581,62 @@ VkPipeline VK_GetShadowVolumePipeline( void )
 	ds.depthWriteEnable = VK_FALSE;
 	ds.depthCompareOp = VK_COMPARE_OP_LESS;
 	ds.stencilTestEnable = VK_TRUE;
-	ds.front = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_INCREMENT_AND_WRAP, VK_COMPARE_OP_ALWAYS, 0xff, 0xff, 1 };
-	ds.back = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_DECREMENT_AND_WRAP, VK_COMPARE_OP_ALWAYS, 0xff, 0xff, 1 };
+	ds.front = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_INCREMENT_AND_WRAP, VK_COMPARE_OP_ALWAYS, 0, VK_STENCIL_SHADOW_BITS, 1 };
+	ds.back = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_DECREMENT_AND_WRAP, VK_COMPARE_OP_ALWAYS, 0, VK_STENCIL_SHADOW_BITS, 1 };
+	VkPipeline pipeline = VK_BuildPolyPipeline( blendAttachment, &ds );
+	s_polyStagePipelines[key] = pipeline;
+	return pipeline;
+}
+
+// The cloak refraction's fill (RB_DistortionFill): where the stencil isn't
+// 0, no depth test, blended (or not) as given.
+VkPipeline VK_GetStencilFillPipeline( bool blend, VkBlendFactor src, VkBlendFactor dst )
+{
+	const uint32_t key = 0x40000010u | ( blend ? 1u : 0u ) | ( (uint32_t)src << 8 ) | ( (uint32_t)dst << 16 );
+	auto it = s_polyStagePipelines.find( key );
+	if ( it != s_polyStagePipelines.end() )
+	{
+		return it->second;
+	}
+	VkPipelineColorBlendAttachmentState blendAttachment = {};
+	blendAttachment.blendEnable = blend ? VK_TRUE : VK_FALSE;
+	blendAttachment.srcColorBlendFactor = src;
+	blendAttachment.dstColorBlendFactor = dst;
+	blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+	blendAttachment.srcAlphaBlendFactor = src;
+	blendAttachment.dstAlphaBlendFactor = dst;
+	blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+	blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+	ds.depthTestEnable = VK_FALSE;
+	ds.stencilTestEnable = VK_TRUE;
+	ds.front = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_NOT_EQUAL, VK_STENCIL_DISTORTION_BIT, 0, 0 };
+	ds.back = ds.front;
+	VkPipeline pipeline = VK_BuildPolyPipeline( blendAttachment, &ds );
+	s_polyStagePipelines[key] = pipeline;
+	return pipeline;
+}
+
+// The screen dissolve (RE_ProcessDissolve, tr_model.cpp), which uses the
+// depth buffer as a mask like vanilla: the mask pass writes depth (0, the
+// quads' z) and no colour wherever the old screen is still to show, the
+// image pass draws the old screen opaque where the depth equals it.
+VkPipeline VK_GetDissolvePipeline( bool imagePass )
+{
+	const uint32_t key = imagePass ? 0x40000003u : 0x40000002u;
+	auto it = s_polyStagePipelines.find( key );
+	if ( it != s_polyStagePipelines.end() )
+	{
+		return it->second;
+	}
+	VkPipelineColorBlendAttachmentState blendAttachment = {};
+	blendAttachment.colorWriteMask = imagePass ? ( VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT ) : 0;
+	VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+	ds.depthTestEnable = VK_TRUE;
+	ds.depthWriteEnable = imagePass ? VK_FALSE : VK_TRUE;
+	ds.depthCompareOp = imagePass ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL;
 	VkPipeline pipeline = VK_BuildPolyPipeline( blendAttachment, &ds );
 	s_polyStagePipelines[key] = pipeline;
 	return pipeline;
@@ -1575,7 +1665,7 @@ VkPipeline VK_GetShadowFinishPipeline( void )
 	VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	ds.depthTestEnable = VK_FALSE;
 	ds.stencilTestEnable = VK_TRUE;
-	ds.front = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_NOT_EQUAL, 0xff, 0, 0 };
+	ds.front = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_NOT_EQUAL, VK_STENCIL_SHADOW_BITS, 0, 0 };
 	ds.back = ds.front;
 	VkPipeline pipeline = VK_BuildPolyPipeline( blendAttachment, &ds );
 	s_polyStagePipelines[key] = pipeline;
@@ -1723,7 +1813,9 @@ void R_Init( void )
 	vk.glConfig.maxActiveTextures = 1;
 	vk.glConfig.colorBits = 32;
 	vk.glConfig.depthBits = 0;
-	vk.glConfig.stencilBits = 0;
+	// cgame checks this for the cloak refraction (stencilBits >= 4,
+	// cg_players.cpp), which VK_DrawDistortionFill implements.
+	vk.glConfig.stencilBits = vk.depthHasStencil ? 8 : 0;
 	vk.glConfig.vidWidth = vk.swapchainExtent.width;
 	vk.glConfig.vidHeight = vk.swapchainExtent.height;
 	vk.glConfig.isFullscreen = qfalse;
@@ -1766,6 +1858,17 @@ void R_Init( void )
 	vk.transparentImage = VK_CreateSolidImage( "*transparent", 0, 0, 0, 0 );
 	vk.images.push_back( vk.transparentImage );
 	vk.imagesByName[vk.transparentImage->name] = (qhandle_t)( vk.images.size() - 1 );
+
+	// Handle 2 is vanilla's internal distortion marker shader
+	// (tr.distortionShader, CreateInternalShaders), and cgame uses the
+	// number itself: a cloaked character gets customShader = 2
+	// (cg_players.cpp). Its surfaces only mark the stencil; see
+	// VK_DrawDistortionFill.
+	image_t *distortionMarker = new image_t( *vk.transparentImage );
+	distortionMarker->name = "internal_distortion";
+	distortionMarker->alias = true;
+	vk.images.push_back( distortionMarker );
+	assert( vk.images.size() - 1 == VK_DISTORTION_SHADER_HANDLE );
 
 	ri.Printf( PRINT_ALL, "rd-vulkan: initialized on %s (%dx%d)\n",
 		vk.physicalDeviceProps.deviceName, vk.glConfig.vidWidth, vk.glConfig.vidHeight );
@@ -2130,8 +2233,6 @@ void RE_DrawStretchRaw( int x, int y, int w, int h, int cols, int rows, const by
 		(float)( x + w ), (float)( y + h ), 1.0f, 1.0f, (float)x, (float)( y + h ), 0.0f, 1.0f, handle );
 	memcpy( vk.drawColor, savedColor, sizeof( savedColor ) );
 }
-qboolean RE_ProcessDissolve( void ) { return qfalse; }
-qboolean RE_InitDissolve( qboolean bForceCircularExtroWipe ) { (void)bForceCircularExtroWipe; return qfalse; }
 byte *RE_TempRawImage_ReadFromFile( const char *psLocalFilename, int *piWidth, int *piHeight, byte *pbReSampleBuffer, qboolean qbVertFlip )
 {
 	(void)psLocalFilename; (void)pbReSampleBuffer; (void)qbVertFlip;
@@ -2194,12 +2295,16 @@ void RE_SVModelInit( void ) { G2Core_SVModelInit(); }
 void R_InitWorldEffects( void ) { VK_InitWorldEffects(); }
 void R_ClearStuffToStopGhoul2CrashingThings( void ) { G2Core_ClearStuffToStopGhoul2CrashingThings(); }
 qboolean R_inPVS( vec3_t p1, vec3_t p2 ) { (void)p1; (void)p2; return qtrue; }
-static float s_zero = 0.f;
-static qboolean s_qfalse = qfalse;
-float *get_tr_distortionAlpha( void ) { return &s_zero; }
-float *get_tr_distortionStretch( void ) { return &s_zero; }
-qboolean *get_tr_distortionPrePost( void ) { return &s_qfalse; }
-qboolean *get_tr_distortionNegate( void ) { return &s_qfalse; }
+// cgame's cgi_R_SetRefractProp writes these (vanilla's tr_shadows.cpp
+// values and defaults); VK_DrawDistortionFill reads them.
+float vk_distortionAlpha = 1.0f;		// opaque
+float vk_distortionStretch = 0.0f;		// no stretch override
+qboolean vk_distortionPrePost = qfalse;	// capture before the post-render phase
+qboolean vk_distortionNegate = qfalse;	// negative blend mode
+float *get_tr_distortionAlpha( void ) { return &vk_distortionAlpha; }
+float *get_tr_distortionStretch( void ) { return &vk_distortionStretch; }
+qboolean *get_tr_distortionPrePost( void ) { return &vk_distortionPrePost; }
+qboolean *get_tr_distortionNegate( void ) { return &vk_distortionNegate; }
 bool R_GetWindVector( vec3_t windVector, vec3_t atPoint ) { return VK_GetWindVector( windVector, atPoint ); }
 bool R_GetWindGusting( vec3_t atpoint ) { return VK_GetWindGusting( atpoint ); }
 bool R_IsOutside( vec3_t pos ) { return VK_IsOutside( pos ); }

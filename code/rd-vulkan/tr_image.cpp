@@ -119,7 +119,7 @@ static void VK_MipMapLevel( const byte *in, int width, int height, std::vector<b
 // not 2D pics, fonts, lightmaps or a `nomipmaps` shader's maps). Without
 // it, distant and grazing textures aliased: t2_rancor's tunnel walls
 // showed grainy, high-contrast rust where vanilla shows smooth metal.
-void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bool mipmap )
+void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bool mipmap, bool opaqueAlpha )
 {
 	struct MipLevel { int width, height; VkDeviceSize offset; };
 	std::vector<MipLevel> levels = { { width, height, 0 } };
@@ -220,6 +220,10 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bo
 	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
 	viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)levels.size(), 0, 1 };
+	if ( opaqueAlpha )
+	{
+		viewInfo.components.a = VK_COMPONENT_SWIZZLE_ONE;
+	}
 	vkCreateImageView( vk.device, &viewInfo, nullptr, &img->view );
 	img->mipLevels = (uint32_t)levels.size();
 

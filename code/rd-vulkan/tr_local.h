@@ -633,6 +633,9 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd );
 void VK_DrawDistortionEntities( const float *mvp, const refdef_t *fd, const VkViewport &viewport, const VkRect2D &scissor );
 // Stencil shadows (cg_shadows 2) collected by VK_DrawGhoul2Entities.
 void VK_DrawStencilShadows( const float *mvp );
+// The cloak refraction's screen fill (tr_model.cpp), after a scene's
+// distortion entities.
+void VK_DrawDistortionFill( const refdef_t *fd, const VkViewport &viewport, const VkRect2D &scissor );
 // Draws every poly queued this scene via RE_AddPolyToScene, plus every
 // RT_SPRITE/RT_ORIENTED_QUAD entity queued via RE_AddRefEntityToScene - see
 // its own comment in tr_model.cpp for the fan-to-triangle-list expansion,
@@ -919,7 +922,27 @@ float VK_EvalStageWave( const vkStageWave_t &wave, float timeSeconds );
 VkPipeline VK_GetUiStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst );
 // Stencil shadow pipelines (cg_shadows 2), tr_init.cpp.
 VkPipeline VK_GetShadowVolumePipeline( void );
+// The cloak refraction (tr_init.cpp, VK_DrawDistortionFill).
+VkPipeline VK_GetStencilMarkPipeline( void );
+VkPipeline VK_GetStencilFillPipeline( bool blend, VkBlendFactor src, VkBlendFactor dst );
+#define VK_DISTORTION_SHADER_HANDLE 2
+// The stencil is shared: shadow volumes count in its low 7 bits (vanilla
+// uses all 8 - an object behind more than 127 volume faces is unlikely),
+// cloaked surfaces set the top bit. Vanilla marks both as non-zero, so a
+// cloak would also refract into stencil shadows, and shadows would darken a
+// cloak drawn before their finish pass; kept apart here.
+#define VK_STENCIL_SHADOW_BITS 0x7f
+#define VK_STENCIL_DISTORTION_BIT 0x80
+extern float vk_distortionAlpha, vk_distortionStretch;
+extern qboolean vk_distortionPrePost, vk_distortionNegate;
 VkPipeline VK_GetShadowFinishPipeline( void );
+VkPipeline VK_GetDissolvePipeline( bool imagePass );
+// The last frame drawn (tr_cmds.cpp's device-local copy) blitted into dst,
+// which must be the swapchain's size. False before any frame, or if the
+// swapchain format can't be blitted from.
+bool VK_CopyLastFrameToImage( image_t *dst );
+qboolean RE_InitDissolve( qboolean bForceCircularExtroWipe );
+qboolean RE_ProcessDissolve( void );
 VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst );
 // A stage's affine tcMods composed for this frame, as s' = m[0]s + m[1]t +
 // m[2], t' = m[3]s + m[4]t + m[5] (rd-vanilla's ComputeTexCoords order).
@@ -1018,7 +1041,10 @@ image_t *VK_FindImage( const char *name, bool allowMipmap = true );
 // A `nomipmaps` shader uses this image (tr_shader.cpp).
 bool VK_IsNoMipImage( const char *name );
 image_t *VK_CreateSolidImage( const char *name, byte r, byte g, byte b, byte a );
-void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bool mipmap = false );
+// opaqueAlpha: sampled with alpha 1 (a view swizzle) - for screen copies,
+// as vanilla's GL framebuffer has no alpha channel (sdl_window.cpp asks for
+// none) while the swapchain's alpha holds whatever blending left there.
+void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bool mipmap = false, bool opaqueAlpha = false );
 // A rectangle of the frame drawn so far into dst, mid-frame (tr_cmds.cpp).
 bool VK_CaptureScreenRegion( int x, int y, int w, int h, image_t *dst, const VkViewport &viewport, const VkRect2D &scissor );
 void VK_ShutdownImages( void );
