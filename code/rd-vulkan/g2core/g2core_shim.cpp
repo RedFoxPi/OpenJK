@@ -43,6 +43,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 #include "g2core_rename.h"
 #include "../../rd-vanilla/tr_local.h"
+#include "g2core_bridge.h"
 
 #include <memory>
 #include <string>

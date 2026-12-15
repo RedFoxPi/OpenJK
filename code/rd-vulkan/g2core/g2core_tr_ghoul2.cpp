@@ -2,6 +2,7 @@
 // g2core_rename.h.
 #include "g2core_rename.h"
 #include "../../rd-vanilla/tr_ghoul2.cpp"
+#include "g2core_bridge.h"
 
 // ----------------------------------------------------------------------------
 // The skeleton half of vanilla's R_AddGhoulSurfaces and RB_SurfaceGhoul, for
@@ -22,7 +23,6 @@
 // ----------------------------------------------------------------------------
 
 static int s_g2CoreModelLod[32];
-void G2Core_SetEntityOrientation( const refEntity_t &ent );	// g2core_shim.cpp
 
 bool G2Core_BeginEntity( const refEntity_t &refEnt, int *outCurrentTime, bool *outPersonalModel )
 {
@@ -73,6 +73,11 @@ bool G2Core_BeginEntity( const refEntity_t &refEnt, int *outCurrentTime, bool *o
 		return false;
 	}
 	HackadelicOnClient = true;
+	// The default gore shader, registered where vanilla registers it.
+	if ( goreShader == -1 )
+	{
+		goreShader = RE_RegisterShader( "gfx/damage/burnmark1" );
+	}
 	mdxaBone_t rootMatrix;
 	RootMatrix( ghoul2, currentTime, refEnt.modelScale, rootMatrix );
 
@@ -109,6 +114,12 @@ bool G2Core_BeginEntity( const refEntity_t &refEnt, int *outCurrentTime, bool *o
 				s_g2CoreModelLod[i] = G2_ComputeLOD( &ent, ghoul2[i].currentModel, ghoul2[i].mLodBias );
 			}
 			G2_FindOverrideSurface( -1, ghoul2[i].mSlist ); // reset the quick surface override lookup
+			// A gore set that's gone (G2API_ClearSkinGore, or deleted with
+			// its records) is dropped from the model, as vanilla does here.
+			if ( ghoul2[i].mGoreSetTag && !FindGoreSet( ghoul2[i].mGoreSetTag ) )
+			{
+				ghoul2[i].mGoreSetTag = 0;
+			}
 		}
 	}
 	HackadelicOnClient = false;
@@ -166,6 +177,59 @@ void G2Core_EvalRenderBones( CGhoul2Info &g, int lod, const std::vector<char> &v
 			{
 				out[bone] = bones.EvalRender( bone );
 				done[bone] = 1;
+			}
+		}
+	}
+}
+
+// The gore part of vanilla's RenderSurfaces, for every visible surface of
+// LOD lod: records whose wound geometry is gone or whose lifetime ran out
+// are deleted (vanilla deletes them while rendering, which is what bounds
+// them), the rest are returned for drawing with their own shader or the
+// default gore shader. Records are only kept for the LODs the gore was
+// generated for (G2API_AddSkinGore), so a LOD without one draws no gore.
+// Growing (mGoreGrowEndTime) and fading (mFadeTime) gore are left out: SP's
+// only caller, CG_AddGhoul2Mark, disables both.
+void G2Core_CollectGore( CGhoul2Info &g, int lod, const std::vector<char> &visibleSurfaces, std::vector<G2CoreGoreDraw> &out )
+{
+	out.clear();
+	CGoreSet *goreSet = g.mGoreSetTag ? FindGoreSet( g.mGoreSetTag ) : nullptr;
+	if ( !goreSet )
+	{
+		return;
+	}
+	const int curTime = G2API_GetTime( tr.refdef.time );
+	const int numSurfaces = std::min( (int)visibleSurfaces.size(), g.currentModel->mdxm->numSurfaces );
+	for ( int s = 0; s < numSurfaces; s++ )
+	{
+		if ( !visibleSurfaces[s] )
+		{
+			continue;
+		}
+		std::pair<std::multimap<int, SGoreSurface>::iterator, std::multimap<int, SGoreSurface>::iterator> range =
+			goreSet->mGoreRecords.equal_range( s );
+		for ( std::multimap<int, SGoreSurface>::iterator k = range.first; k != range.second; )
+		{
+			std::multimap<int, SGoreSurface>::iterator kcur = k;
+			++k;
+			GoreTextureCoordinates *tex = FindGoreRecord( kcur->second.mGoreTag );
+			if ( !tex || ( kcur->second.mDeleteTime && curTime >= kcur->second.mDeleteTime ) )
+			{
+				if ( tex )
+				{
+					// As vanilla: the record's destructor frees its
+					// per-LOD data, which erasing alone may not run.
+					tex->~GoreTextureCoordinates();
+				}
+				goreSet->mGoreRecords.erase( kcur );
+			}
+			else if ( tex->tex[lod] )
+			{
+				G2CoreGoreDraw draw;
+				draw.surfIndex = s;
+				draw.data = (const int *)tex->tex[lod];
+				draw.shader = kcur->second.shader ? kcur->second.shader : goreShader;
+				out.push_back( draw );
 			}
 		}
 	}

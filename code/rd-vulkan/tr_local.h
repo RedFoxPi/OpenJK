@@ -607,8 +607,8 @@ void VK_SetRangedFog( float dist );
 // tr_model.cpp
 //
 // Scene queue and model drawing: Ghoul2 meshes skinned with the vanilla
-// core's bone matrices, MD3 models, ref-entity effects. Not yet drawn: Ghoul2
-// LOD selection and skin gore (see README.md).
+// core's bone matrices (at its LOD, with skin gore), MD3 models, ref-entity
+// effects.
 void RE_ClearScene( void );
 void RE_AddRefEntityToScene( const refEntity_t *re );
 // Queues a copy of numVerts polyVert_t (a triangle fan, vertex 0 is the
@@ -704,28 +704,10 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle );
 int VK_RegisterSkin( const char *name );
 const std::vector<std::pair<std::string, std::string>> *VK_GetSkinEntries( int skinHandle );
 
-// The vanilla Ghoul2 core (g2core/, see g2core_rename.h for the G2Core_
-// names): rd-vanilla's own G2_*.cpp/tr_ghoul2.cpp/tr_model.cpp.
-void G2Core_Init( void );
-void G2Core_SVModelInit( void );
-void G2Core_ClearStuffToStopGhoul2CrashingThings( void );
-qboolean G2Core_IsCoreModelName( const char *name );
-qhandle_t G2Core_RE_RegisterModel( const char *name );
-void G2Core_RE_RegisterMedia_LevelLoadBegin( const char *psMapName, ForceReload_e eForceReload, qboolean bAllowScreenDissolve );
-void G2Core_RE_RegisterMedia_LevelLoadEnd( void );
-int G2Core_RE_RegisterMedia_GetLevel( void );
-qboolean G2Core_RE_RegisterModels_LevelLoadEnd( qboolean bDeleteEverythingNotUsedThisLevel );
-// The skeleton half of vanilla's Ghoul2 draw path (g2core_tr_ghoul2.cpp):
-// SetView per scene; BeginEntity culls an entity and transforms its drawn
-// models' bones (false: draw nothing; personal model: transformed, not
-// drawn); EvalRenderBones gives one model's skinning matrices (indexed by
-// skeleton bone) for the bones its visible surfaces use at the LOD vanilla
-// picked (ModelLod).
-void G2Core_SetView( const refdef_t &fd, float distanceCull );
-bool G2Core_BeginEntity( const refEntity_t &refEnt, int *outCurrentTime, bool *outPersonalModel );
-bool G2Core_IsModelDrawn( const CGhoul2Info &g );
-int G2Core_ModelLod( int modelIndex );
-void G2Core_EvalRenderBones( CGhoul2Info &g, int lod, const std::vector<char> &visibleSurfaces, std::vector<mdxaBone_t> &out );
+// The vanilla Ghoul2 core (g2core/): rd-vanilla's own G2_*.cpp,
+// tr_ghoul2.cpp and tr_model.cpp, and the bridge to it.
+#include "g2core/g2core_bridge.h"
+// The map's distanceCull, for the core's far-plane cull (G2Core_SetView).
 float VK_GetDistanceCull( void );
 // The current scene's viewport, for per-entity depth ranges (tr_model.cpp).
 void VK_SetSceneViewport( const VkViewport &viewport );

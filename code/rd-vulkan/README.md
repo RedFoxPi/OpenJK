@@ -6222,7 +6222,40 @@ mean. Of the reference scenes only academy1 changes (its distant NPCs),
 slightly toward vanilla; the check passes unchanged, and the scripted
 dismemberment is identical.
 
-Next: drawing skin gore.
+## Skin gore
+
+Saber wounds and blaster burns on characters. `G2API_AddSkinGore` (the
+core's) builds them: for each hit surface and LOD, a record of which base
+vertices the wound covers, its texture coordinates and its triangles.
+Vanilla's `RenderSurfaces` turns the records into extra draw surfaces with
+the record's shader (or `gfx/damage/burnmark1`), and `RB_SurfaceGhoul`
+copies the skinned base positions into them.
+
+rd-vulkan now does the same:
+- `G2Core_CollectGore` (g2core_tr_ghoul2.cpp) walks the records of the
+  visible surfaces at the drawn LOD, exactly as `RenderSurfaces`. That
+  includes vanilla's deletion of records whose geometry is gone or whose
+  lifetime ran out, which is what bounds them.
+- `G2Core_BeginEntity` clears a model's gore set tag once the set is gone,
+  and registers the default gore shader, both where vanilla does.
+- `VK_DrawGhoul2Gore` (tr_model.cpp) builds each record's vertices from the
+  instance's skinned slot (`Ghoul2DrawLod::surfaceVertBase` locates the base
+  surface), with the record's texture coordinates, in a per-frame stream
+  that grows on demand. It draws them with the shader's stage passes right
+  after the model; the mark shaders are `polygonOffset` decals.
+
+Growing and fading gore are not implemented: SP's only caller,
+`CG_AddGhoul2Mark`, disables both.
+
+The bridge declarations now live in `g2core/g2core_bridge.h`, included by
+rd-vulkan's `tr_local.h` and by the core-side files that implement them, so
+the two sides can't disagree on a signature.
+
+**Verified** on the scripted t2_rancor dismemberment with gore marks on
+(`cg_g2Marks 1`): the trooper shows red-edged saber wounds and black burns
+like vanilla's, where it showed none before. A pixel comparison with
+vanilla isn't meaningful for this scene, since the fight itself ends
+differently (open point 12). The 14 reference scenes are unchanged.
 
 ## What's actually implemented
 
@@ -6286,7 +6319,7 @@ Next: drawing skin gore.
   draws it: a drawable copy of each `.glm` per skin (`.skin` files, single
   and three-part), skinned on the CPU with the bone matrices the core
   computes, at the LOD the core picks, through the same pipeline/vertex
-  format as world geometry. Still missing: drawing skin gore.
+  format as world geometry, skin gore included.
 - Runtime polys (`RE_AddPolyToScene`, `tr_model.cpp`) - see "Runtime polys"
   above. Real per-scene queueing, CPU fan-to-triangle-list expansion, and a
   dedicated pipeline with the same three blend-mode variants (alpha/
@@ -6367,10 +6400,8 @@ been done since, see their sections above):
 
 9. (Fixed: the first-person weapon - see "First-person weapon: tag-only
    MD3s, `R_LerpTag` and depth ranges".)
-10. **Skin gore isn't drawn.** `G2API_AddSkinGore` builds the wound
-    geometry now (vanilla's code, see "The vanilla Ghoul2 core"), but
-    rd-vulkan doesn't draw it: vanilla's red saber wounds and blaster burns
-    on characters are missing.
+10. (Fixed: skin gore is drawn - see "Skin gore". Growing and fading gore
+    aren't, and SP never uses them.)
 11. (Fixed: t2_rancor's tunnel walls - see "Mipmaps and vanilla's patch
     subdivision". Patch draw-time LOD, `r_lodCurveError`, is still missing.)
 12. **Dismemberment with gore marks on ends differently from vanilla.**
@@ -6385,8 +6416,7 @@ Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does
 the same).
 
-- Ghoul2: see "The vanilla Ghoul2 core" - all of it is vanilla's code now;
-  open point 10 lists what isn't drawn yet.
+- Ghoul2: see "The vanilla Ghoul2 core" - all of it is vanilla's code now.
 - `RE_SetRangedFog`, `R_SetTempGlobalFogColor`, and per-brush *local* fog
   volumes (a `LUMP_FOGS` entry with a real `brushNum`, bounded to one
   convex region, e.g. vjun1's `fog_black`) are all real now - see "World

@@ -61,6 +61,7 @@ if(BuildSPRdVulkan)
 		"${SPDir}/ghoul2/G2.h"
 		"${SPDir}/ghoul2/ghoul2_gore.h"
 		"${SPDir}/rd-vulkan/g2core/g2core_rename.h"
+		"${SPDir}/rd-vulkan/g2core/g2core_bridge.h"
 		"${SPDir}/rd-vulkan/g2core/g2core_G2_API.cpp"
 		"${SPDir}/rd-vulkan/g2core/g2core_G2_bolts.cpp"
 		"${SPDir}/rd-vulkan/g2core/g2core_G2_bones.cpp"

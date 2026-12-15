@@ -27,7 +27,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 // it keeps a drawable copy of each .glm per skin (vertex/index buffers,
 // per-surface shader stages), takes the bone matrices the core computes
 // (G2Core_EvalRenderBones) and skins the mesh with them, at the LOD the core
-// picks. No skin gore drawing yet.
+// picks, with its skin gore on top (VK_DrawGhoul2Gore).
 //
 // GLM parsing for the drawable copy follows rd-vanilla's R_LoadMDXM offset
 // arithmetic field-for-field.
@@ -162,6 +162,10 @@ struct Ghoul2DrawLod
 	// Parallel to one slot's worth of skinned vertices - see
 	// GhoulSkinVertex. skinSource.size() vertices per slot.
 	std::vector<GhoulSkinVertex> skinSource;
+	// Where each surface's vertices start in a slot, by surface number (-1
+	// for a surface this LOD doesn't draw) - gore records index a base
+	// surface's own vertices.
+	std::vector<int> surfaceVertBase;
 	// Instances drawn in frame skinFrameSerial (vk.frameSerial) - all
 	// scenes of a frame count, since every draw of the frame executes only
 	// when the frame is submitted.
@@ -796,6 +800,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	{
 		const mdxmLOD_t *lod = (const mdxmLOD_t *)lodData;
 		Ghoul2DrawLod &drawLod = model.lods[l];
+		drawLod.surfaceVertBase.assign( hdr->numSurfaces, -1 );
 		std::vector<uint32_t> cpuIndexes;
 		const mdxmSurface_t *surf = (const mdxmSurface_t *)
 			( lodData + sizeof( mdxmLOD_t ) + (size_t)hdr->numSurfaces * sizeof( mdxmLODSurfOffset_t ) );
@@ -824,6 +829,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 				const int *boneReferences = (const int *)( (const byte *)surf + surf->ofsBoneReferences );
 
 				uint32_t vertBase = (uint32_t)drawLod.skinSource.size();
+				drawLod.surfaceVertBase[surfIndex] = (int)vertBase;
 				for ( int v = 0; v < surf->numVerts; v++ )
 				{
 					GhoulSkinVertex sv = {};
@@ -1369,6 +1375,8 @@ static std::vector<std::string> s_replayStaticModels;
 static float s_polyTimeSeconds = 0.0f;
 static std::unordered_map<const vkShaderStage_t *, std::vector<image_t *>> s_polyStageImages;
 
+static void VK_ShutdownGoreStream( void );	// with the gore drawing, below
+
 void VK_ShutdownGhoul2Models( bool restarting )
 {
 	s_polyStageImages.clear();
@@ -1410,6 +1418,7 @@ void VK_ShutdownGhoul2Models( bool restarting )
 	}
 	s_ghoul2Models.clear();
 	s_ghoul2ModelsByKey.clear();
+	VK_ShutdownGoreStream();
 	// Static (.md3) models - see VulkanStaticModel's comment for why these
 	// share vk.ghoul2DescriptorPool and this same shutdown/lifetime with
 	// Ghoul2 models rather than getting their own.
@@ -3289,6 +3298,125 @@ static void VK_ApplyEntityDepthRange( VkCommandBuffer cmd, int renderfx )
 	s_sceneViewportMaxDepth = maxDepth;
 }
 
+// Per-frame space for gore surfaces (VK_DrawGhoul2Gore): blocks of
+// host-visible memory per frame in flight, used from the start each frame
+// and added to when a frame needs more. Vertices and indices share a block.
+struct GoreStreamBlock
+{
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	byte *mapped = nullptr;
+	VkDeviceSize size = 0;
+};
+static std::vector<GoreStreamBlock> s_goreBlocks[VK_FRAMES_IN_FLIGHT];
+static size_t s_goreBlock = 0;
+static VkDeviceSize s_goreCursor = 0;
+static uint64_t s_goreFrameSerial = 0;
+static const VkDeviceSize GORE_STREAM_BLOCK_SIZE = 256 * 1024;
+
+// bytes from this frame's gore space, 16-byte aligned: the block's buffer,
+// the offset in it and the mapped pointer.
+static byte *VK_AllocGoreStream( VkDeviceSize bytes, VkBuffer *buffer, VkDeviceSize *offset )
+{
+	std::vector<GoreStreamBlock> &blocks = s_goreBlocks[vk.currentFrame];
+	if ( s_goreFrameSerial != vk.frameSerial )
+	{
+		s_goreFrameSerial = vk.frameSerial;
+		s_goreBlock = 0;
+		s_goreCursor = 0;
+	}
+	bytes = ( bytes + 15 ) & ~(VkDeviceSize)15;
+	while ( s_goreBlock < blocks.size() && s_goreCursor + bytes > blocks[s_goreBlock].size )
+	{
+		s_goreBlock++;
+		s_goreCursor = 0;
+	}
+	if ( s_goreBlock == blocks.size() )
+	{
+		GoreStreamBlock block;
+		block.size = std::max( GORE_STREAM_BLOCK_SIZE, bytes );
+		VK_CreateBuffer( block.size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			&block.buffer, &block.memory );
+		void *mapped = nullptr;
+		vkMapMemory( vk.device, block.memory, 0, block.size, 0, &mapped );
+		block.mapped = (byte *)mapped;
+		blocks.push_back( block );
+		s_goreCursor = 0;
+	}
+	GoreStreamBlock &block = blocks[s_goreBlock];
+	*buffer = block.buffer;
+	*offset = s_goreCursor;
+	s_goreCursor += bytes;
+	return block.mapped + *offset;
+}
+
+static void VK_ShutdownGoreStream( void )
+{
+	for ( std::vector<GoreStreamBlock> &blocks : s_goreBlocks )
+	{
+		for ( GoreStreamBlock &block : blocks )
+		{
+			vkDestroyBuffer( vk.device, block.buffer, nullptr );
+			vkFreeMemory( vk.device, block.memory, nullptr );
+		}
+		blocks.clear();
+	}
+	s_goreBlock = 0;
+	s_goreCursor = 0;
+}
+
+// Skin gore (saber wounds, blaster burns): each record's triangles, on the
+// skinned vertices of its base surface and with the record's own texture
+// coordinates - what vanilla's RB_SurfaceGhoul builds for a gore surface -
+// drawn with the record's shader (polygonOffset decals, see marks.shader).
+static void VK_DrawGhoul2Gore( VkCommandBuffer cmd, const vkWorldPushConstants_t &push, const ModelLight &light,
+	const Ghoul2DrawLod &drawLod, const WorldVertex *skinned, const std::vector<G2CoreGoreDraw> &gore, float timeSeconds )
+{
+	for ( const G2CoreGoreDraw &g : gore )
+	{
+		if ( g.surfIndex < 0 || (size_t)g.surfIndex >= drawLod.surfaceVertBase.size() || drawLod.surfaceVertBase[g.surfIndex] < 0 )
+		{
+			continue;
+		}
+		const CustomShaderDraw *shader = VK_GetCustomShaderDraw( g.shader );
+		if ( !shader || shader->passes.empty() )
+		{
+			continue;
+		}
+		const int numVerts = g.data[0];
+		const int numIndexes = g.data[1] * 3;
+		if ( numVerts <= 0 || numIndexes <= 0 )
+		{
+			continue;
+		}
+		const int *baseVerts = g.data + 2;
+		const float *texCoords = (const float *)( baseVerts + numVerts ) + 8 * numVerts;
+		const int *triangles = (const int *)( texCoords + 2 * numVerts );
+
+		VkBuffer buffer;
+		VkDeviceSize vertOffset, indexOffset;
+		WorldVertex *verts = (WorldVertex *)VK_AllocGoreStream( sizeof( WorldVertex ) * numVerts, &buffer, &vertOffset );
+		VkBuffer indexBuffer;
+		uint32_t *indexes = (uint32_t *)VK_AllocGoreStream( sizeof( uint32_t ) * numIndexes, &indexBuffer, &indexOffset );
+		const WorldVertex *base = skinned + drawLod.surfaceVertBase[g.surfIndex];
+		for ( int v = 0; v < numVerts; v++ )
+		{
+			WorldVertex &out = verts[v];
+			out = base[baseVerts[v]];
+			out.uv[0] = texCoords[v * 2 + 0];
+			out.uv[1] = texCoords[v * 2 + 1];
+		}
+		for ( int i = 0; i < numIndexes; i++ )
+		{
+			indexes[i] = (uint32_t)triangles[i];
+		}
+		vkCmdBindVertexBuffers( cmd, 0, 1, &buffer, &vertOffset );
+		vkCmdBindIndexBuffer( cmd, indexBuffer, indexOffset, VK_INDEX_TYPE_UINT32 );
+		VK_DrawModelStagePasses( cmd, push, light, shader->passes, (uint32_t)numIndexes, 0, timeSeconds );
+	}
+}
+
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 {
 	// rd-vanilla animates at G2API_GetTime too (RB_SurfaceGhoul's
@@ -3322,6 +3450,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 	// viewmodel isn't drawn every frame of every scene).
 	static int s_debugEntityLogsRemaining = 3;
 	std::vector<char> visibleSurfaces;
+	std::vector<G2CoreGoreDraw> goreDraws;
 	int drawnEntityCount = 0, drawnSubModelCount = 0, drawnStaticModelCount = 0;
 	int rtModelCount = 0;
 
@@ -3566,6 +3695,11 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
 					0, 1, &surface.descriptorSet, 0, nullptr );
 				vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
+			}
+			G2Core_CollectGore( g2Instance, lodIndex, visibleSurfaces, goreDraws );
+			if ( !goreDraws.empty() )
+			{
+				VK_DrawGhoul2Gore( cmd, entityPush, entityLight, drawLod, skinSlot.verts, goreDraws, (float)currentTime / 1000.0f );
 			}
 			drawnSubModelCount++;
 			drewAnySubModel = true;
