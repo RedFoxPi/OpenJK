@@ -6533,6 +6533,52 @@ which isn't implemented; with 0 it uses the cloak shader, as before.
 feet, for example the legs and skirt on t2_rancor (difference in the feet
 area 1.93, whole frame 0.92 and 0.87). The 14 reference scenes pass.
 
+## Game divergence: what's left
+
+The same method as for the explosion (see "Explosion edge"): log every
+random number the game draws, with its caller, in both renderers and find
+the first difference. The logging was a temporary patch to
+`shared/qcommon/q_math.c`, plus an `LD_PRELOAD` wrapper for the C
+library's `rand()`/`srand()`. Neither is committed.
+
+**academy1 (open point 8): no difference left.** Up to the reference
+screenshot the game draws the same 1,433 numbers from the same callers in
+both renderers, and every NPC stands where vanilla's does. The remaining
+mean difference (1.42) is rendering.
+
+**The gore-on fight (open point 12): narrowed, not solved.**
+- The game's draws are identical up to draw 3,695. There the same numbers
+  go to different branches of `CG_AddSaberBladeGo` (cgame): the blade's
+  trace decides between a wall spark and a body hit.
+- Logging the blade traces per frame: with gore marks off all 725 are
+  bit-identical. With gore marks on, the first difference is the frame
+  after the first gore mark (t=8342). It's in the player's own saber bolt
+  matrix, which comes from the Ghoul2 core's bone cache: about 1e-4 in the
+  origin and 5e-6 in the axis. From there the fight diverges.
+- The core's sources and compile flags are the same in both renderers. So
+  some state the renderer leaves in the core differs after gore is applied.
+
+Found on the way:
+- **Fixed: `G2_GenerateWorldMatrix`.** Vanilla's `R_AddGhoulSurfaces` sets
+  the core's global `worldMatrix` to every drawn entity's;
+  `G2Core_BeginEntity` didn't. The ragdoll code reads that matrix without
+  setting it (`G2_RagGetWorldAnimMatrix`, `G2_RagGetPelvisLumbarOffsets`),
+  and `G2API_AddSkinGore` leaves the gore's matrix behind. Now set as in
+  vanilla. It isn't the cause of the above (the first difference stays the
+  same), but the game reads it.
+- **Not changed on purpose: the C library `rand()` seed.** Vanilla's
+  `RE_BeginRegistration` runs `R_Init` on every map load, and its
+  `R_NoiseInit` ends with `srand( com_frameTime )`. That reseeds the
+  process-wide `rand()` that the game, cgame (NPC AI, `bg_pmove`, effects)
+  and weather draw from, with the milliseconds since startup. That's about
+  2 ms for GL here, about 67 ms for Vulkan on lavapipe. rd-vulkan keeps the
+  game's `srand( randomSeed )`.
+  - Reseeding as vanilla does was tried. It made the weather scenes vary
+    with startup time (hoth2 and vjun1 failed the reference check).
+  - Forcing vanilla's seed of 2 in a Vulkan run gave the game vanilla's
+    `rand()` values exactly, but didn't change the fight. So the seed isn't
+    the cause of the above.
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
@@ -6666,18 +6712,15 @@ been done since, see their sections above):
    view. The earlier "denser, greener" shot compared two different player
    positions.)
 
-8. **Renderer stubs that change the game.** Most are fixed now (see
-   "Explosion edge: renderer stubs that changed the game", "Ghoul2
-   collision", "`G2API_SetNewOrigin`, model flags and `RE_GetModelBounds`",
-   "`G2API_RemoveGhoul2Model`" and "Dismemberment"). The big remaining
-   vanilla differences in academy1 and t2_rancor turned out to be
-   rendering (see "Mipmaps and vanilla's patch subdivision"), not game
-   state; a few academy1 NPCs still stand elsewhere. No Ghoul2 function
-   is empty any more: they are all vanilla's (see "The vanilla Ghoul2
-   core").
-   The draw-sequence comparison used for the explosion (log `Q_flrand`/
-   `Q_irand` callers in both renderers, diff) finds the first point where
-   the games part.
+8. (Resolved: renderer stubs that change the game. The ones found are
+   fixed (see "Explosion edge: renderer stubs that changed the game",
+   "Ghoul2 collision", "`G2API_SetNewOrigin`, model flags and
+   `RE_GetModelBounds`", "`G2API_RemoveGhoul2Model`" and
+   "Dismemberment"), and no Ghoul2 function is empty any more: they are all
+   vanilla's (see "The vanilla Ghoul2 core"). academy1's NPCs, the last
+   known case, now stand where vanilla's do. The game draws the same 1,433
+   random numbers from the same callers in both renderers up to the
+   reference screenshot (see "Game divergence: what's left").)
 
 9. (Fixed: the first-person weapon - see "First-person weapon: tag-only
    MD3s, `R_LerpTag` and depth ranges".)
@@ -6686,10 +6729,12 @@ been done since, see their sections above):
 11. (Fixed: t2_rancor's tunnel walls - see "Mipmaps and vanilla's patch
     subdivision". Patch draw-time LOD, `r_lodCurveError`, is still missing.)
 12. **Dismemberment with gore marks on ends differently from vanilla.**
-    With `cg_g2Marks 1` the scripted t2_rancor attack severs the head in
-    vanilla but not in rd-vulkan (before and after the vanilla Ghoul2 core;
-    with gore marks off they match). Not the core and not the renderer's
-    random-number stream - see the end of "The vanilla Ghoul2 core".
+    With `cg_g2Marks 1` the scripted t2_rancor attack ends with the trooper
+    in a different pose. With gore marks off the game is bit-identical.
+    Narrowed down to rounding in the player's saber bolt matrix the frame
+    after the first gore mark; the cause isn't found yet. See "Game
+    divergence: what's left".
+
 13. (Fixed: Ghoul2 models draw at the LOD the core picks - see "Ghoul2
     LODs".)
 

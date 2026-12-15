@@ -78,6 +78,14 @@ bool G2Core_BeginEntity( const refEntity_t &refEnt, int *outCurrentTime, bool *o
 	{
 		goreShader = RE_RegisterShader( "gfx/damage/burnmark1" );
 	}
+	// Vanilla sets the core's global worldMatrix to every drawn entity's
+	// here. The game reads it: the ragdoll (G2_RagGetWorldAnimMatrix,
+	// G2_RagGetPelvisLumbarOffsets) uses whatever was set last without
+	// setting it, and G2API_AddSkinGore leaves the gore's own matrix
+	// behind. Without this, a ragdoll after a gore mark saw the gore's
+	// matrix instead of the last drawn entity's, and the fight ended
+	// differently from vanilla.
+	G2_GenerateWorldMatrix( refEnt.angles, refEnt.origin );
 	mdxaBone_t rootMatrix;
 	RootMatrix( ghoul2, currentTime, refEnt.modelScale, rootMatrix );
 
