@@ -467,7 +467,7 @@ typedef struct
 	VkPipeline polyPipelineAdditive = VK_NULL_HANDLE; // BLEND_ADDITIVE
 	VkPipeline polyPipelineOpaque = VK_NULL_HANDLE;   // BLEND_OPAQUE
 	// Host-visible/coherent, persistently mapped, rewritten fresh every
-	// frame (VK_DrawScenePolys resets its write cursor to 0 each call) -
+	// frame (VK_DrawScenePolys starts writing at 0 on each new frame) -
 	// same "per-frame CPU scratch buffer" pattern as vk.uiVertexBuffer, not
 	// a one-time upload like tr_world.cpp's static geometry.
 	VkBuffer polyVertexBuffer = VK_NULL_HANDLE;
@@ -513,7 +513,8 @@ typedef struct
 
 	vkFrame_t frames[VK_FRAMES_IN_FLIGHT];
 	uint32_t currentFrame = 0;
-	// Counts frames ended (RE_EndFrame), for per-frame bookkeeping.
+	// Counts frames ended (RE_EndFrame), for per-frame bookkeeping; kept
+	// across VK_Shutdown so it never repeats while the library is loaded.
 	uint64_t frameSerial = 0;
 	uint32_t currentSwapchainImage = 0;
 	VkCommandBuffer activeCommandBuffer = VK_NULL_HANDLE;

@@ -6121,7 +6121,7 @@ unmodified:
 | ragdoll | deaths ragdoll now (`broadsword` defaults to 1; `G2API_SetRagDoll` was a stub). The scripted dismemberment on t2_rancor: difference to vanilla 8.88 -> 1.65 mean (the body's crop 18.6 -> 7.4); the dead trooper lies as in vanilla instead of in its death-animation pose. |
 | save games | `G2API_SaveGhoul2Models`/`LoadGhoul2Models` were stubs. Save and load on t3_rift gives the same picture as vanilla, and a save made with either renderer loads in the other with the characters intact. |
 | first person | t2_rancor with the rifle: 0.91 mean to vanilla, the player's body hidden as in vanilla. |
-| `vid_restart` | characters draw after it. |
+| `vid_restart` | characters draw after it (and after 17 in a row, also when the module really unloads - see "`vid_restart`: Ghoul2 instances, frame counter, present mode"). |
 | gore | `G2API_AddSkinGore` is vanilla's now: wound geometry is built (not drawn yet, see open point 10), no crash. |
 | performance | lavapipe, old and new interleaved, two runs each: frame times within noise; CPU recording time academy1 2.34 -> 2.26 ms, yavin1 2.02 -> 2.21, t2_rancor 1.87 -> 2.34. |
 
@@ -6284,6 +6284,54 @@ Two things a second scene in one frame needed:
 rd-vulkan now shows the Twi'lek model like vanilla, the same pose, size
 and lighting; mean difference 2.2 over the whole screen. The 14 reference
 scenes are unchanged.
+
+## `vid_restart`: Ghoul2 instances, frame counter, present mode
+
+`CL_ShutdownRef` unloads the renderer module on `vid_restart` and loads it
+again. The game keeps its `CGhoul2Info_v` handles into the core's
+`TheGhoul2InfoArray`, so vanilla saves that array into the engine's
+persistent data on the way down (`SaveGhoul2InfoArray`, from
+`RE_Shutdown`) and restores it in `R_Init`. rd-vulkan didn't. With GCC the
+module is never really unloaded (its `STB_GNU_UNIQUE` symbols keep it
+mapped, confirmed with `LD_DEBUG`: one init of the library for any number
+of restarts), so the array just survived. A build where the module does
+unload - forced here with `-fno-gnu-unique`, and the normal case with
+clang, i.e. macOS and iOS - crashed on the first `vid_restart`, in cgame
+(`CG_SetEntitySoundPosition`, on a handle into the now-empty array).
+
+- `RE_Shutdown` calls the core's `SaveGhoul2InfoArray` when restarting,
+  and `R_Init` calls `RestoreGhoul2InfoArray`, as vanilla.
+- When the module stayed loaded, `RestoreGhoul2InfoArray` finds the array
+  intact and leaves the saved copy in its persistent-data slot. The engine
+  has 16 such slots, so every restart would take one for good. That stale
+  copy is freed (`G2Core_RestoreGhoul2Instances`).
+- `vk.frameSerial` now survives `VK_Shutdown`. Per-frame bookkeeping (skin
+  slots, the gore and poly streams) compares against the last serial it
+  saw. In a module that stays loaded, a counter restarting at 0 could hit
+  that value again and reuse a stale write position.
+- `r_swapInterval` (the engine's vsync cvar, default 0) now picks the
+  present mode: 0 presents without waiting for vertical blank (IMMEDIATE,
+  else MAILBOX), as vanilla's `SDL_GL_SetSwapInterval( 0 )`; anything else
+  is FIFO. rd-vulkan always used FIFO.
+- With the Khronos validation layer (rd-vulkan enables it when installed)
+  the only errors in the restart run were the 2D pipelines being created
+  without a depth-stencil state while the render pass has a depth
+  attachment. They now state "no depth test, no depth write" explicitly.
+
+A test pitfall, worth knowing for anyone writing scenes: the engine keeps
+only the first 32 `+command` entries of the command line
+(`MAX_CONSOLE_LINES`, common.cpp). A scene with 17 `vid_restart`s on the
+command line lost everything after the 4th, including the screenshot, and
+the run timed out while the game kept rendering normally - it looked like
+a hang in `vkQueuePresentKHR`, which is just where lavapipe spends most of
+a frame. Long command sequences belong in a `.cfg` that the scene `exec`s.
+
+**Verified**, 17 `vid_restart`s in a row on t3_rift (from a cfg), then a
+screenshot: the player is drawn, no persistent-data warnings; both with
+the normal build and with the `-fno-gnu-unique` build that really unloads
+the module (18 inits and unloads of the library). A single restart in the
+unloading build gives the same picture as in the normal build. The 14
+reference scenes pass.
 
 ## What's actually implemented
 

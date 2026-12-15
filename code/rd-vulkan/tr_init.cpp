@@ -352,6 +352,36 @@ static void VK_CreateLogicalDevice( void )
 	vkGetDeviceQueue( vk.device, vk.graphicsQueueFamily, 0, &vk.graphicsQueue );
 }
 
+// r_swapInterval, the engine's vsync cvar (sdl_window.cpp, default 0): 0
+// presents without waiting for vertical blank, as rd-vanilla's
+// SDL_GL_SetSwapInterval( 0 ) - IMMEDIATE, else MAILBOX (no tearing, no
+// wait). Anything else, or neither mode supported, is FIFO, which every
+// device has. Read when the swapchain is created (renderer start,
+// vid_restart, window resize).
+static VkPresentModeKHR VK_ChoosePresentMode( void )
+{
+	const cvar_t *swapInterval = ri.Cvar_Get( "r_swapInterval", "0", CVAR_ARCHIVE_ND );
+	if ( swapInterval->integer != 0 )
+	{
+		return VK_PRESENT_MODE_FIFO_KHR;
+	}
+	uint32_t count = 0;
+	vkGetPhysicalDeviceSurfacePresentModesKHR( vk.physicalDevice, vk.surface, &count, nullptr );
+	std::vector<VkPresentModeKHR> modes( count );
+	vkGetPhysicalDeviceSurfacePresentModesKHR( vk.physicalDevice, vk.surface, &count, modes.data() );
+	for ( VkPresentModeKHR want : { VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR } )
+	{
+		for ( VkPresentModeKHR mode : modes )
+		{
+			if ( mode == want )
+			{
+				return mode;
+			}
+		}
+	}
+	return VK_PRESENT_MODE_FIFO_KHR;
+}
+
 static void VK_CreateSwapchain( void )
 {
 	VkSurfaceCapabilitiesKHR caps;
@@ -397,7 +427,7 @@ static void VK_CreateSwapchain( void )
 	ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	ci.preTransform = caps.currentTransform;
 	ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-	ci.presentMode = VK_PRESENT_MODE_FIFO_KHR; // always supported, good enough for now
+	ci.presentMode = VK_ChoosePresentMode();
 	ci.clipped = VK_TRUE;
 
 	VK_Check( vkCreateSwapchainKHR( vk.device, &ci, nullptr, &vk.swapchain ), "vkCreateSwapchainKHR" );
@@ -803,6 +833,10 @@ VkPipeline VK_GetUiStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor d
 	info.pMultisampleState = &multisample;
 	info.pColorBlendState = &colorBlend;
 	info.pDynamicState = &dynState;
+	// 2D: no depth test or write, stated explicitly (the render pass has a
+	// depth attachment, so a null depth state is invalid).
+	VkPipelineDepthStencilStateCreateInfo noDepth = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+	info.pDepthStencilState = &noDepth;
 	info.layout = vk.uiPipelineLayout;
 	info.renderPass = vk.renderPass;
 	info.subpass = 0;
@@ -937,6 +971,9 @@ static void VK_CreateUiPipeline( void )
 	pipeInfos[0].pMultisampleState = &multisample;
 	pipeInfos[0].pColorBlendState = &colorBlend;
 	pipeInfos[0].pDynamicState = &dynState;
+	// 2D: no depth test or write (see VK_GetUiStagePipeline).
+	VkPipelineDepthStencilStateCreateInfo noDepth = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+	pipeInfos[0].pDepthStencilState = &noDepth;
 	pipeInfos[0].layout = vk.uiPipelineLayout;
 	pipeInfos[0].renderPass = vk.renderPass;
 	pipeInfos[0].subpass = 0;
@@ -1630,6 +1667,7 @@ void R_Init( void )
 	// The vanilla Ghoul2 core's cvars (vanilla names/defaults) and model
 	// registry.
 	G2Core_Init();
+	G2Core_RestoreGhoul2Instances();
 
 	R_ImageLoader_Init();
 	R_InitFonts();
@@ -1783,11 +1821,23 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 		ri.WIN_Shutdown();
 	}
 
+	// frameSerial survives: per-frame bookkeeping (stream write positions,
+	// skin slots) compares against the serial it last saw, and a renderer
+	// library that stays loaded across vid_restart keeps that old value -
+	// restarting the count at 0 could match it and reuse a stale position.
+	const uint64_t frameSerial = vk.frameSerial;
 	vk = vkGlobals_t();
+	vk.frameSerial = frameSerial;
 }
 
 void RE_Shutdown( qboolean destroyWindow, qboolean restarting )
 {
+	// As rd-vanilla's RE_Shutdown: the game keeps its Ghoul2 instances
+	// across a vid_restart, which unloads this module.
+	if ( vk.registered && destroyWindow && restarting )
+	{
+		G2Core_SaveGhoul2Instances();
+	}
 	VK_Shutdown( destroyWindow, restarting );
 }
 

@@ -406,3 +406,31 @@ void G2Core_ClearStuffToStopGhoul2CrashingThings( void )
 	G2Core_SetDefaults();
 	R_ModelInit();
 }
+
+// The game's Ghoul2 instances across vid_restart. The engine unloads the
+// renderer module there (CL_ShutdownRef), and the game keeps every
+// CGhoul2Info_v - handles into the core's TheGhoul2InfoArray - so vanilla
+// saves the array into the engine's persistent data on the way down and
+// restores it in R_Init (G2_API.cpp). The module isn't always really
+// unloaded: GCC's unique symbols keep it mapped, and then the array simply
+// survives, RestoreGhoul2InfoArray leaves the saved copy where it is, and
+// each restart would take one of the engine's 16 persistent-data slots for
+// good. That stale copy is dropped here.
+void SaveGhoul2InfoArray();
+void RestoreGhoul2InfoArray();
+
+void G2Core_SaveGhoul2Instances( void )
+{
+	SaveGhoul2InfoArray();
+}
+
+void G2Core_RestoreGhoul2Instances( void )
+{
+	RestoreGhoul2InfoArray();
+	// The key G2_API.cpp stores under (its PERSISTENT_G2DATA).
+	const void *stale = ri.PD_Load( "g2infoarray", nullptr );
+	if ( stale )
+	{
+		R_Free( (void *)stale );
+	}
+}

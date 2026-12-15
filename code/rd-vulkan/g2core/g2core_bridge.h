@@ -37,6 +37,9 @@ void G2Core_Init( void );
 void G2Core_SVModelInit( void );
 // From R_ClearStuffToStopGhoul2CrashingThings (Hunk_Clear).
 void G2Core_ClearStuffToStopGhoul2CrashingThings( void );
+// Across vid_restart: from RE_Shutdown when restarting, and from R_Init.
+void G2Core_SaveGhoul2Instances( void );
+void G2Core_RestoreGhoul2Instances( void );
 // Whether a model name belongs to the core's registry (.glm/.gla).
 qboolean G2Core_IsCoreModelName( const char *name );
 // Per scene: the view the core culls entities and picks LODs against.
