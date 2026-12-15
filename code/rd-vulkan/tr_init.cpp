@@ -593,17 +593,17 @@ static void VK_CreateRenderPass( void )
 
 	// The same pass resumed after a screen copy (VK_CaptureScreenRegion,
 	// tr_cmds.cpp): color and depth loaded, not cleared; the color image
-	// comes from the copy (TRANSFER_SRC). Compatible with vk.renderPass, so
+	// is put back into attachment layout after the copy. Compatible with vk.renderPass, so
 	// the same framebuffers and pipelines serve both.
+	// Only load ops and layouts may differ for the two to be compatible
+	// (subpass dependencies must match), so the copy's synchronisation and
+	// the colour image's way back to an attachment are an explicit barrier
+	// in VK_CaptureScreenRegion.
 	attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-	attachments[0].initialLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	attachments[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 	attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 	attachments[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	dependencies[0].srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-	dependencies[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-	dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-		| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 	VK_Check( vkCreateRenderPass( vk.device, &ci, nullptr, &vk.renderPassResume ), "vkCreateRenderPass (resume)" );
 }
 

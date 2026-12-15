@@ -365,6 +365,9 @@ static std::vector<image_t *> s_lightmapImages;
 // < 0 - vertex-lit or fullbright surfaces) so the shader's diffuse*lightmap
 // multiply is a no-op rather than requiring a separate unlit code path.
 static image_t *s_whiteLightmap = nullptr;
+// The flat-colour sky face for a sky shader without real faces; owned by
+// the world like the lightmaps (VK_CreateSolidImage doesn't register it).
+static image_t *s_skyFallbackImage = nullptr;
 
 // Skybox (see VK_LoadSky) - 6 faces, reuses WorldSurfaceBatch's shape (one
 // combined descriptor set + index range per face) even though it's not a
@@ -515,6 +518,8 @@ void VK_ShutdownWorld( void )
 	s_lightmapImages.clear();
 	VK_DestroyWorldImage( s_whiteLightmap );
 	s_whiteLightmap = nullptr;
+	VK_DestroyWorldImage( s_skyFallbackImage );
+	s_skyFallbackImage = nullptr;
 	if ( s_skyVertexBuffer ) { vkDestroyBuffer( vk.device, s_skyVertexBuffer, nullptr ); s_skyVertexBuffer = VK_NULL_HANDLE; }
 	if ( s_skyVertexBufferMemory ) { vkFreeMemory( vk.device, s_skyVertexBufferMemory, nullptr ); s_skyVertexBufferMemory = VK_NULL_HANDLE; }
 	if ( s_skyIndexBuffer ) { vkDestroyBuffer( vk.device, s_skyIndexBuffer, nullptr ); s_skyIndexBuffer = VK_NULL_HANDLE; }
@@ -830,10 +835,11 @@ static void VK_LoadSky( const char *baseName )
 			g = (int)( s_worldFogs[s_globalFogIndex].color[1] * 255.0f + 0.5f );
 			b = (int)( s_worldFogs[s_globalFogIndex].color[2] * 255.0f + 0.5f );
 		}
-		image_t *skyFallbackFace = VK_CreateSolidImage( "*skyFallback", r, g, b, 255 );
+		VK_DestroyWorldImage( s_skyFallbackImage );
+		s_skyFallbackImage = VK_CreateSolidImage( "*skyFallback", r, g, b, 255 );
 		for ( int i = 0; i < 6; i++ )
 		{
-			faces[i] = skyFallbackFace;
+			faces[i] = s_skyFallbackImage;
 		}
 	}
 
@@ -4071,7 +4077,14 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	// back without touching the projection matrix, so VK_BuildProjectionMatrix
 	// above can otherwise mirror rd-vanilla's formulas directly.
 	VkViewport viewport = { (float)fd->x, (float)( fd->y + fd->height ), (float)fd->width, -(float)fd->height, 0.0f, 1.0f };
-	VkRect2D scissor = { { fd->x, fd->y }, { (uint32_t)fd->width, (uint32_t)fd->height } };
+	// Clamped to the framebuffer: a UI model's view rectangle can reach past
+	// the screen edge, and a clear rectangle (below) must lie inside the
+	// render area.
+	const int scissorX0 = std::max( fd->x, 0 ), scissorY0 = std::max( fd->y, 0 );
+	const int scissorX1 = std::min( fd->x + fd->width, (int)vk.swapchainExtent.width );
+	const int scissorY1 = std::min( fd->y + fd->height, (int)vk.swapchainExtent.height );
+	VkRect2D scissor = { { scissorX0, scissorY0 },
+		{ (uint32_t)std::max( scissorX1 - scissorX0, 0 ), (uint32_t)std::max( scissorY1 - scissorY0, 0 ) } };
 	vkCmdSetViewport( cmd, 0, 1, &viewport );
 	vkCmdSetScissor( cmd, 0, 1, &scissor );
 	VK_SetSceneViewport( viewport );
@@ -4086,7 +4099,10 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	depthClear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | ( vk.depthHasStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0 );
 	depthClear.clearValue.depthStencil = { 1.0f, 0 };
 	VkClearRect depthRect = { scissor, 0, 1 };
-	vkCmdClearAttachments( cmd, 1, &depthClear, 1, &depthRect );
+	if ( scissor.extent.width && scissor.extent.height )
+	{
+		vkCmdClearAttachments( cmd, 1, &depthClear, 1, &depthRect );
+	}
 
 	if ( noWorld )
 	{

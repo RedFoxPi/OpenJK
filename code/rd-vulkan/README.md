@@ -6579,6 +6579,33 @@ Found on the way:
     `rand()` values exactly, but didn't change the fight. So the seed isn't
     the cause of the above.
 
+## Validation-layer pass over the reference scenes
+
+With the Khronos validation layer installed (rd-vulkan enables it when
+present), all 22 SP reference scenes were captured and the logs searched
+for its messages. Three real problems, all fixed:
+
+- **The resumed render pass wasn't compatible** with the main one
+  (force push scene, every draw after the screen copy). Two render passes
+  may differ only in load/store ops and layouts, not in their subpass
+  dependencies, and `vk.renderPassResume` had its own entry dependency.
+  Its dependencies are the main pass's now. `VK_CaptureScreenRegion` puts
+  the swapchain image back into attachment layout and makes the depth
+  visible with an explicit barrier after the blit. lavapipe drew it right
+  anyway; a stricter driver might not.
+- **A clear rectangle outside the framebuffer** (character menu). The UI
+  model's view rectangle reaches past the screen edge (x 445 + 372 > 800),
+  and the per-scene depth clear used it as is. The scissor and the clear
+  are clamped to the framebuffer now, and an empty rectangle isn't cleared.
+- **A leaked image per map load** on maps whose sky shader has no real
+  faces (hoth2, vjun1). The flat-colour fallback face came from
+  `VK_CreateSolidImage`, which registers nothing, so it was never
+  destroyed. The world owns it now and frees it with the lightmaps.
+
+Earlier, in the `vid_restart` work, the same layer found the 2D pipelines
+missing their depth-stencil state (see "`vid_restart`: Ghoul2 instances,
+frame counter, present mode").
+
 ## What's actually implemented
 
 - Real Vulkan bring-up: instance, physical/logical device, swapchain, render
