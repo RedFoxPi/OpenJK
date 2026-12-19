@@ -341,10 +341,9 @@ void RE_BeginFrame( stereoFrame_t stereoFrame )
 	// any real resize permanently froze rendering (every later frame's
 	// acquire kept failing against a swapchain still sized for the old
 	// window) until a full engine restart, not just until the next resize.
-	int drawableW = 0, drawableH = 0;
-	SDL_Vulkan_GetDrawableSize( vk.window, &drawableW, &drawableH );
-	if ( drawableW > 0 && drawableH > 0 &&
-		( (uint32_t)drawableW != vk.swapchainExtent.width || (uint32_t)drawableH != vk.swapchainExtent.height ) )
+	VkExtent2D target;
+	if ( VK_SwapchainTargetExtent( target ) &&
+		( target.width != vk.swapchainExtent.width || target.height != vk.swapchainExtent.height ) )
 	{
 		VK_RecreateSwapchain();
 	}

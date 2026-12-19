@@ -797,7 +797,11 @@ window_t WIN_Init( const windowDesc_t *windowDesc, glconfig_t *glConfig )
 	{
 		switch(info.subsystem) {
 			case SDL_SYSWM_WINDOWS:
-				window.handle = info.info.win.window;
+				// A Vulkan renderer keeps the SDL_Window* set above.
+				if ( windowDesc->api != GRAPHICS_API_VULKAN )
+				{
+					window.handle = info.info.win.window;
+				}
 				break;
 
 			default:

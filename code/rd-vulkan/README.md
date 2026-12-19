@@ -6671,6 +6671,30 @@ doesn't, after it both do, with the same texture. New reference scene
 `sp_t2_rancor_remote` (the build before the fix fails it, blob 30/12); all
 25 scenes pass.
 
+## Fullscreen: a swapchain rebuilt every frame, and the Windows handle
+
+Found while checking a fullscreen report (which turned out to be vanilla's
+renderer):
+- **The swapchain was rebuilt on every frame in fullscreen** when the
+  display doesn't switch to `r_mode`'s size. The per-frame resize check
+  compared the swapchain with SDL's drawable size, but in fullscreen SDL
+  reports the requested mode while the surface keeps another size. The
+  new swapchain always got the surface's size again, so the sizes never
+  matched: over 200 rebuilds, each with a full GPU wait, in a few seconds
+  of an Xvfb fullscreen run. The check and the rebuild now use the
+  surface's current extent (the drawable size only where the surface
+  leaves the size open, as on Wayland): 0 rebuilds in the same run.
+- **The game is told the size actually drawn.** If the swapchain doesn't
+  have `r_mode`'s size at startup (fullscreen at the desktop's size), the
+  size given to the game (glConfig) is the swapchain's, so the 3D view
+  fills the screen instead of a corner.
+- **Windows:** `WIN_Init` (shared/sdl/sdl_window.cpp) replaced the window
+  handle with the native HWND on Windows, but rd-vulkan needs the
+  SDL_Window. It keeps the SDL handle for a Vulkan renderer now. Not
+  testable here (Linux only).
+
+All 25 reference scenes pass.
+
 ## Game divergence: what's left
 
 The same method as for the explosion (see "Explosion edge"): log every

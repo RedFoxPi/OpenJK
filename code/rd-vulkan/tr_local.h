@@ -1094,3 +1094,6 @@ void VK_DestroyReadbackImage( void );
 // for the exact frozen-rendering bug it fixes and RE_BeginFrame's own
 // comment (tr_cmds.cpp) for both call sites.
 void VK_RecreateSwapchain( void );
+// The extent the swapchain must have now (tr_init.cpp); false while the
+// window has no area (minimized).
+bool VK_SwapchainTargetExtent( VkExtent2D &out );

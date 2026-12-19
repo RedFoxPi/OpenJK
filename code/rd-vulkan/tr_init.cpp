@@ -671,11 +671,39 @@ static void VK_DestroySwapchainResources( void )
 // recreation step exists to port) - this is a from-scratch implementation
 // of what Vulkan's own swapchain model requires, same "reuse strategy"
 // this renderer applies throughout (see README.md).
+// The size the swapchain has to have: the surface's current extent, which
+// is what vkCreateSwapchainKHR must be given wherever it's defined (X11,
+// Windows); only where the surface leaves it to the application (Wayland:
+// 0xFFFFFFFF) the window's drawable size. These two can disagree in
+// fullscreen - SDL reports the requested display mode while the surface
+// keeps another size when the display doesn't switch modes - and comparing
+// the swapchain against the drawable size then asked for a new swapchain on
+// every frame, forever.
+bool VK_SwapchainTargetExtent( VkExtent2D &out )
+{
+	VkSurfaceCapabilitiesKHR caps;
+	if ( vkGetPhysicalDeviceSurfaceCapabilitiesKHR( vk.physicalDevice, vk.surface, &caps ) != VK_SUCCESS )
+	{
+		return false;
+	}
+	if ( caps.currentExtent.width != UINT32_MAX )
+	{
+		out = caps.currentExtent;
+	}
+	else
+	{
+		int w = 0, h = 0;
+		SDL_Vulkan_GetDrawableSize( vk.window, &w, &h );
+		out.width = (uint32_t)std::max( w, 0 );
+		out.height = (uint32_t)std::max( h, 0 );
+	}
+	return out.width > 0 && out.height > 0;
+}
+
 void VK_RecreateSwapchain( void )
 {
-	int w = 0, h = 0;
-	SDL_Vulkan_GetDrawableSize( vk.window, &w, &h );
-	if ( w <= 0 || h <= 0 )
+	VkExtent2D target;
+	if ( !VK_SwapchainTargetExtent( target ) )
 	{
 		// Minimized (or otherwise zero-area) - nothing to recreate yet;
 		// the caller's own per-frame size check will retry once the
@@ -1873,6 +1901,18 @@ void R_Init( void )
 	VK_PickPhysicalDevice();
 	VK_CreateLogicalDevice();
 	VK_CreateSwapchain();
+	// The game lays its views out in glConfig's size (the client copies it
+	// at RE_BeginRegistration), so it has to be the size actually drawn: in
+	// fullscreen on a display that doesn't switch to r_mode's size, the
+	// surface is the desktop's size and the 3D view would otherwise fill
+	// only r_mode's corner of it.
+	if ( vk.swapchainExtent.width != (uint32_t)vk.glConfig.vidWidth || vk.swapchainExtent.height != (uint32_t)vk.glConfig.vidHeight )
+	{
+		ri.Printf( PRINT_ALL, "rd-vulkan: drawing at %ux%u, not the mode's %dx%d\n",
+			vk.swapchainExtent.width, vk.swapchainExtent.height, vk.glConfig.vidWidth, vk.glConfig.vidHeight );
+		vk.glConfig.vidWidth = (int)vk.swapchainExtent.width;
+		vk.glConfig.vidHeight = (int)vk.swapchainExtent.height;
+	}
 	VK_CreateDepthResources();
 	VK_CreateRenderPass();
 	VK_CreateFramebuffers();
