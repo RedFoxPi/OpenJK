@@ -6939,8 +6939,8 @@ void StandardBotAI(bot_state_t *bs, float thinktime)
 			headlevel[2] += bs->currentEnemy->client->ps.viewheight;
 		}
 		else
-		{
-			VectorCopy(bs->currentEnemy->client->ps.origin, headlevel);
+		{	// not a client: client is NULL here
+			VectorCopy(bs->currentEnemy->r.currentOrigin, headlevel);
 		}
 
 		if (!bs->frame_Enemy_Vis)

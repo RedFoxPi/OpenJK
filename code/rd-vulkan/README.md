@@ -6824,12 +6824,25 @@ driver, so the game runs under XWayland.
   instead of the new effect. It takes the `CEffect*` by value now
   (`code/cgame/FxUtil.cpp`), and full `-O3` builds run t2_rancor through
   with both renderers. (`codeJK2/` and `codemp/` have the same casts.)
-  Every optimized run still ends in a segfault at exit, with either
-  renderer: the game's
-  global `gentity_s` destructors still hold Ghoul2 handles and call
-  `SV_TheGhoul2InfoArray`, whose `re` table `CL_ShutdownRef` has already
-  cleared. Unoptimized renderers exit cleanly. Both are open; neither is
-  specific to rd-vulkan.
+  Every optimized run also ended in a segfault at exit, with either
+  renderer: the game's global `gentity_s` destructors still held Ghoul2
+  handles and called `SV_TheGhoul2InfoArray`, whose `re` table
+  `CL_ShutdownRef` had already cleared. The handles were stale because
+  `G2API_CleanGhoul2Models` (`code/rd-vanilla/G2_API.cpp`, which rd-vulkan
+  includes) called `ghoul2.~CGhoul2Info_v()` on a live object: that ends
+  its lifetime, so GCC's `-flifetime-dse` drops the destructor's
+  `mItem = 0`. It calls `Free()` now, and optimized builds quit cleanly.
+  With both fixes, all 25 SP scenes run with fully optimized builds of
+  either renderer.
+- **Open: rd-vulkan's optimized build changes the game.** Vanilla's shots
+  are pixel-identical between `-O0` and `-O3` builds (game included), but
+  rd-vulkan's are not: `sp_t3_rift_saber` diverges completely (player and
+  camera elsewhere), and `sp_kor1_intro` and `sp_t3_rift_vidrestart`
+  differ even between two `-O3` runs, while the `-O0` build is identical
+  over three. Something rd-vulkan hands the game (bolts, collision, model
+  bounds, ...) depends on the build, most likely a read of uninitialized
+  data. One candidate seen on the way: `RE_GetBModelVerts` is a stub that
+  never fills `verts`, which `g_breakable.cpp` uses when glass breaks.
 - **Profile** (`perf`, t3_rift fullscreen 1080p, optimized renderer):
   rd-vulkan's own code is 23% of the samples, Intel's driver
   (`libvulkan_intel.so`) 31%, the kernel 21%. Static MD3 models

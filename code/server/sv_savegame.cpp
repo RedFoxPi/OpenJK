@@ -158,7 +158,9 @@ void SV_WipeGame_f(void)
 */
 void SG_StoreSaveGameComment(const char *sComment)
 {
-	memmove(saveGameComment,sComment,iSG_COMMENT_SIZE);
+	// A string copy: callers pass short strings (""), and copying a fixed
+	// iSG_COMMENT_SIZE bytes read past their end.
+	Q_strncpyz(saveGameComment, sComment, sizeof(saveGameComment));
 }
 
 qboolean SV_TryLoadTransition( const char *mapname )

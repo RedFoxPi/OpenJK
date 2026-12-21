@@ -791,6 +791,13 @@ static void copy_retail_gclient_to_current(
 	const size_t src_post_offset = offsetof(RetailGClient, ps.dualSabers);
 	const size_t src_post_size = sizeof(RetailGClient) - src_post_offset;
 	const size_t dst_post_offset = offsetof(gclient_t, ps.dualSabers);
+	static_assert(
+		sizeof(RetailGClient) - offsetof(RetailGClient, ps.dualSabers) ==
+			sizeof(gclient_t) - offsetof(gclient_t, ps.dualSabers),
+		"the part after the sabers must have the same size in both layouts");
+	static_assert(
+		offsetof(RetailGClient, ps.saber[0]) == offsetof(gclient_t, ps.saber[0]),
+		"the part before the sabers must have the same layout in both");
 
 	::memcpy(
 		reinterpret_cast<char*>(&dst),
@@ -803,9 +810,13 @@ static void copy_retail_gclient_to_current(
 			dst.ps.saber[i]);
 	}
 
+	// The part after the sabers has the same layout in both, but starts at a
+	// different offset (the retail saber struct has another size): write at
+	// dst's offset, read at src's. (The two were swapped, reading past the
+	// end of the retail client and writing the tail to the wrong place.)
 	::memcpy(
-		reinterpret_cast<char*>(&dst) + src_post_offset,
-		reinterpret_cast<const char*>(&src) + dst_post_offset,
+		reinterpret_cast<char*>(&dst) + dst_post_offset,
+		reinterpret_cast<const char*>(&src) + src_post_offset,
 		src_post_size);
 }
 
