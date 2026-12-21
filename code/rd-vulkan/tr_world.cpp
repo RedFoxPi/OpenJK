@@ -202,6 +202,8 @@ struct WorldSurfaceBatch
 	// Sort keys keeping a surface's passes together and in stage order -
 	// groupId is the BSP surface index (unique per surface).
 	int groupId = 0;
+	// A patch's draw-time LOD (s_patchLods), -1 for other surfaces.
+	int patchLod = -1;
 	int stageIndex = 0;
 	// world.vert's stage colour bits (see the shader): bit 0 rgb from
 	// stageColor, bit 1 alpha from stageColor. 0 = vertex colour and alpha.
@@ -274,10 +276,30 @@ struct WorldDlightSurface
 	bool textured;
 	bool forceSight;
 	int deformGroup;
+	int patchLod;	// WorldSurfaceBatch::patchLod
 };
 static std::vector<WorldDlightSurface> s_dlightSurfaces;
 // s_dlightSurfaces indexes per inline model (0 = the world itself).
 static std::vector<std::vector<uint32_t>> s_dlightSurfacesByModel;
+
+// See VK_BuildPatchLodLevels.
+struct PatchLodLevel
+{
+	bool full;	// every row and column: the batch's own index range
+	uint32_t firstIndex, indexCount;
+};
+struct PatchLod
+{
+	float origin[3];	// vanilla's lodOrigin/lodRadius: the grid's bounds
+	float radius;
+	std::vector<float> thresholds;		// distinct errors > 0, ascending
+	std::vector<PatchLodLevel> levels;	// thresholds.size() + 1
+	// For building the levels.
+	uint32_t vertBase;
+	int width, height;
+	std::vector<float> widthLodError, heightLodError;
+};
+static std::vector<PatchLod> s_patchLods;
 static image_t *s_dlightImage = nullptr;
 
 // The last scene's refdef flags, for RE_GetLighting's light-amp goggles
@@ -406,6 +428,15 @@ struct WorldFogEntry
 	float opaqueDist;
 };
 static std::vector<WorldFogEntry> s_worldFogs;
+// The light amplification goggles (cgame's zoomMode 3): RE_LAGoggles before
+// the scene, cleared by RE_ClearScene, as rd-vanilla's tr.refdef.doLAGoggles.
+// While on, every world surface and entity is in one fog of its own (vanilla
+// puts all draw surfaces in the extra fog slot after the map's fogs, a
+// non-surface fog with the eye inside: the fog volume curve) and lightmaps
+// are white (RB_SetMaterialBasedProperties' fullbright lightmap bundles).
+static bool s_laGoggles = false;
+static WorldFogEntry s_laGogglesFog = {};
+static int s_lastSceneTime = 0;	// refdef time (ms) of the last scene
 // Index into s_worldFogs for this map's single global fog, or -1 if it has
 // none - kept separately since VK_HasWorldFog/GetWorldFogColor/
 // SetWorldFogColor (tr_weather.cpp's fog-colour-override API) and "ranged
@@ -542,6 +573,7 @@ void VK_ShutdownWorld( void )
 	s_brushModels.clear();
 	s_dlightSurfaces.clear();
 	s_dlightSurfacesByModel.clear();
+	s_patchLods.clear();
 	s_dlightImage = nullptr;
 	s_worldFogs.clear();
 	s_globalFogIndex = -1;
@@ -1166,6 +1198,49 @@ static float VK_FogPushDistance( int fogIndex, float opaqueDist )
 	return fogIndex == s_globalFogIndex ? opaqueDist : -opaqueDist;
 }
 
+static float VK_ComputeRangedFogStart( int fogIndex, float opaqueDist );
+
+// The fog push for a surface in fog fogIndex (-1: none): colour, fogColor.a
+// and fogStart.x. False for no fog.
+static bool VK_SurfaceFogPush( int fogIndex, float color[3], float &pushDistance, float &start )
+{
+	if ( s_laGoggles )
+	{
+		VectorCopy( s_laGogglesFog.color, color );
+		pushDistance = -s_laGogglesFog.opaqueDist;
+		start = 0.0f;
+		return true;
+	}
+	if ( fogIndex < 0 )
+	{
+		return false;
+	}
+	const WorldFogEntry &fog = s_worldFogs[fogIndex];
+	VectorCopy( fog.color, color );
+	pushDistance = VK_FogPushDistance( fogIndex, fog.opaqueDist );
+	start = VK_ComputeRangedFogStart( fogIndex, fog.opaqueDist );
+	return true;
+}
+
+// rd-vanilla's RE_LAGoggles: its fog's green varies a little every frame,
+// and its density pulses with the (previous scene's) time. It sets
+// depthForOpaque 10000 but tcScale 2 / ( 10000 * ( 1 + cos( t ) * 0.1 ) ),
+// where a map fog's is 1 / ( depthForOpaque * 8 ): so it is opaque at
+// 10000 * ( 1 + cos( t ) * 0.1 ) / 16 units.
+void VK_SetLAGoggles( void )
+{
+	s_laGoggles = true;
+	s_laGogglesFog.color[0] = 0.75f;
+	s_laGogglesFog.color[1] = 0.42f + Q_flrand( 0.0f, 1.0f ) * 0.025f;
+	s_laGogglesFog.color[2] = 0.07f;
+	s_laGogglesFog.opaqueDist = 10000.0f * ( 1.0f + cosf( s_lastSceneTime * 0.001f ) * 0.1f ) / 16.0f;
+}
+
+void VK_ClearLAGoggles( void )
+{
+	s_laGoggles = false;
+}
+
 static float VK_ComputeRangedFogStart( int fogIndex, float opaqueDist )
 {
 	if ( fogIndex != s_globalFogIndex || s_rangedFog == 0.0f )
@@ -1414,7 +1489,8 @@ static void VK_MakePatchMeshNormals( int width, int height, PatchGrid &ctrl )
 // R_SubdividePatchToGrid: points is width x height control points, row-major.
 // Returns false for a patch too large to subdivide (vanilla's limits).
 static bool VK_SubdividePatchToGrid( int width, int height, const PatchVert *points,
-	std::vector<PatchVert> &outVerts, int &outWidth, int &outHeight )
+	std::vector<PatchVert> &outVerts, int &outWidth, int &outHeight,
+	std::vector<float> *outWidthLodError = nullptr, std::vector<float> *outHeightLodError = nullptr )
 {
 	if ( width < 3 || height < 3 || width > VK_MAX_GRID_SIZE || height > VK_MAX_GRID_SIZE )
 	{
@@ -1539,6 +1615,14 @@ static bool VK_SubdividePatchToGrid( int width, int height, const PatchVert *poi
 
 	VK_MakePatchMeshNormals( width, height, ctrl );
 
+	if ( outWidthLodError )
+	{
+		outWidthLodError->assign( errorTable[0], errorTable[0] + width );
+	}
+	if ( outHeightLodError )
+	{
+		outHeightLodError->assign( errorTable[1], errorTable[1] + height );
+	}
 	outVerts.resize( (size_t)width * height );
 	for ( int i = 0; i < width; i++ )
 	{
@@ -1550,6 +1634,105 @@ static bool VK_SubdividePatchToGrid( int width, int height, const PatchVert *poi
 	outWidth = width;
 	outHeight = height;
 	return true;
+}
+
+// r_lodCurveError: rd-vanilla's draw-time patch LOD (RB_SurfaceGrid,
+// LodErrorForVolume in tr_surface.cpp). Each row and column of the grid
+// between the edges has an error from the subdivision (1 / how far its
+// span bent off the chord; 0 for a control point's own row, kept always).
+// Per frame, lodError = r_lodCurveError / (the patch's distance along the
+// view direction - its radius, at least 1), and only rows and columns with
+// error <= lodError are drawn. The kept set only changes at those error
+// values, so every set a patch can draw is triangulated at load, after the
+// other surfaces' indices (s_patchLods), and the draw picks one.
+
+static void VK_BuildPatchLodLevels( std::vector<uint32_t> &indexes )
+{
+	size_t added = 0;
+	for ( PatchLod &lod : s_patchLods )
+	{
+		lod.thresholds.clear();
+		for ( int i = 1; i < lod.width - 1; i++ )
+		{
+			if ( lod.widthLodError[i] > 0.0f ) lod.thresholds.push_back( lod.widthLodError[i] );
+		}
+		for ( int i = 1; i < lod.height - 1; i++ )
+		{
+			if ( lod.heightLodError[i] > 0.0f ) lod.thresholds.push_back( lod.heightLodError[i] );
+		}
+		std::sort( lod.thresholds.begin(), lod.thresholds.end() );
+		lod.thresholds.erase( std::unique( lod.thresholds.begin(), lod.thresholds.end() ), lod.thresholds.end() );
+		lod.levels.assign( lod.thresholds.size() + 1, PatchLodLevel() );
+		for ( size_t k = 0; k < lod.levels.size(); k++ )
+		{
+			// Level k: lodError at least thresholds[k-1], below thresholds[k].
+			const float lodError = k == 0 ? 0.0f : lod.thresholds[k - 1];
+			std::vector<int> widthTable( 1, 0 ), heightTable( 1, 0 );
+			for ( int i = 1; i < lod.width - 1; i++ )
+			{
+				if ( lod.widthLodError[i] <= lodError ) widthTable.push_back( i );
+			}
+			widthTable.push_back( lod.width - 1 );
+			for ( int i = 1; i < lod.height - 1; i++ )
+			{
+				if ( lod.heightLodError[i] <= lodError ) heightTable.push_back( i );
+			}
+			heightTable.push_back( lod.height - 1 );
+			PatchLodLevel &level = lod.levels[k];
+			level.full = (int)widthTable.size() == lod.width && (int)heightTable.size() == lod.height;
+			if ( level.full )
+			{
+				continue;
+			}
+			// RB_SurfaceGrid's triangles over the kept rows and columns.
+			level.firstIndex = (uint32_t)indexes.size();
+			for ( size_t r = 0; r + 1 < heightTable.size(); r++ )
+			{
+				for ( size_t c = 0; c + 1 < widthTable.size(); c++ )
+				{
+					const uint32_t v2 = lod.vertBase + heightTable[r] * lod.width + widthTable[c];
+					const uint32_t v1 = lod.vertBase + heightTable[r] * lod.width + widthTable[c + 1];
+					const uint32_t v3 = lod.vertBase + heightTable[r + 1] * lod.width + widthTable[c];
+					const uint32_t v4 = lod.vertBase + heightTable[r + 1] * lod.width + widthTable[c + 1];
+					indexes.push_back( v2 ); indexes.push_back( v3 ); indexes.push_back( v1 );
+					indexes.push_back( v1 ); indexes.push_back( v3 ); indexes.push_back( v4 );
+				}
+			}
+			level.indexCount = (uint32_t)indexes.size() - level.firstIndex;
+			added += level.indexCount;
+		}
+		lod.widthLodError.clear();
+		lod.widthLodError.shrink_to_fit();
+		lod.heightLodError.clear();
+		lod.heightLodError.shrink_to_fit();
+	}
+	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: %d patches, %d indices for their LOD levels\n", (int)s_patchLods.size(), (int)added );
+}
+
+// The index range a patch draws this frame. cam and forward are the view
+// in the batch's own frame (an inline model's is its model space, as
+// vanilla's backEnd.ori transform of the lodOrigin).
+static void VK_PatchLodRange( int patchLod, const float cam[3], const float forward[3], uint32_t &firstIndex, uint32_t &indexCount )
+{
+	const PatchLod &lod = s_patchLods[patchLod];
+	float lodError = 0.0f;
+	if ( r_lodCurveError->value >= 0.0f )
+	{
+		const float delta[3] = { lod.origin[0] - cam[0], lod.origin[1] - cam[1], lod.origin[2] - cam[2] };
+		float d = fabsf( DotProduct( delta, forward ) ) - lod.radius;
+		if ( d < 1.0f )
+		{
+			d = 1.0f;
+		}
+		lodError = r_lodCurveError->value / d;
+	}
+	const size_t k = std::upper_bound( lod.thresholds.begin(), lod.thresholds.end(), lodError ) - lod.thresholds.begin();
+	const PatchLodLevel &level = lod.levels[k];
+	if ( !level.full )
+	{
+		firstIndex = level.firstIndex;
+		indexCount = level.indexCount;
+	}
 }
 
 // One drawable pass of a multi-stage world shader, resolved for one
@@ -2113,19 +2296,10 @@ static void VK_DrawWorldSurfaceSprites( VkCommandBuffer cmd, const refdef_t *fd,
 		push.fogStart[1] = push.fogStart[2] = 0.0f;
 		push.uvScale[3] = (float)group.stage->alphaFunc;
 		push.turb[0] = push.turb[1] = 0.0f;
-		push.lightDirPacked = 0;	// vertex colour and alpha
+		push.lightDirPacked = s_laGoggles ? ( 64u << 24 ) : 0;	// vertex colour and alpha
 		push.ambientPacked = 0;
 		push.directedPacked = 0;
-		if ( group.fogIndex >= 0 )
-		{
-			const WorldFogEntry &fog = s_worldFogs[group.fogIndex];
-			push.fogColor[0] = fog.color[0];
-			push.fogColor[1] = fog.color[1];
-			push.fogColor[2] = fog.color[2];
-			push.fogColor[3] = VK_FogPushDistance( group.fogIndex, fog.opaqueDist );
-			push.fogStart[0] = VK_ComputeRangedFogStart( group.fogIndex, fog.opaqueDist );
-		}
-		else
+		if ( !VK_SurfaceFogPush( group.fogIndex, push.fogColor, push.fogColor[3], push.fogStart[0] ) )
 		{
 			push.fogColor[0] = push.fogColor[1] = push.fogColor[2] = push.fogColor[3] = 0.0f;
 			push.fogStart[0] = 0.0f;
@@ -2839,6 +3013,31 @@ static int VK_PointInLeaf( const vec3_t p )
 	return -( node + 1 );
 }
 
+// rd-vanilla's R_inPVS: whether p2's cluster is in the collision model's PVS
+// row for p1's cluster (ri.CM_ClusterPVS, like vanilla). Without a world,
+// everything is visible. A p2 outside every cluster (in solid) is not;
+// vanilla reads the byte before the row for it.
+qboolean R_inPVS( vec3_t p1, vec3_t p2 )
+{
+	const int leaf1 = VK_PointInLeaf( p1 );
+	const int leaf2 = VK_PointInLeaf( p2 );
+	if ( leaf1 < 0 || leaf2 < 0 )
+	{
+		return qtrue;
+	}
+	const int cluster2 = s_visLeafs[leaf2].cluster;
+	if ( cluster2 < 0 )
+	{
+		return qfalse;
+	}
+	const byte *vis = ri.CM_ClusterPVS( s_visLeafs[leaf1].cluster );
+	if ( !vis )
+	{
+		return qtrue;
+	}
+	return ( vis[cluster2 >> 3] & ( 1 << ( cluster2 & 7 ) ) ) ? qtrue : qfalse;
+}
+
 static void VK_MarkVisibleSurfaces( const refdef_t *fd )
 {
 	if ( s_surfaceInPVS.empty() )
@@ -3394,6 +3593,7 @@ void RE_LoadWorldMap( const char *name )
 		// re-deriving it (or worse, testing every vertex) every frame.
 		float mins[3] = { 1e30f, 1e30f, 1e30f };
 		float maxs[3] = { -1e30f, -1e30f, -1e30f };
+		int patchLodIndex = -1;	// this patch's s_patchLods entry
 
 		if ( isPatch )
 		{
@@ -3416,11 +3616,16 @@ void RE_LoadWorldMap( const char *name )
 			}
 			std::vector<PatchVert> grid;
 			int gridW = 0, gridH = 0;
-			if ( VK_SubdividePatchToGrid( surf.patchWidth, surf.patchHeight, points.data(), grid, gridW, gridH ) )
+			PatchLod lod = {};
+			if ( VK_SubdividePatchToGrid( surf.patchWidth, surf.patchHeight, points.data(), grid, gridW, gridH,
+				&lod.widthLodError, &lod.heightLodError ) )
 			{
 				// A copy: cpuVerts grows below.
 				const WorldVertex tmpl = cpuVerts[surf.firstVert];
 				const uint32_t vertBase = (uint32_t)cpuVerts.size();
+				lod.vertBase = vertBase;
+				lod.width = gridW;
+				lod.height = gridH;
 				for ( const PatchVert &g : grid )
 				{
 					WorldVertex out = tmpl;
@@ -3451,6 +3656,16 @@ void RE_LoadWorldMap( const char *name )
 						cpuIndexes.push_back( v1 ); cpuIndexes.push_back( v3 ); cpuIndexes.push_back( v4 );
 					}
 				}
+				// R_SubdividePatchToGrid's localOrigin/meshRadius.
+				float half[3];
+				for ( int k = 0; k < 3; k++ )
+				{
+					lod.origin[k] = ( mins[k] + maxs[k] ) * 0.5f;
+					half[k] = mins[k] - lod.origin[k];
+				}
+				lod.radius = VectorLength( half );
+				patchLodIndex = (int)s_patchLods.size();
+				s_patchLods.push_back( std::move( lod ) );
 			}
 		}
 		else
@@ -3523,6 +3738,7 @@ void RE_LoadWorldMap( const char *name )
 		}
 		for ( size_t b = batchesBefore; b < s_worldSurfaces.size(); b++ )
 		{
+			s_worldSurfaces[b].patchLod = patchLodIndex;
 			s_worldSurfaces[b].bmodel = surfaceModel[i];
 			s_worldSurfaces[b].forceSight = ( shaders[surf.shaderNum].surfaceFlags & SURF_FORCESIGHT ) != 0;
 		}
@@ -3572,6 +3788,7 @@ void RE_LoadWorldMap( const char *name )
 	// vertex/index buffers uploaded below, independent of this vector's own
 	// order.
 	VK_GroupWorldSurfacesByState( cpuIndexes );
+	VK_BuildPatchLodLevels( cpuIndexes );
 
 	std::stable_sort( s_worldSurfaces.begin(), s_worldSurfaces.end(),
 		[]( const WorldSurfaceBatch &a, const WorldSurfaceBatch &b )
@@ -3652,6 +3869,7 @@ void RE_LoadWorldMap( const char *name )
 			pending.clamp );
 		d.forceSight = b.forceSight;
 		d.deformGroup = b.deformGroup;
+		d.patchLod = b.patchLod;
 		const int m = ( b.bmodel > 0 && (size_t)b.bmodel < s_dlightSurfacesByModel.size() ) ? b.bmodel : 0;
 		s_dlightSurfacesByModel[m].push_back( (uint32_t)s_dlightSurfaces.size() );
 		s_dlightSurfaces.push_back( d );
@@ -4165,13 +4383,20 @@ static void VK_RestoreFullViewport( VkCommandBuffer cmd )
 static void VK_RenderSceneView( const refdef_t *fd );
 
 // The scene's rectangle in pixels, top-down, clamped to the framebuffer, and
-// its (Y-flipped) viewport.
+// its (Y-flipped) viewport. The refdef is in the pixels the game was given
+// (vk.gameWidth/gameHeight); after a window resize the swapchain has
+// another size, and the rectangle is scaled to it, so the view still fills
+// the window (the 2D screen is a fixed 640x480 stretched over it anyway).
 static void VK_SceneRect( const refdef_t *fd, VkViewport &viewport, VkRect2D &scissor )
 {
-	viewport = { (float)fd->x, (float)( fd->y + fd->height ), (float)fd->width, -(float)fd->height, 0.0f, 1.0f };
-	const int scissorX0 = std::max( fd->x, 0 ), scissorY0 = std::max( fd->y, 0 );
-	const int scissorX1 = std::min( fd->x + fd->width, (int)vk.swapchainExtent.width );
-	const int scissorY1 = std::min( fd->y + fd->height, (int)vk.swapchainExtent.height );
+	const float sx = vk.gameWidth > 0 ? (float)vk.swapchainExtent.width / vk.gameWidth : 1.0f;
+	const float sy = vk.gameHeight > 0 ? (float)vk.swapchainExtent.height / vk.gameHeight : 1.0f;
+	const float x0 = fd->x * sx, y0 = fd->y * sy;
+	const float x1 = ( fd->x + fd->width ) * sx, y1 = ( fd->y + fd->height ) * sy;
+	viewport = { x0, y1, x1 - x0, -( y1 - y0 ), 0.0f, 1.0f };
+	const int scissorX0 = std::max( (int)lroundf( x0 ), 0 ), scissorY0 = std::max( (int)lroundf( y0 ), 0 );
+	const int scissorX1 = std::min( (int)lroundf( x1 ), (int)vk.swapchainExtent.width );
+	const int scissorY1 = std::min( (int)lroundf( y1 ), (int)vk.swapchainExtent.height );
 	scissor = { { scissorX0, scissorY0 },
 		{ (uint32_t)std::max( scissorX1 - scissorX0, 0 ), (uint32_t)std::max( scissorY1 - scissorY0, 0 ) } };
 }
@@ -4227,6 +4452,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 
 	VkCommandBuffer cmd = vk.activeCommandBuffer;
 	s_lastSceneRdflags = fd->rdflags;
+	s_lastSceneTime = fd->time;
 
 	float viewMatrix[16], projMatrix[16], mvp[16];
 	VK_BuildViewMatrix( fd, viewMatrix );
@@ -4478,6 +4704,10 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		}
 	};
 
+	// The view for patch LOD (VK_PatchLodRange) in the frame of the batches
+	// being drawn: the world's, or an inline model's (drawBrushEntities).
+	const float *lodCam = fd->vieworg;
+	const float *lodForward = fd->viewaxis[0];
 	auto drawBatch = [&]( const WorldSurfaceBatch &batch, const vkWorldPushConstants_t &base, float batchTime )
 	{
 		if ( batch.forceSight && !( fd->rdflags & RDF_ForceSightOn ) )
@@ -4584,15 +4814,12 @@ static void VK_RenderSceneView( const refdef_t *fd )
 				stageColorPacked |= (uint32_t)( v * 255.0f + 0.5f ) << ( c * 8 );
 			}
 		}
-		next.lightDirPacked = flags << 24;
+		// Bit 6: lightmaps white (light amplification goggles).
+		next.lightDirPacked = ( flags | ( s_laGoggles ? 64u : 0u ) ) << 24;
 		next.directedPacked = stageColorPacked;
 
-		if ( batch.fogIndex >= 0 )
+		if ( VK_SurfaceFogPush( batch.fogIndex, next.fogColor, next.fogColor[3], next.fogStart[0] ) )
 		{
-			const WorldFogEntry &fog = s_worldFogs[batch.fogIndex];
-			next.fogColor[0] = fog.color[0];
-			next.fogColor[1] = fog.color[1];
-			next.fogColor[2] = fog.color[2];
 			// A multi-stage pass may fog toward black or white instead
 			// (WorldSurfaceBatch::fogOverride).
 			if ( batch.fogOverride != 0 )
@@ -4600,8 +4827,6 @@ static void VK_RenderSceneView( const refdef_t *fd )
 				const float v = batch.fogOverride == 2 ? 1.0f : 0.0f;
 				next.fogColor[0] = next.fogColor[1] = next.fogColor[2] = v;
 			}
-			next.fogColor[3] = VK_FogPushDistance( batch.fogIndex, fog.opaqueDist );
-			next.fogStart[0] = VK_ComputeRangedFogStart( batch.fogIndex, fog.opaqueDist );
 		}
 		else
 		{
@@ -4639,11 +4864,16 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		// rd-vanilla's batching of consecutive same-shader surfaces into one
 		// tess buffer; driver cost is per draw call, and t2_rancor issued
 		// ~12000 of them per frame.
+		uint32_t firstIndex = batch.firstIndex, indexCount = batch.indexCount;
+		if ( batch.patchLod >= 0 )
+		{
+			VK_PatchLodRange( batch.patchLod, lodCam, lodForward, firstIndex, indexCount );
+		}
 		if ( pending.count && pipeline == vk.lastBoundPipeline && set == boundSet && deformed == deformBufferBound &&
-			vertexOffset == pending.vertexOffset && batch.firstIndex == pending.firstIndex + pending.count &&
+			vertexOffset == pending.vertexOffset && firstIndex == pending.firstIndex + pending.count &&
 			memcmp( &next, &worldPush, sizeof( next ) ) == 0 )
 		{
-			pending.count += batch.indexCount;
+			pending.count += indexCount;
 			return;
 		}
 		flushPending();
@@ -4670,8 +4900,8 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			vkCmdBindVertexBuffers( cmd, 0, 1, deformed ? &s_deformVertexBuffer : &s_worldVertexBuffer, &zero );
 			deformBufferBound = deformed;
 		}
-		pending.firstIndex = batch.firstIndex;
-		pending.count = batch.indexCount;
+		pending.firstIndex = firstIndex;
+		pending.count = indexCount;
 		pending.vertexOffset = vertexOffset;
 	};
 
@@ -4726,6 +4956,13 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			// rd-vanilla: shader time = refdef time - shaderTime (cgame sets
 			// it to freeze shader animation, EF_DISABLE_SHADER_ANIM).
 			const float entTime = timeSeconds - ent->shaderTime;
+			float forwardLocal[3];
+			for ( int k = 0; k < 3; k++ )
+			{
+				forwardLocal[k] = DotProduct( fd->viewaxis[0], ent->axis[k] );
+			}
+			lodCam = base.camPos;
+			lodForward = forwardLocal;
 			for ( uint32_t index : bm.batches )
 			{
 				const WorldSurfaceBatch &batch = s_worldSurfaces[index];
@@ -4734,6 +4971,8 @@ static void VK_RenderSceneView( const refdef_t *fd )
 					drawBatch( batch, base, entTime );
 				}
 			}
+			lodCam = fd->vieworg;
+			lodForward = fd->viewaxis[0];
 		}
 	};
 
@@ -4761,7 +5000,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		static_assert( sizeof( push ) <= sizeof( vkWorldPushConstants_t ), "dlight push must fit the world push range" );
 		const bool forceSightOn = ( fd->rdflags & RDF_ForceSightOn ) != 0;
 		auto drawSurfaces = [&]( const std::vector<uint32_t> &list, const float *modelMvp, const float origin[3],
-			const float camPos[3], const vkDlight_t &dl, bool cullToFrustum )
+			const float camPos[3], const float forward[3], const vkDlight_t &dl, bool cullToFrustum )
 		{
 			const float r = dl.radius;
 			bool pushed = false;
@@ -4784,12 +5023,18 @@ static void VK_RenderSceneView( const refdef_t *fd )
 					const WorldDeformGroup &group = s_deformGroups[surf.deformGroup];
 					vertexOffset = (int32_t)group.bufferBase - (int32_t)group.firstVertex;
 				}
+				// The same rows and columns as the surface's own draw.
+				uint32_t firstIndex = surf.firstIndex, indexCount = surf.indexCount;
+				if ( surf.patchLod >= 0 )
+				{
+					VK_PatchLodRange( surf.patchLod, camPos, forward, firstIndex, indexCount );
+				}
 				// Contiguous with the pending draw in the same state: extend.
 				if ( pending.count && pushed && textured == surf.textured && surf.pipeline == vk.lastBoundPipeline &&
 					surf.descriptorSet == boundSet && deformed == deformBufferBound && vertexOffset == pending.vertexOffset &&
-					surf.firstIndex == pending.firstIndex + pending.count )
+					firstIndex == pending.firstIndex + pending.count )
 				{
-					pending.count += surf.indexCount;
+					pending.count += indexCount;
 					continue;
 				}
 				flushPending();
@@ -4824,15 +5069,15 @@ static void VK_RenderSceneView( const refdef_t *fd )
 					vkCmdBindVertexBuffers( cmd, 0, 1, deformed ? &s_deformVertexBuffer : &s_worldVertexBuffer, &zero );
 					deformBufferBound = deformed;
 				}
-				pending.firstIndex = surf.firstIndex;
-				pending.count = surf.indexCount;
+				pending.firstIndex = firstIndex;
+				pending.count = indexCount;
 				pending.vertexOffset = vertexOffset;
 			}
 			flushPending();
 		};
 		for ( const vkDlight_t &dl : dlights )
 		{
-			drawSurfaces( s_dlightSurfacesByModel[0], mvp, dl.origin, fd->vieworg, dl, true );
+			drawSurfaces( s_dlightSurfacesByModel[0], mvp, dl.origin, fd->vieworg, fd->viewaxis[0], dl, true );
 		}
 		// Inline models: the light and camera moved into the model's frame
 		// (vanilla's R_TransformDlights / R_DlightBmodel).
@@ -4850,11 +5095,12 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			model[15] = 1.0f;
 			float modelMvp[16];
 			VK_MultiplyMatrix( model, mvp, modelMvp );
-			float camLocal[3], d[3];
+			float camLocal[3], forwardLocal[3], d[3];
 			VectorSubtract( fd->vieworg, ent->origin, d );
 			for ( int k = 0; k < 3; k++ )
 			{
 				camLocal[k] = DotProduct( d, ent->axis[k] );
+				forwardLocal[k] = DotProduct( fd->viewaxis[0], ent->axis[k] );
 			}
 			for ( const vkDlight_t &dl : dlights )
 			{
@@ -4864,7 +5110,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 				{
 					local[k] = DotProduct( d, ent->axis[k] );
 				}
-				drawSurfaces( s_dlightSurfacesByModel[m], modelMvp, local, camLocal, dl, false );
+				drawSurfaces( s_dlightSurfacesByModel[m], modelMvp, local, camLocal, forwardLocal, dl, false );
 			}
 		}
 		if ( deformBufferBound )
@@ -5032,6 +5278,11 @@ void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPus
 
 	push.fogColor[0] = push.fogColor[1] = push.fogColor[2] = push.fogColor[3] = 0.0f;
 	push.fogStart[0] = 0.0f;
+	if ( ( fd->rdflags & RDF_NOWORLDMODEL ) == 0 && s_laGoggles && s_worldLoaded )
+	{
+		VK_SurfaceFogPush( -1, push.fogColor, push.fogColor[3], push.fogStart[0] );
+		return;
+	}
 	if ( ( fd->rdflags & RDF_NOWORLDMODEL ) || s_globalFogIndex < 0 )
 	{
 		return;

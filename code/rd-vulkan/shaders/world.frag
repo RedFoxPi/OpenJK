@@ -4,6 +4,7 @@ layout(location = 0) in vec2 fragUV;
 layout(location = 1) in vec2 fragLightmapUV;
 layout(location = 2) in float fragFogDist;
 layout(location = 3) in vec4 fragColor;
+layout(location = 4) flat in uint fragFlags;	// world.vert's per-draw flags
 layout(location = 0) out vec4 outColor;
 
 layout(binding = 0) uniform sampler2D diffuseTex;
@@ -55,6 +56,15 @@ void main() {
     else if ( alphaFuncMode == 4 && diffuse.a < 0.75 ) discard;
 
     vec4 lightmap = texture(lightmapTex, fragLightmapUV);
+    if ((fragFlags & 64u) != 0u) {
+        // Light amplification goggles: rd-vanilla binds the white image
+        // for every lightmap bundle - the lightmap here, and a $lightmap
+        // stage's image (tcGen lightmap, bit 3).
+        lightmap = vec4(1.0);
+        if ((fragFlags & 8u) != 0u) {
+            diffuse.rgb = vec3(1.0);
+        }
+    }
     // (camPos.w is a texture-matrix term now - see world.vert.)
     vec3 shaded = diffuse.rgb * lightmap.rgb * fragColor.rgb;
 

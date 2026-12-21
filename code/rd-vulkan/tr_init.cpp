@@ -40,6 +40,7 @@ cvar_t *r_ghoul2AnimDebug = nullptr;
 cvar_t *r_mapOverBrightBits = nullptr;
 cvar_t *r_dynamiclight = nullptr;
 cvar_t *r_DynamicGlow = nullptr;
+cvar_t *r_lodCurveError = nullptr;
 cvar_t *r_DynamicGlowPasses = nullptr;
 cvar_t *r_DynamicGlowDelta = nullptr;
 cvar_t *r_DynamicGlowIntensity = nullptr;
@@ -1974,6 +1975,7 @@ void R_Init( void )
 	r_dynamiclight = ri.Cvar_Get( "r_dynamiclight", "1", CVAR_ARCHIVE );
 	// Dynamic glow, rd-vanilla's cvars and defaults (off by default).
 	r_DynamicGlow = ri.Cvar_Get( "r_DynamicGlow", "0", CVAR_ARCHIVE_ND );
+	r_lodCurveError = ri.Cvar_Get( "r_lodCurveError", "250", CVAR_ARCHIVE_ND );
 	r_DynamicGlowPasses = ri.Cvar_Get( "r_DynamicGlowPasses", "5", CVAR_ARCHIVE_ND );
 	r_DynamicGlowDelta = ri.Cvar_Get( "r_DynamicGlowDelta", "0.8f", CVAR_ARCHIVE_ND );
 	r_DynamicGlowIntensity = ri.Cvar_Get( "r_DynamicGlowIntensity", "1.13f", CVAR_ARCHIVE_ND );
@@ -2177,6 +2179,8 @@ void RE_Shutdown( qboolean destroyWindow, qboolean restarting )
 void RE_BeginRegistration( glconfig_t *config )
 {
 	*config = vk.glConfig;
+	vk.gameWidth = vk.glConfig.vidWidth;
+	vk.gameHeight = vk.glConfig.vidHeight;
 	vk.registered = qtrue;
 }
 
@@ -2369,7 +2373,9 @@ void RE_DrawRotatePic2( float x, float y, float w, float h, float s1, float t1, 
 
 	VK_DrawQuad( v0x, v0y, s1, t1, v1x, v1y, s2, t1, v2x, v2y, s2, t2, v3x, v3y, s1, t2, hShader );
 }
-void RE_LAGoggles( void ) {}
+void RE_LAGoggles( void ) { VK_SetLAGoggles(); }
+// Not ported: rd-vanilla's queues an RC_SCISSOR for later 2D draws, but
+// its only SP caller, cgame's CG_Scissor, is never called itself.
 void RE_Scissor( float x, float y, float w, float h ) { (void)x; (void)y; (void)w; (void)h; }
 // rd-vanilla's RE_UploadCinematic (tr_draw.cpp): a cinematic's new frame
 // into its scratch image - only when it changed, except for the first frame.
@@ -2405,14 +2411,92 @@ void RE_DrawStretchRaw( int x, int y, int w, int h, int cols, int rows, const by
 		(float)( x + w ), (float)( y + h ), 1.0f, 1.0f, (float)x, (float)( y + h ), 0.0f, 1.0f, handle );
 	memcpy( vk.drawColor, savedColor, sizeof( savedColor ) );
 }
+// rd-vanilla's RE_TempRawImage_ReadFromFile (tr_draw.cpp): raw pixels of an
+// image file, box-filtered to *piWidth x *piHeight when pbReSampleBuffer is
+// given. The server uses it for a savegame's screenshot when there is none
+// to take yet (an auto-save before the level is drawn): levelshots/<map>.
+// RE_TempRawImage_CleanUp frees the loaded picture afterwards.
+static byte *s_tempRawPic = nullptr;
+
+static byte *VK_ReSampleRawImage( byte *pbLoadedPic, int iLoadedWidth, int iLoadedHeight,
+	byte *pbReSampleBuffer, int *piWidth, int *piHeight )
+{
+	if ( pbReSampleBuffer == NULL || ( iLoadedWidth == *piWidth && iLoadedHeight == *piHeight ) )
+	{
+		*piWidth = iLoadedWidth;
+		*piHeight = iLoadedHeight;
+		return pbLoadedPic;
+	}
+	const float fXStep = (float)iLoadedWidth / (float)*piWidth;
+	const float fYStep = (float)iLoadedHeight / (float)*piHeight;
+	const int iTotPixelsPerDownSample = (int)ceil( fXStep ) * (int)ceil( fYStep );
+	byte *pbDst = pbReSampleBuffer;
+	for ( int y = 0; y < *piHeight; y++ )
+	{
+		for ( int x = 0; x < *piWidth; x++ )
+		{
+			int r = 0, g = 0, b = 0;
+			for ( float yy = (float)y * fYStep; yy < (float)( y + 1 ) * fYStep; yy += 1 )
+			{
+				for ( float xx = (float)x * fXStep; xx < (float)( x + 1 ) * fXStep; xx += 1 )
+				{
+					const byte *pbSrc = pbLoadedPic + 4 * ( ( (int)yy * iLoadedWidth ) + (int)xx );
+					r += pbSrc[0];
+					g += pbSrc[1];
+					b += pbSrc[2];
+				}
+			}
+			pbDst[0] = r / iTotPixelsPerDownSample;
+			pbDst[1] = g / iTotPixelsPerDownSample;
+			pbDst[2] = b / iTotPixelsPerDownSample;
+			pbDst[3] = 255;
+			pbDst += 4;
+		}
+	}
+	return pbReSampleBuffer;
+}
+
+void RE_TempRawImage_CleanUp( void )
+{
+	if ( s_tempRawPic )
+	{
+		R_Free( s_tempRawPic );
+		s_tempRawPic = nullptr;
+	}
+}
+
 byte *RE_TempRawImage_ReadFromFile( const char *psLocalFilename, int *piWidth, int *piHeight, byte *pbReSampleBuffer, qboolean qbVertFlip )
 {
-	(void)psLocalFilename; (void)pbReSampleBuffer; (void)qbVertFlip;
-	if ( piWidth ) *piWidth = 0;
-	if ( piHeight ) *piHeight = 0;
-	return nullptr;
+	RE_TempRawImage_CleanUp();
+
+	byte *pbReturn = NULL;
+	if ( psLocalFilename && piWidth && piHeight )
+	{
+		int iLoadedWidth, iLoadedHeight;
+		R_LoadImage( psLocalFilename, &s_tempRawPic, &iLoadedWidth, &iLoadedHeight );
+		if ( s_tempRawPic )
+		{
+			pbReturn = VK_ReSampleRawImage( s_tempRawPic, iLoadedWidth, iLoadedHeight, pbReSampleBuffer, piWidth, piHeight );
+		}
+	}
+	if ( pbReturn && qbVertFlip )
+	{
+		unsigned int *pSrcLine = (unsigned int *)pbReturn;
+		unsigned int *pDstLine = (unsigned int *)pbReturn + ( *piHeight * *piWidth ) - *piWidth;
+		for ( int iLineCount = 0; iLineCount < *piHeight / 2; iLineCount++ )
+		{
+			for ( int x = 0; x < *piWidth; x++ )
+			{
+				const unsigned int l = pSrcLine[x];
+				pSrcLine[x] = pDstLine[x];
+				pDstLine[x] = l;
+			}
+			pSrcLine += *piWidth;
+			pDstLine -= *piWidth;
+		}
+	}
+	return pbReturn;
 }
-void RE_TempRawImage_CleanUp( void ) {}
 void R_LerpTag( orientation_t *tag, qhandle_t model, int startFrame, int endFrame, float frac, const char *tagName )
 {
 	if ( !VK_LerpModelTag( model, startFrame, endFrame, frac, tagName, tag ) )
@@ -2460,7 +2544,6 @@ void RE_GetModelBounds( refEntity_t *refEnt, vec3_t bounds1, vec3_t bounds2 )
 void RE_SVModelInit( void ) { G2Core_SVModelInit(); }
 void R_InitWorldEffects( void ) { VK_InitWorldEffects(); }
 void R_ClearStuffToStopGhoul2CrashingThings( void ) { G2Core_ClearStuffToStopGhoul2CrashingThings(); }
-qboolean R_inPVS( vec3_t p1, vec3_t p2 ) { (void)p1; (void)p2; return qtrue; }
 // cgame's cgi_R_SetRefractProp writes these (vanilla's tr_shadows.cpp
 // values and defaults); VK_DrawDistortionFill reads them.
 float vk_distortionAlpha = 1.0f;		// opaque

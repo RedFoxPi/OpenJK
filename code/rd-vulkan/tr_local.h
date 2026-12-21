@@ -60,6 +60,7 @@ extern cvar_t *r_lodbias;
 extern cvar_t *r_ghoul2AnimDebug;
 extern cvar_t *r_mapOverBrightBits;
 extern cvar_t *r_dynamiclight;
+extern cvar_t *r_lodCurveError;
 extern cvar_t *r_DynamicGlow, *r_DynamicGlowPasses, *r_DynamicGlowDelta, *r_DynamicGlowIntensity,
 	*r_DynamicGlowSoft, *r_DynamicGlowWidth, *r_DynamicGlowHeight;
 
@@ -301,6 +302,12 @@ static_assert( sizeof( vkWorldPushConstants_t ) == 144, "must match world.vert/w
 typedef struct
 {
 	qboolean registered = qfalse;
+	// The screen size the client and cgame were given (RE_BeginRegistration):
+	// their refdef rectangles are in these pixels. A swapchain rebuilt at
+	// another size later (a window resize) keeps them until a vid_restart,
+	// so VK_SceneRect scales them to the swapchain.
+	int gameWidth = 0;
+	int gameHeight = 0;
 
 	glconfig_t glConfig = {};
 
@@ -710,6 +717,11 @@ bool VK_BrushModelBounds( qhandle_t handle, float mins[3], float maxs[3] );
 void RE_GetBModelVerts( int bmodelIndex, vec3_t *verts, vec3_t normal );
 // tr_marks.cpp: rd-vanilla's R_MarkFragments over the world's surfaces.
 void VK_LoadMarkSurfaces( const byte *base, const dheader_t *header );
+// tr_world.cpp: the light amplification goggles (RE_LAGoggles).
+void VK_SetLAGoggles( void );
+void VK_ClearLAGoggles( void );
+// tr_world.cpp: rd-vanilla's R_inPVS (re.R_inPVS).
+qboolean R_inPVS( vec3_t p1, vec3_t p2 );
 void VK_ClearMarkSurfaces( void );
 int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projection, int maxPoints, vec3_t pointBuffer,
 	int maxFragments, markFragment_t *fragmentBuffer );

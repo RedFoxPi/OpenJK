@@ -3266,7 +3266,9 @@ involved) to confirm the added per-frame size check doesn't affect normal
 operation: all 5 scenes matched the pre-fix build within this renderer's
 already-documented noise floor.
 
-**Known, deliberate scope boundary, found during that same live test**:
+*Since fixed: after a resize the view fills the new size (see "Window
+resize: the view scales").* **Known, deliberate scope boundary, found
+during that same live test**:
 after a resize, the actual 3D/2D scene content kept rendering at the *old*
 logical resolution, letterboxed into a corner of the new, larger swapchain
 image (confirmed directly - a resize from 800x600 to 1024x768 produced a
@@ -4000,7 +4002,9 @@ cameras, and won't become a visible fix either**: the radius only feeds a
 *distance* cull (`VectorLengthSquared(origin - vieworg) - radius <=
 8192*8192` - a genuinely enormous ~67 million-unit-squared threshold), and
 `gi.inPVS` is unconditionally `qtrue` in this renderer (no real PVS culling
-- see "What's not implemented yet" below), so a zero-vs-real radius could
+- see "What's not implemented yet" below; *correction:* `gi.inPVS` is the
+server's collision-model PVS and was never `qtrue` - only the renderer's
+own `R_inPVS`, which SP doesn't call, was, see "The remaining stubs"), so a zero-vs-real radius could
 only ever change the outcome for a prop already within a few hundred units
 of that threshold's edge - never the case for any prop on any of these 4
 maps' fixed spawn cameras. This is a genuine correctness fix for the
@@ -4834,7 +4838,8 @@ vanilla's `glCullFace(GL_FRONT)`. The hole that made an earlier culling
 attempt get reverted (see the back-face culling entry under "What's not
 implemented yet") came from culling two-sided shaders. With `cull`
 honoured, a culled vs. unculled capture of all four maps differs only in
-random snow and rain particles. Models still draw both faces.
+random snow and rain particles. Models are culled the same way now (see
+"The remaining stubs").
 
 ### Alpha-tested and alpha-blended surfaces that were skipped
 
@@ -5638,8 +5643,8 @@ name (`VK_BuildModelSurfacePasses`).
 That made the crystal additive but saturated white: model stage passes
 were drawn without back-face culling, so the closed crystal's back faces
 added their light as well. Blended model passes are now culled like
-vanilla (unless the shader is `cull none`/`twosided`); opaque ones stay
-unculled as before.
+vanilla (unless the shader is `cull none`/`twosided`); opaque ones stayed
+unculled then (culled too since, see "The remaining stubs").
 
 **Verified** against vanilla: mean error over the crystal 59 -> 10 (RGB
 132/168/203 vanilla, 146/177/208 now, 87/103/165 before), and the whole
@@ -6006,8 +6011,8 @@ position and academy1's NPC positions):
    rings. Now a port of vanilla's algorithm (`VK_SubdividePatchToGrid`,
    with `LerpDrawVert`'s byte colour truncation, `PutPointsOnCurve`, the
    longest-strip flip and `MakeMeshNormals`), triangulated like
-   `RB_SurfaceGrid`. Not ported: its draw-time LOD, which skips rows and
-   columns of small distant patches by `r_lodCurveError`.
+   `RB_SurfaceGrid`. Its draw-time LOD, which skips rows and columns of
+   distant patches by `r_lodCurveError`, is ported since (see "Patch LOD").
 
 Found by elimination on `sp_t2_rancor_spawn`: the local fog volume (it is
 far away), light styles (style 0 only), `dark_dust` light volumes (2 of
@@ -6755,7 +6760,8 @@ driver, so the game runs under XWayland.
   skinning question ("GPU skinning measured, not done") that means the
   recording column overstates what moving work off the CPU would save
   here; see "Profile" below for where the time goes.
-- **Window resize can't happen on a desktop.** The game's window isn't
+- **Window resize can't happen on a desktop** (from outside; see "Window
+  resize: the view scales" for a resize the game makes itself). The game's window isn't
   created resizable (`shared/sdl/sdl_window.cpp`, no
   `SDL_WINDOW_RESIZABLE`), so the window manager refuses a resize:
   `XResizeWindow` on the running game changed nothing, no swapchain was
@@ -6967,6 +6973,108 @@ where shots and blades hit walls. `sp_hoth2_cloak` (the shader precedence
 fix) and both dismemberment scenes were re-blessed on lavapipe (LLVM 22;
 `meta.json` still describes the other scenes).
 
+## The remaining stubs
+
+After `RE_GetBModelVerts` and `R_MarkFragments`, the rest of the renderer
+API was checked against vanilla. Fixed:
+
+- **Light amplification goggles** (`RE_LAGoggles`, cgame's zoom mode 3)
+  did nothing. Vanilla puts every surface into one extra fog while they're
+  on: colour (0.75, 0.42 + a random 0-0.025, 0.07), the fog-volume curve,
+  opaque at 10000 * (1 + cos(time) * 0.1) / 16 units (its `tcScale` is
+  2 / that, a map fog's is 1 / (8 * depthForOpaque)). And it draws every
+  lightmap white. Now the same: a goggles fog for world surfaces, surface
+  sprites and models, and a flag bit (64 in `lightDirPacked`'s top byte)
+  that makes world.frag use white for the lightmap and for `$lightmap`
+  stages. The flag is cleared per scene in `RE_ClearScene`, as vanilla's
+  `doLAGoggles`. Lighting for the game (`RE_GetLighting`) was already
+  vanilla's. t3_rift through the goggles: mean difference to vanilla 2.33
+  (the same view without them: 1.70).
+- **Models are back-face culled.** Opaque model surfaces drew both faces.
+  The goggles' eye view sits inside the player's head, and rd-vulkan drew
+  its inside: a large teal shape in front of the camera (also seen through
+  the binoculars and the disruptor scope). Every model surface and stage is
+  now culled like vanilla's default, unless its shader is `cull none`/
+  `twosided`/`disable` (`GhoulSurfaceDraw::twoSided`). No reference scene
+  changed.
+- **Wind for the game.** `VK_GetWindGusting` reported a gust above a
+  global wind speed of 300; vanilla's `R_GetWindGusting` says 1000, and
+  adds the local wind zones containing the point. The game asks it in
+  `bg_pmove.cpp` and `bg_panimate.cpp` (a gust pushes the player and plays
+  a stagger animation), so this changed gameplay on maps with wind.
+  `VK_GetWindVector` ignored the local wind zones too. Both are vanilla's
+  now.
+- **`R_inPVS`** returned true. Now vanilla's: the collision model's PVS
+  row for the first point's cluster (`CM_ClusterPVS`), tested for the
+  second's. No SP code calls it.
+- **`RE_TempRawImage_ReadFromFile`** returned nothing. Now vanilla's: the
+  image box-filtered to the requested size, optionally flipped. Only JK2
+  save games use it (a levelshot as an autosave's picture), and rd-vulkan
+  is built for JA only; checked directly with t3_rift's levelshot (mean
+  difference 0.85 to a box filter of the same JPEG).
+
+Left as they are: `RE_Scissor` (its only caller, cgame's `CG_Scissor`, is
+never called), `RE_SetWorldVisData`, `RE_RegisterImages_LevelLoadEnd` and
+`RE_EndRegistration` (nothing to do here), and `VK_AddWeatherZone` (see
+its comment).
+
+## Window resize: the view scales
+
+The client and cgame keep the screen size they got at startup or
+`vid_restart` (`cls.glconfig`), and place the 3D view in those pixels.
+After a window resize the swapchain was rebuilt at the new size, but the
+view stayed at the old size in its top-left corner. The 2D screen was
+fine: it's a fixed 640x480 stretched over the framebuffer. Now the scene
+rectangle is scaled from the game's size (`vk.gameWidth`/`gameHeight`,
+recorded in `RE_BeginRegistration`) to the swapchain's (`VK_SceneRect`),
+so the view fills the window; the glow and clear rectangles come from the
+same place. Tested with a resize the game makes itself, `SDL_SetWindowSize`
+from 800x600 to 1024x768 on t3_rift in the nested Wayland session: the
+view and the HUD fill the 1024x768 screenshot.
+
+## Patch LOD (`r_lodCurveError`)
+
+Vanilla draws distant curved surfaces with fewer rows and columns
+(`RB_SurfaceGrid`, `LodErrorForVolume`). The subdivision gives each row
+and column between the edges an error: 0 for a control point's own row,
+else 1 / how far its span bent off the chord. Per frame,
+lodError = `r_lodCurveError` (250) / (the patch's distance along the view
+direction - its radius, at least 1), and only rows and columns with an
+error up to lodError are drawn. rd-vulkan drew the full grid always.
+
+Now the same. The kept set only changes at those error values, so at map
+load every set a patch can draw is triangulated, after the other surfaces'
+indices (`VK_BuildPatchLodLevels`); each frame the draw picks one
+(`VK_PatchLodRange`) in the batch's own frame (an inline model's is its
+model space). The full set is the surface's own index range, so close
+patches still merge into their neighbours' draws. Dynamic lights use the
+same rows and columns, or their depth-equal pass would miss.
+
+Cost: 0 to 386,000 extra indices per map (hoth2's 101 patches; t2_rancor's
+858 need 257,000). Frame time is unchanged: t2_rancor 2.81/2.86 ms per frame with LOD,
+2.80/2.82 ms with every row kept (`r_lodCurveError 1e9`); patches on a
+reduced level no longer merge with their neighbours, 169 draws per frame
+instead of 137. Result: every t2_rancor scene moved
+closer to vanilla (spawn 0.912 -> 0.904, canyon 3.531 -> 3.524), from the
+round vent's outline.
+
+## Failed model loads cached
+
+`VK_LoadGhoul2Model` is called per drawn entity and frame, and
+`VK_LoadMD3Model` per registration. Successful loads were cached, failures
+weren't: a model that couldn't be loaded was read and parsed again every
+frame. Both caches keep the failure now (0). The "no drawable surfaces"
+message for `model.glm` with skin 0 no longer appears in `developer 1`
+runs of t2_rancor, t3_rift, academy1, kor1 or hoth2.
+
+**Checked**: the suite on this laptop's Intel GPU, 25/25 captured, no
+crashes; only the t2_rancor scenes differ from the build before (the patch
+LOD), and `sp_t2_rancor_canyon`/`sp_yavin1b_portal` fail as before
+(Intel), `sp_hoth2_cloak` on blob since its re-bless on lavapipe. On
+lavapipe (LLVM 22) 23/25 pass; `sp_kor1_intro` and `sp_yavin1b_portal`
+fail identically with the build before these changes, so from the LLVM
+version (references: LLVM 20).
+
 ## Game divergence: what's left
 
 The same method as for the explosion (see "Explosion edge"): log every
@@ -7157,7 +7265,9 @@ been done since, see their sections above):
    unverified.)
 4. (Fixed: t3_rift's crystals - see "Single-stage shaders on models".)
 5. **Log noise:** "no drawable surfaces" for some `model.glm` loads with
-   skin 0, and failed model loads aren't negatively cached.
+   skin 0, and failed model loads aren't negatively cached. (Failed loads
+   are cached now; the message no longer appears on the test maps - see
+   "Failed model loads cached".)
 6. (Done: static MD3 surfaces with one shader draw as one draw call - see
    "Static MD3 draws merged". Instancing would gain little now. Done
    before: PVS culling, see "Sky portals and PVS"; the frame no longer goes
@@ -7185,7 +7295,8 @@ been done since, see their sections above):
 10. (Fixed: skin gore is drawn - see "Skin gore". Growing and fading gore
     aren't, and SP never uses them.)
 11. (Fixed: t2_rancor's tunnel walls - see "Mipmaps and vanilla's patch
-    subdivision". Patch draw-time LOD, `r_lodCurveError`, is still missing.)
+    subdivision". Patch draw-time LOD, `r_lodCurveError`, is ported too -
+    see "Patch LOD".)
 12. (Fixed: the dismemberment with gore marks on ends as in vanilla - see
     "`R_MarkFragments`: the stub that split the fight".)
 
@@ -7252,8 +7363,8 @@ the same).
   and all of `alphaGen` (beyond the already-real `alphaGen portal` radius)
   still aren't evaluated.
   Curved surfaces (`MST_PATCH`) use rd-vanilla's subdivision now (see
-  "Mipmaps and vanilla's patch subdivision"); only its draw-time row/column
-  LOD (`r_lodCurveError`) is missing.
+  "Mipmaps and vanilla's patch subdivision") and its draw-time row/column
+  LOD (`r_lodCurveError`, see "Patch LOD").
 - Proper sky rendering: what's implemented (see "3D world geometry" above)
   is a flat, non-subdivided skybox using the sky shader's *name* as its
   basename - no `.shader` `skyparms` parsing (so a level whose sky script

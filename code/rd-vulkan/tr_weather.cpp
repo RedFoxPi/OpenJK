@@ -1041,17 +1041,49 @@ void VK_WorldEffectCommand( const char *command )
 	COM_EndParseSession();
 }
 
+// rd-vanilla's R_GetWindVector / R_GetWindSpeed / R_GetWindGusting
+// (tr_WorldEffects.cpp). The game asks these (bg_pmove.cpp, bg_panimate.cpp:
+// a gust pushes the player and plays a stagger), so they follow vanilla
+// exactly: the local wind zones containing the point add to the global
+// wind, and it gusts above 1000.
 bool VK_GetWindVector( vec3_t windVector, vec3_t atPoint )
 {
-	(void)atPoint;
 	VectorCopy( s_globalWindDirection, windVector );
+	if ( atPoint && !s_localWindZoneIndices.empty() )
+	{
+		for ( int wz : s_localWindZoneIndices )
+		{
+			const VulkanWindZone &zone = s_windZones[wz];
+			if ( VK_WInRange3( atPoint, zone.boundsMin, zone.boundsMax ) )
+			{
+				VectorAdd( windVector, zone.currentVelocity, windVector );
+			}
+		}
+		VectorNormalize( windVector );
+	}
 	return true;
+}
+
+static float VK_GetWindSpeed( const vec3_t atPoint )
+{
+	float windSpeed = s_globalWindSpeed;
+	if ( atPoint )
+	{
+		for ( int wz : s_localWindZoneIndices )
+		{
+			const VulkanWindZone &zone = s_windZones[wz];
+			if ( VK_WInRange3( atPoint, zone.boundsMin, zone.boundsMax ) )
+			{
+				windSpeed += VectorLength( zone.currentVelocity );
+			}
+		}
+	}
+	return windSpeed;
 }
 
 bool VK_GetWindGusting( vec3_t atPoint )
 {
-	(void)atPoint;
-	return s_globalWindSpeed > 300.0f;
+	return VK_GetWindSpeed( atPoint ) > 1000.0f;
 }
 
 bool VK_IsOutside( vec3_t pos )

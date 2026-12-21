@@ -105,6 +105,10 @@ struct GhoulSurfaceDraw
 	bool shadowCaster = false;
 	// Its single pass is a `glow` stage (the dynamic glow pass draws it).
 	bool glow = false;
+	// The shader draws both faces (`cull none`/`twosided`/`disable`,
+	// VK_GetShaderTwoSided); otherwise back faces are culled like vanilla's
+	// default CT_FRONT_SIDED (vk.worldPipelineCulled).
+	bool twoSided = false;
 };
 
 // One vertex's CPU-side skinning inputs, parallel (same index) to the
@@ -563,11 +567,11 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 		{
 			pass.animFrames.clear();
 		}
-		// Blended passes are back-face culled like vanilla (unless the
-		// shader is `cull none`/`twosided`): an additive crystal's back
-		// faces would otherwise add their light too. Opaque passes stay
-		// unculled, as every other model draw here is.
-		const bool culled = st.blend && !VK_GetShaderTwoSided( shaderName );
+		// Back-face culled like vanilla unless the shader is `cull none`/
+		// `twosided`: an additive crystal's back faces would otherwise add
+		// their light too, and a camera inside a model (the zoomed eye view
+		// inside the player's head) would see its inside.
+		const bool culled = !VK_GetShaderTwoSided( shaderName );
 		pass.pipeline = VK_GetWorldStagePipeline( st.blend, st.srcBlend, st.dstBlend, !st.blend || st.depthWrite, culled,
 			VK_GetShaderPolygonOffset( shaderName ) );
 		pass.stage = &st;
@@ -717,6 +721,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	if ( !buffer || len <= 0 )
 	{
 		ri.Printf( PRINT_WARNING, "rd-vulkan: VK_LoadGhoul2Model: %s not found\n", fileName );
+		s_ghoul2ModelsByKey[cacheKey] = 0;	// failed: not retried every draw
 		return 0;
 	}
 
@@ -726,6 +731,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	{
 		ri.Printf( PRINT_WARNING, "rd-vulkan: VK_LoadGhoul2Model: %s is not a supported GLM (ident/version mismatch)\n", fileName );
 		ri.FS_FreeFile( buffer );
+		s_ghoul2ModelsByKey[cacheKey] = 0;	// failed: not retried every draw
 		return 0;
 	}
 
@@ -816,6 +822,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 			m.draw.entityLit = VK_ShaderUsesEntityLighting( shaderName->c_str() );
 			m.draw.alphaFunc = VK_GetShaderAlphaFunc( shaderName->c_str() );
 			m.draw.entityColor = VK_ShaderUsesEntityColor( shaderName->c_str() );
+			m.draw.twoSided = VK_GetShaderTwoSided( shaderName->c_str() );
 			m.draw.stagePasses = std::move( stagePasses );
 			m.draw.shadowCaster = VK_GetShaderBlendMode( shaderName->c_str() ) == BLEND_OPAQUE;
 			m.draw.glow = VK_ShaderHasGlow( shaderName->c_str() );
@@ -919,6 +926,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 			if ( drawLod.indexBuffer ) vkDestroyBuffer( vk.device, drawLod.indexBuffer, nullptr );
 			if ( drawLod.indexBufferMemory ) vkFreeMemory( vk.device, drawLod.indexBufferMemory, nullptr );
 		}
+		s_ghoul2ModelsByKey[cacheKey] = 0;	// failed: not retried every draw
 		return 0;
 	}
 
@@ -1003,6 +1011,7 @@ int VK_LoadMD3Model( const char *fileName )
 	if ( !buffer || len <= 0 )
 	{
 		ri.Printf( PRINT_WARNING, "rd-vulkan: VK_LoadMD3Model: %s not found\n", fileName );
+		s_staticModelsByName[fileName] = 0;	// failed: not retried
 		return 0;
 	}
 
@@ -1012,6 +1021,7 @@ int VK_LoadMD3Model( const char *fileName )
 	{
 		ri.Printf( PRINT_WARNING, "rd-vulkan: VK_LoadMD3Model: %s is not a supported MD3 (ident/version mismatch)\n", fileName );
 		ri.FS_FreeFile( buffer );
+		s_staticModelsByName[fileName] = 0;	// failed: not retried
 		return 0;
 	}
 
@@ -1165,6 +1175,7 @@ int VK_LoadMD3Model( const char *fileName )
 	if ( !drawable && tags.empty() )
 	{
 		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: VK_LoadMD3Model: %s has no drawable surfaces\n", fileName );
+		s_staticModelsByName[fileName] = 0;	// failed: not retried
 		return 0;
 	}
 
@@ -1506,6 +1517,7 @@ void VK_ConsumeSceneLists( void )
 void RE_ClearScene( void )
 {
 	VK_ConsumeSceneLists();
+	VK_ClearLAGoggles();	// rd-vanilla's tr.refdef.doLAGoggles = qfalse
 }
 
 // rd-vanilla's RE_AddLightToScene (tr_scene.cpp): at most MAX_DLIGHTS per
@@ -3058,7 +3070,8 @@ static const CustomShaderDraw *VK_GetCustomShaderDraw( qhandle_t hShader )
 		{
 			ModelStagePass pass;
 			pass.descriptorSet = VK_GetModelStageDescriptorSet( img, false );
-			pass.pipeline = VK_GetWorldStagePipeline( false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, true, false );
+			pass.pipeline = VK_GetWorldStagePipeline( false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, true,
+				!VK_GetShaderTwoSided( img->name.c_str() ) );
 			pass.entityLit = true;
 			draw.passes.push_back( pass );
 		}
@@ -3119,6 +3132,13 @@ static inline void VK_CountModelDraw( void ) { if ( s_countStaticModel ) vk.stat
 static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t &push, const ModelLight &light,
 	const GhoulSurfaceDraw &surface )
 {
+	VkPipeline pipeline = surface.twoSided ? vk.worldPipeline : vk.worldPipelineCulled;
+	if ( pipeline != vk.lastBoundPipeline )
+	{
+		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
+		vk.lastBoundPipeline = pipeline;
+		VK_CountModelState();
+	}
 	const uint32_t ambient = surface.entityLit ? ( surface.entityColor ? light.tintAmbient : light.ambient ) : 0;
 	const uint32_t directed = surface.entityColor ? light.tintDirected : light.directed;
 	const float alphaFunc = (float)surface.alphaFunc;

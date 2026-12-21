@@ -10,6 +10,8 @@ layout(location = 0) out vec2 fragUV;
 layout(location = 1) out vec2 fragLightmapUV;
 layout(location = 2) out float fragFogDist;
 layout(location = 3) out vec4 fragColor;
+// The per-draw flags below, for world.frag (bits 3 and 6).
+layout(location = 4) flat out uint fragFlags;
 
 // Matches dlight.vert, whose depth-equal pass redraws these triangles.
 invariant gl_Position;
@@ -60,7 +62,9 @@ void main() {
     //   bit 4  alphaGen lightingSpecular
     //   bit 5  ...using the entity light direction (models) instead of
     //          rd-vanilla's fixed world light origin
+    //   bit 6  lightmaps white (light amplification goggles), world.frag
     uint stageFlags = pc.lightDirPacked >> 24;
+    fragFlags = stageFlags;
     vec2 baseUV = ( ( stageFlags & 8u ) != 0u ) ? inLightmapUV : inUV;
     if ( ( stageFlags & 4u ) != 0u )
     {
