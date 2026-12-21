@@ -250,13 +250,17 @@ void RE_StretchPic( float x, float y, float w, float h, float s1, float t1, floa
 
 // r_frameStats N: every N frames, print the average wall time per frame
 // and where the renderer's share of it went - waiting for the frame's
-// fence in RE_BeginFrame, recording (BeginFrame to EndFrame: the scene and
-// 2D draws, CPU skinning, deforms, ...) and RE_EndFrame (submit, present,
-// queue idle). The rest of the frame is the engine (game, client, sound).
+// fence in RE_BeginFrame, waiting for a swapchain image (acquire: with
+// FIFO, i.e. r_swapInterval 1, the vsync wait lands here), recording
+// (after the acquire to EndFrame: the scene and 2D draws, CPU skinning,
+// deforms, ...) and RE_EndFrame (submit, present, queue idle). The rest of
+// the frame is the engine (game, client, sound). Before acquire had its own
+// column it was counted as recording: on a 60 Hz display with vsync,
+// "recording" read 15.6 ms of a 16.7 ms frame.
 static struct
 {
 	std::chrono::steady_clock::time_point frameStart, recordStart, lastPrint;
-	double fenceUs = 0.0, recordUs = 0.0, endUs = 0.0;
+	double fenceUs = 0.0, acquireUs = 0.0, recordUs = 0.0, endUs = 0.0;
 	int frames = 0;
 	bool started = false;
 } s_frameStats;
@@ -286,13 +290,13 @@ static void VK_FrameStatsBegin( void )
 	{
 		const double n = s_frameStats.frames;
 		const double totalUs = std::chrono::duration<double, std::micro>( now - s_frameStats.lastPrint ).count();
-		ri.Printf( PRINT_ALL, "rd-vulkan: %d frames: %.2f ms/frame (fence wait %.2f, recording %.2f, submit/present %.2f, rest %.2f), "
+		ri.Printf( PRINT_ALL, "rd-vulkan: %d frames: %.2f ms/frame (fence wait %.2f, acquire %.2f, recording %.2f, submit/present %.2f, rest %.2f), "
 			"world: %.0f batches in %.0f draws/frame\n",
-			s_frameStats.frames, totalUs / n / 1000.0, s_frameStats.fenceUs / n / 1000.0, s_frameStats.recordUs / n / 1000.0,
-			s_frameStats.endUs / n / 1000.0,
-			( totalUs - s_frameStats.fenceUs - s_frameStats.recordUs - s_frameStats.endUs ) / n / 1000.0,
+			s_frameStats.frames, totalUs / n / 1000.0, s_frameStats.fenceUs / n / 1000.0, s_frameStats.acquireUs / n / 1000.0,
+			s_frameStats.recordUs / n / 1000.0, s_frameStats.endUs / n / 1000.0,
+			( totalUs - s_frameStats.fenceUs - s_frameStats.acquireUs - s_frameStats.recordUs - s_frameStats.endUs ) / n / 1000.0,
 			vk.statsWorldBatches / n, vk.statsWorldDraws / n );
-		s_frameStats.fenceUs = s_frameStats.recordUs = s_frameStats.endUs = 0.0;
+		s_frameStats.fenceUs = s_frameStats.acquireUs = s_frameStats.recordUs = s_frameStats.endUs = 0.0;
 		vk.statsWorldBatches = vk.statsWorldDraws = 0;
 		s_frameStats.frames = 0;
 		s_frameStats.lastPrint = now;
@@ -361,6 +365,11 @@ void RE_BeginFrame( stereoFrame_t stereoFrame )
 		VK_RecreateSwapchain();
 		acquireResult = vkAcquireNextImageKHR( vk.device, vk.swapchain, UINT64_MAX,
 			frame.imageAvailable, VK_NULL_HANDLE, &vk.currentSwapchainImage );
+	}
+	if ( s_frameStats.started )
+	{
+		s_frameStats.acquireUs += VK_ElapsedUs( s_frameStats.recordStart );
+		s_frameStats.recordStart = std::chrono::steady_clock::now();
 	}
 	if ( acquireResult != VK_SUCCESS && acquireResult != VK_SUBOPTIMAL_KHR )
 	{

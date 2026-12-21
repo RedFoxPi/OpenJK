@@ -5381,9 +5381,11 @@ runs clean.
 ## Performance: profiling and first optimizations
 
 **Method.** `r_frameStats N` (new) prints, every N frames, the average wall
-time per frame split into the renderer's fence wait, its recording
-(RE_BeginFrame to RE_EndFrame: scene and 2D draws, CPU skinning, deforms),
-submit/present and the rest (game, client), plus world batches drawn and
+time per frame split into the renderer's fence wait, the swapchain image
+acquire (a column added later, see "Checks on real hardware"), its
+recording (after the acquire to RE_EndFrame: scene and 2D draws, CPU
+skinning, deforms), submit/present and the rest (game, client), plus world
+batches drawn and
 the draw calls they took. Benchmarks load a map with the reference-test
 settings, settle for 4 s and measure 20 s of game time; whole-process
 profiles come from `perf record -g` (linux-tools). Everything ran on
@@ -6716,6 +6718,79 @@ The same run listed "loaded sky '-' (using flat fallback colour, real
 faces not found)" for hoth2 and vjun1. That's no error: their sky shaders
 say `skyParms -`, a sky without a box. The line says so now.
 
+## Checks on real hardware (Intel HD 620, KDE Wayland)
+
+The checks this file and `tests/render-regression/README.md` leave to a
+real machine, done on a laptop: Intel HD Graphics 620 (Mesa 26.2.4, anv),
+i5-7300U, 1920x1080 at 60 Hz, KDE Plasma on Wayland. SDL picks its x11
+driver, so the game runs under XWayland.
+
+- **Determinism.** Three captures of all 25 SP scenes: the 23 map scenes
+  are pixel-identical across the runs, as on lavapipe. Only `sp_menu` and
+  `sp_charmenu` vary (wall-clock cursor glow and star field). Against the
+  lavapipe references 23/25 pass; the two failures (`sp_t2_rancor_canyon`,
+  `sp_yavin1b_portal`) are over the `mean` floor by 0.01-0.05, with
+  scattered single texels on foliage and rock edges (filtering and
+  rounding). References blessed from those three runs pass 25/25.
+- **Present mode.** `r_swapInterval 0` creates an IMMEDIATE swapchain and
+  runs t3_rift at 4.3 ms per frame; `r_swapInterval 1` creates a FIFO one
+  and holds 16.6-16.7 ms, the panel's refresh. One swapchain per run in
+  both, windowed and fullscreen (counted with an `LD_PRELOAD` wrapper
+  around `vkCreateSwapchainKHR`).
+- **`r_frameStats` counted the vsync wait as recording.** With FIFO,
+  "recording" read 15.6 of 16.7 ms: the timer started before
+  `vkAcquireNextImageKHR`, which is where FIFO blocks. The acquire has its
+  own column now. With vsync off it is 0.15 ms, so the earlier figures
+  stand: recording is 2.8 ms (t2_rancor), 3.4 (t3_rift) and 6.6 (yavin1)
+  at 800x600, and vanilla takes longer on all three maps (5.8, 7.0 and
+  10.1 ms per frame against rd-vulkan's 4.6, 5.0 and 9.1, whole frames).
+- **Recording isn't a clean CPU measure on an integrated GPU.** t3_rift's
+  recording grows from 3.4 ms at 800x600 to 6.2 ms in fullscreen at
+  1920x1080, with no blocking Vulkan call in between: per frame one
+  submit, no queue or device idle, fence waits of 0.02 ms (timed with an
+  `LD_PRELOAD` wrapper). The GPU runs at its maximum clock (1100 MHz) at
+  1080p and at 300-400 MHz at 800x600, while the CPU drops from 3.2-3.3 to
+  2.8-2.9 GHz. CPU and GPU share power and memory bandwidth on this chip,
+  so the CPU's work takes longer when the GPU is busy. For the GPU
+  skinning question ("GPU skinning measured, not done") that means the
+  recording column overstates what moving work off the CPU would save
+  here; a `perf` profile at 1080p would show where the time goes.
+- **Window resize can't happen on a desktop.** The game's window isn't
+  created resizable (`shared/sdl/sdl_window.cpp`, no
+  `SDL_WINDOW_RESIZABLE`), so the window manager refuses a resize:
+  `XResizeWindow` on the running game changed nothing, no swapchain was
+  rebuilt, and the screenshots stayed 800x600. The resize handling
+  ("Window resize / swapchain recreation") is reached only under Xvfb, which
+  has no window manager, and by surface changes other than a user's drag.
+- **Minimizing** (also what SDL does to a fullscreen game on alt-tab):
+  windowed and fullscreen, the game keeps running and renders normally
+  after the window is restored. From the minimize on, every
+  `vkQueuePresentKHR` returns `VK_SUBOPTIMAL_KHR` (about 620 presents in
+  a row, to the end of the run). rd-vulkan accepts SUBOPTIMAL as success
+  and keeps the swapchain. That costs nothing measurable here (fullscreen
+  t3_rift 7.41 ms per frame before, 7.46-7.61 after), so it stays: a
+  rebuild on every SUBOPTIMAL is what rebuilt the swapchain every frame in
+  fullscreen before (see "Fullscreen"). Another driver may want one rebuild
+  there.
+- **Brightness (open point 2).** The menu's brightness slider sets
+  `r_gamma` (0.5-3, `ui/setup.menu`). rd-vulkan doesn't read `r_gamma`
+  at all. Vanilla applies it through the display's gamma ramp when the
+  device supports gamma (it logs "GAMMA: hardware" here, also windowed)
+  and bakes it into the textures otherwise. On this desktop, a capture of
+  the real screen (Spectacle) doesn't change between `r_gamma 1` and `2`
+  for either renderer, and SDL reports no error for vanilla's ramp. A
+  capture is taken before any hardware ramp, so whether XWayland applies
+  vanilla's ramp to the panel is still open and needs a look by eye. With
+  the defaults (`r_gamma 1`, `r_overBrightBits 0`) the two renderers
+  look the same.
+- **Vanilla on this GL driver:** `rdsp-vanilla` aborts on `vid_restart`
+  (`ARB_InitGlowShaders(): Assertion iErrPos == -1`,
+  `code/rd-vanilla/tr_arb.cpp:126`, an assert-enabled build), and its
+  force sight screenshot is black. Neither is rd-vulkan's; both make
+  vanilla comparisons of those scenes meaningless on this machine.
+- **Not done here:** the Khronos validation layer isn't installed on the
+  laptop, so the validation pass on a real driver is still open.
+
 ## Game divergence: what's left
 
 The same method as for the explosion (see "Explosion edge"): log every
@@ -6903,6 +6978,8 @@ been done since, see their sections above):
    `r_overBrightBits` brightens through the display's gamma ramp. Every
    comparison here used headless vanilla, where that never applies, so on a
    real monitor vanilla may look brighter. Needs investigating first.
+   Related and confirmed: rd-vulkan ignores `r_gamma`, which the menu's
+   brightness slider sets - see "Checks on real hardware".
 3. (Fixed: dynamic lights light the world and characters - see "Dynamic
    lights". Still unfogged on fog-volume surfaces; inline models
    unverified.)
