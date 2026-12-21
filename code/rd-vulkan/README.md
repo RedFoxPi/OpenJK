@@ -6815,11 +6815,17 @@ driver, so the game runs under XWayland.
   | yavin1 | 6.58 | 5.94 | 3.93 |
 
   rd-vulkan is faster on the BSP-heavy maps and about 10% slower on
-  foliage-heavy yavin1. A full `-O3` build (engine and game too) crashes
+  foliage-heavy yavin1. A full `-O3` build (engine and game too) crashed
   in game code on this compiler (GCC 15.2): in `FX_AddPrimitive`
-  (cgame effects) a few seconds into t2_rancor, with either renderer, and
-  this branch doesn't change cgame. With only the renderers optimized,
-  every run ends in a segfault at exit, with either renderer: the game's
+  (cgame effects) a few seconds into t2_rancor, with either renderer. Its
+  callers passed `(CEffect**)&fx` with `fx` a `CEmitter*` (or another
+  derived pointer), and reading that through a `CEffect*` breaks strict
+  aliasing: at `-O3` the function read a stale stack value (0xc1000000)
+  instead of the new effect. It takes the `CEffect*` by value now
+  (`code/cgame/FxUtil.cpp`), and full `-O3` builds run t2_rancor through
+  with both renderers. (`codeJK2/` and `codemp/` have the same casts.)
+  Every optimized run still ends in a segfault at exit, with either
+  renderer: the game's
   global `gentity_s` destructors still hold Ghoul2 handles and call
   `SV_TheGhoul2InfoArray`, whose `re` table `CL_ShutdownRef` has already
   cleared. Unoptimized renderers exit cleanly. Both are open; neither is

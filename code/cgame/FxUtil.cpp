@@ -380,23 +380,28 @@ void FX_Add( bool portal )
 //-------------------------
 // FX_AddPrimitive
 //
-// Note - in the editor, this function may change *pEffect to NULL, indicating that
-// all effects are being stopped.
+// Takes the effect by value. It used to take a CEffect** that every caller
+// made by casting the address of its own derived pointer
+// ( (CEffect**)&fx with fx a CEmitter*, CParticle*, ... ). Reading a
+// CEmitter* through a CEffect* lvalue breaks strict aliasing, and GCC 15
+// at -O3 relied on that: FX_AddEmitter's fx was never stored where this
+// function read it, so it got stale stack contents (0xc1000000, a float)
+// and crashed on t2_rancor a few seconds in.
 //-------------------------
 extern bool gEffectsInPortal;	//from FXScheduler.cpp so i don't have to pass it in on EVERY FX_ADD*
-void FX_AddPrimitive( CEffect **pEffect, int killTime )
+void FX_AddPrimitive( CEffect *effect, int killTime )
 {
 	SEffectList *item = FX_GetValidEffect();
 
-	item->mEffect = *pEffect;
+	item->mEffect = effect;
 	item->mKillTime = theFxHelper.mTime + killTime;
 	item->mPortal = gEffectsInPortal;	//global set in AddScheduledEffects
 
 	activeFx++;
 
 	// Stash these in the primitive so it has easy access to the vals
-	(*pEffect)->SetTimeStart( theFxHelper.mTime );
-	(*pEffect)->SetTimeEnd( theFxHelper.mTime + killTime );
+	effect->SetTimeStart( theFxHelper.mTime );
+	effect->SetTimeEnd( theFxHelper.mTime + killTime );
 }
 
 
@@ -485,8 +490,7 @@ CParticle *FX_AddParticle(  int clientID, const vec3_t org, const vec3_t vel, co
 		fx->SetDeathFxID( deathID );
 		fx->SetImpactFxID( impactID );
 
-		FX_AddPrimitive( (CEffect**)&fx, killTime );
-		// in the editor, fx may now be NULL
+		FX_AddPrimitive( fx, killTime );
 	}
 
 	return fx;
@@ -568,8 +572,7 @@ CLine *FX_AddLine( int clientID, vec3_t start, vec3_t end, float size1, float si
 		fx->SetSTScale( 1.0f, 1.0f );
 		fx->SetImpactFxID( impactFX_id );
 
-		FX_AddPrimitive( (CEffect**)&fx, killTime );
-		// in the editor, fx may now be NULL
+		FX_AddPrimitive( fx, killTime );
 	}
 
 	return fx;
@@ -651,8 +654,7 @@ CElectricity *FX_AddElectricity( int clientID, vec3_t start, vec3_t end, float s
 
 		fx->SetSTScale( 1.0f, 1.0f );
 
-		FX_AddPrimitive( (CEffect**)&fx, killTime );
-		// in the editor, fx may now be NULL?
+		FX_AddPrimitive( fx, killTime );
 		if ( fx )
 		{
 			fx->Initialize();
@@ -758,8 +760,7 @@ CTail *FX_AddTail( int clientID, vec3_t org, vec3_t vel, vec3_t accel,
 		fx->SetDeathFxID( deathID );
 		fx->SetImpactFxID( impactID );
 
-		FX_AddPrimitive( (CEffect**)&fx, killTime );
-		// in the editor, fx may now be NULL
+		FX_AddPrimitive( fx, killTime );
 	}
 
 	return fx;
@@ -868,7 +869,7 @@ CCylinder *FX_AddCylinder( int clientID, vec3_t start, vec3_t normal,
 		fx->SetShader( shader );
 		fx->SetFlags( flags );
 
-		FX_AddPrimitive( (CEffect**)&fx, killTime );
+		FX_AddPrimitive( fx, killTime );
 	}
 
 	return fx;
@@ -957,8 +958,7 @@ CEmitter *FX_AddEmitter( vec3_t org, vec3_t vel, vec3_t accel,
 		fx->SetLastOrg( org );
 		fx->SetLastVel( vel );
 
-		FX_AddPrimitive( (CEffect**)&fx, killTime );
-		// in the editor, fx may now be NULL
+		FX_AddPrimitive( fx, killTime );
 	}
 
 	return fx;
@@ -1011,8 +1011,7 @@ CLight *FX_AddLight( vec3_t org, float size1, float size2, float sizeParm,
 
 		fx->SetFlags( flags );
 
-		FX_AddPrimitive( (CEffect**)&fx, killTime );
-		// in the editor, fx may now be NULL
+		FX_AddPrimitive( fx, killTime );
 	}
 
 	return fx;
@@ -1106,8 +1105,7 @@ COrientedParticle *FX_AddOrientedParticle( int clientID, vec3_t org, vec3_t norm
 		fx->SetDeathFxID( deathID );
 		fx->SetImpactFxID( impactID );
 
-		FX_AddPrimitive( (CEffect**)&fx, killTime );
-		// in the editor, fx may now be NULL
+		FX_AddPrimitive( fx, killTime );
 	}
 
 	return fx;
@@ -1180,8 +1178,7 @@ CPoly *FX_AddPoly( vec3_t *verts, vec2_t *st, int numVerts,
 		// Now that we've set our data up, let's process it into a useful format
 		fx->PolyInit();
 
-		FX_AddPrimitive( (CEffect**)&fx, killTime );
-		// in the editor, fx may now be NULL
+		FX_AddPrimitive( fx, killTime );
 	}
 
 	return fx;
@@ -1259,7 +1256,7 @@ CBezier *FX_AddBezier( const vec3_t start, const vec3_t end,
 
 		fx->SetSTScale( 1.0f, 1.0f );
 
-		FX_AddPrimitive( (CEffect**)&fx, killTime );
+		FX_AddPrimitive( fx, killTime );
 	}
 
 	return fx;
@@ -1329,7 +1326,7 @@ CFlash *FX_AddFlash( vec3_t origin, vec3_t sRGB, vec3_t eRGB, float rgbParm,
 
 		fx->Init();
 
-		FX_AddPrimitive( (CEffect**)&fx, killTime );
+		FX_AddPrimitive( fx, killTime );
 	}
 
 	return fx;
