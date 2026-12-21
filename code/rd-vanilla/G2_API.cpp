@@ -759,7 +759,14 @@ void G2API_CleanGhoul2Models(CGhoul2Info_v &ghoul2)
 #ifdef _G2_GORE
 	G2API_ClearSkinGore ( ghoul2 );
 #endif
-	ghoul2.~CGhoul2Info_v();
+	// Free(), not ghoul2.~CGhoul2Info_v(): the object stays in use (it is
+	// part of a gentity_t), but calling the destructor ends its lifetime,
+	// and GCC (-flifetime-dse, on from -O2) then drops the destructor's
+	// mItem = 0 as a dead store. The entity kept a handle that was already
+	// deleted: deleted again when the slot was reused, and at exit the
+	// game's static g_entities destructors called into the renderer after
+	// it was unloaded (segfault on every quit in optimized builds).
+	ghoul2.Free();
 }
 
 qhandle_t G2API_PrecacheGhoul2Model(const char *fileName)
@@ -2136,7 +2143,7 @@ void G2API_LoadGhoul2Models(CGhoul2Info_v &ghoul2, char *buffer)
 //
 void G2API_LoadSaveCodeDestructGhoul2Info(CGhoul2Info_v &ghoul2)
 {
-	ghoul2.~CGhoul2Info_v();	// so I can load junk over it then memset to 0 without orphaning
+	ghoul2.Free();	// so I can load junk over it then memset to 0 without orphaning (Free, not the destructor: see G2API_CleanGhoul2Models)
 }
 
 #ifdef _G2_GORE

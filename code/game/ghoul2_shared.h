@@ -611,6 +611,9 @@ class CGhoul2Info_v
 		mItem=InfoArray().New();
 		assert(!Array().size());
 	}
+public:
+	// Public so G2API_CleanGhoul2Models can release the instance without
+	// calling the destructor on a live object (see there).
 	void Free()
 	{
 		if (mItem)
@@ -620,6 +623,7 @@ class CGhoul2Info_v
 			mItem=0;
 		}
 	}
+private:
 	std::vector<CGhoul2Info> &Array()
 	{
 		assert(InfoArray().IsValid(mItem));
