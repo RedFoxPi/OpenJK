@@ -204,6 +204,31 @@ saber hilts) and `sp_t2_rancor_canyon` (skybox from `skyParms`, surface
 sprites). A scene's optional `commands` list runs console commands
 after its settle wait and before the screenshot.
 
+## Checking on real hardware (`laptop_check.sh`)
+
+Everything above runs on lavapipe (software Vulkan). `laptop_check.sh`
+runs the checks on a real machine (Linux) and packs the results into one
+archive to send back:
+
+    tests/render-regression/laptop_check.sh <bindir> <basepath> [outdir]
+
+`bindir` is the build's install directory (`openjk_sp.x86_64`,
+`jagamex86_64.so`, `rd-vulkan_x86_64.so`, `rdsp-vanilla_x86_64.so`),
+`basepath` the directory with `base/assets0-3.pk3`. It collects:
+- system information (OS, GPU, Vulkan/GL drivers, display server),
+- the SP reference scenes in both renderers, and rd-vulkan's compared
+  against the committed references (needs Pillow; differences are expected
+  on another GPU, they show where to look),
+- ms per frame on t2_rancor, t3_rift and yavin1 in both renderers (two runs
+  per map, 1250 frames apart at `fixedtime 16`),
+- a fullscreen run at the desktop resolution with rd-vulkan,
+- a summary of crashes, validation messages (when the Khronos layer is
+  installed rd-vulkan enables it) and rd-vulkan warnings.
+
+The archive holds screenshots and logs, no game assets. Brightness on the
+screen isn't covered: vanilla brightens through the display's gamma ramp,
+which screenshots don't capture.
+
 ## Manual usage (what the targets above do under the hood)
 
 Useful directly for a one-off invocation, a scene subset, or a renderer/
