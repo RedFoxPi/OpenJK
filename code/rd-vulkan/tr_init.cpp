@@ -2413,11 +2413,6 @@ byte *RE_TempRawImage_ReadFromFile( const char *psLocalFilename, int *piWidth, i
 	return nullptr;
 }
 void RE_TempRawImage_CleanUp( void ) {}
-int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projection, int maxPoints, vec3_t pointBuffer, int maxFragments, markFragment_t *fragmentBuffer )
-{
-	(void)numPoints; (void)points; (void)projection; (void)maxPoints; (void)pointBuffer; (void)maxFragments; (void)fragmentBuffer;
-	return 0;
-}
 void R_LerpTag( orientation_t *tag, qhandle_t model, int startFrame, int endFrame, float frac, const char *tagName )
 {
 	if ( !VK_LerpModelTag( model, startFrame, endFrame, frac, tagName, tag ) )

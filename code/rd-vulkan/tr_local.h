@@ -708,6 +708,13 @@ bool VK_LerpModelTag( qhandle_t handle, int startFrame, int endFrame, float frac
 int VK_BrushModelIndex( const char *name );
 bool VK_BrushModelBounds( qhandle_t handle, float mins[3], float maxs[3] );
 void RE_GetBModelVerts( int bmodelIndex, vec3_t *verts, vec3_t normal );
+// tr_marks.cpp: rd-vanilla's R_MarkFragments over the world's surfaces.
+void VK_LoadMarkSurfaces( const byte *base, const dheader_t *header );
+void VK_ClearMarkSurfaces( void );
+int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projection, int maxPoints, vec3_t pointBuffer,
+	int maxFragments, markFragment_t *fragmentBuffer );
+bool VK_SubdividePatchPositions( int width, int height, const drawVert_t *controlPoints,
+	std::vector<float> &xyz, std::vector<float> &normals, int &gridWidth, int &gridHeight );
 // Scene entities that draw an inline BSP model (tr_model.cpp).
 void VK_GetBrushEntities( std::vector<const refEntity_t *> &out );
 

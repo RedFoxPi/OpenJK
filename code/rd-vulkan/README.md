@@ -6937,6 +6937,36 @@ largest faces and returns the one facing the last rendered view more
 (vanilla's comparisons, area truncated to int). On t2_dpred all 56
 `func_glass` models return exactly vanilla's points.
 
+## `R_MarkFragments`: the stub that split the fight
+
+`R_MarkFragments` projects a polygon onto the world's surfaces and returns
+the pieces; cgame makes its persistent marks from them (saber burns,
+`CG_CreateSaberMarks`; blaster scorches and explosion marks,
+`CG_ImpactMark`). rd-vulkan's returned 0, so no mark was ever made. It also
+changed the game: `CG_CreateSaberMarks` draws two `Q_flrand` per fragment
+point from the random sequence game and cgame share (one module in SP).
+
+Found by tracing the gore scene in both renderers: every Ghoul2 skeleton
+evaluation (counters, root, bone-override and smoothing hashes), every
+collision query and gore call, and every random draw with its caller. All
+identical up to t=8312, where the stormtrooper starts `BOTH_DEATH18`
+instead of vanilla's `BOTH_DEATH19`: the same damage and hit location in
+`G_PickDeathAnim`, but a different random state. The first different draw
+(number 3,696) is vanilla's `CG_CreateSaberMarks` - the blade had touched
+the tunnel wall. With gore marks off the scene happened to stay identical.
+
+Now vanilla's code (`tr_marks.cpp`): the clipping is copied unchanged, and
+at map load the world data it walks is built in vanilla's form - the BSP
+nodes and leaf surface lists, faces with their plane (`lightmapVecs[2]`
+through the first point) and points, patches as vanilla's subdivided grid,
+triangle soups. Surfaces are returned in vanilla's order.
+
+Result: the gore scene's fight ends as in vanilla (mean difference to
+vanilla 2.28 -> 1.09; with gore marks off 1.59 -> 1.08), and marks appear
+where shots and blades hit walls. `sp_hoth2_cloak` (the shader precedence
+fix) and both dismemberment scenes were re-blessed on lavapipe (LLVM 22;
+`meta.json` still describes the other scenes).
+
 ## Game divergence: what's left
 
 The same method as for the explosion (see "Explosion edge"): log every
@@ -6950,17 +6980,13 @@ screenshot the game draws the same 1,433 numbers from the same callers in
 both renderers, and every NPC stands where vanilla's does. The remaining
 mean difference (1.42) is rendering.
 
-**The gore-on fight (open point 12): narrowed, not solved.**
-- The game's draws are identical up to draw 3,695. There the same numbers
-  go to different branches of `CG_AddSaberBladeGo` (cgame): the blade's
-  trace decides between a wall spark and a body hit.
-- Logging the blade traces per frame: with gore marks off all 725 are
-  bit-identical. With gore marks on, the first difference is the frame
-  after the first gore mark (t=8342). It's in the player's own saber bolt
-  matrix, which comes from the Ghoul2 core's bone cache: about 1e-4 in the
-  origin and 5e-6 in the axis. From there the fight diverges.
-- The core's sources and compile flags are the same in both renderers. So
-  some state the renderer leaves in the core differs after gore is applied.
+**The gore-on fight (open point 12): solved.** The first different draw
+was in `CG_AddSaberBladeGo` -> `CG_CreateSaberMarks`, which asks the
+renderer for mark fragments and draws two random numbers per fragment
+point. rd-vulkan's `R_MarkFragments` was a stub returning none, so its game
+drew fewer numbers from then on; see "`R_MarkFragments`: the stub that
+split the fight". The notes below (the saber bolt matrix, the bone cache)
+were downstream of that.
 
 Found on the way:
 - **Fixed: `G2_GenerateWorldMatrix`.** Vanilla's `R_AddGhoulSurfaces` sets
@@ -7160,12 +7186,8 @@ been done since, see their sections above):
     aren't, and SP never uses them.)
 11. (Fixed: t2_rancor's tunnel walls - see "Mipmaps and vanilla's patch
     subdivision". Patch draw-time LOD, `r_lodCurveError`, is still missing.)
-12. **Dismemberment with gore marks on ends differently from vanilla.**
-    With `cg_g2Marks 1` the scripted t2_rancor attack ends with the trooper
-    in a different pose. With gore marks off the game is bit-identical.
-    Narrowed down to rounding in the player's saber bolt matrix the frame
-    after the first gore mark; the cause isn't found yet. See "Game
-    divergence: what's left".
+12. (Fixed: the dismemberment with gore marks on ends as in vanilla - see
+    "`R_MarkFragments`: the stub that split the fight".)
 
 13. (Fixed: Ghoul2 models draw at the LOD the core picks - see "Ghoul2
     LODs".)

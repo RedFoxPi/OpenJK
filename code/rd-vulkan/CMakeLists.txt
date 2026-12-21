@@ -126,6 +126,7 @@ if(BuildSPRdVulkan)
 		"${SPDir}/rd-vulkan/tr_cmds.cpp"
 		"${SPDir}/rd-vulkan/tr_shader.cpp"
 		"${SPDir}/rd-vulkan/tr_world.cpp"
+		"${SPDir}/rd-vulkan/tr_marks.cpp"
 		"${SPDir}/rd-vulkan/tr_model.cpp"
 		"${SPDir}/rd-vulkan/tr_weather.cpp"
 		)

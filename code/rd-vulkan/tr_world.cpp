@@ -597,6 +597,7 @@ void VK_ShutdownWorld( void )
 	s_worldLoaded = false;
 	s_skyboxPortal = false;
 	VK_ClearVis();
+	VK_ClearMarkSurfaces();
 }
 
 // Not static - reused by tr_model.cpp for Ghoul2 vertex/index buffers, see
@@ -2713,6 +2714,36 @@ static void VK_GroupWorldSurfacesByState( std::vector<uint32_t> &indexes )
 // the speed, this is what keeps a sky portal's view (its camera sits in a
 // sealed room of the map) to that room, as in vanilla.
 // ---------------------------------------------------------------------------
+// For tr_marks.cpp: a patch's grid as rd-vanilla's R_SubdividePatchToGrid
+// makes it, positions and normals only (3 floats each, row-major).
+bool VK_SubdividePatchPositions( int width, int height, const drawVert_t *controlPoints,
+	std::vector<float> &xyz, std::vector<float> &normals, int &gridWidth, int &gridHeight )
+{
+	std::vector<PatchVert> points( (size_t)width * height );
+	for ( size_t p = 0; p < points.size(); p++ )
+	{
+		PatchVert &dst = points[p];
+		memset( &dst, 0, sizeof( dst ) );
+		VectorCopy( controlPoints[p].xyz, dst.xyz );
+		VectorCopy( controlPoints[p].normal, dst.normal );
+		dst.st[0] = controlPoints[p].st[0];
+		dst.st[1] = controlPoints[p].st[1];
+	}
+	std::vector<PatchVert> grid;
+	if ( !VK_SubdividePatchToGrid( width, height, points.data(), grid, gridWidth, gridHeight ) )
+	{
+		return false;
+	}
+	xyz.resize( grid.size() * 3 );
+	normals.resize( grid.size() * 3 );
+	for ( size_t v = 0; v < grid.size(); v++ )
+	{
+		VectorCopy( grid[v].xyz, &xyz[v * 3] );
+		VectorCopy( grid[v].normal, &normals[v * 3] );
+	}
+	return true;
+}
+
 struct VisNode
 {
 	int planeNum;
@@ -2895,6 +2926,7 @@ void RE_LoadWorldMap( const char *name )
 	const dsurface_t *surfaces = (const dsurface_t *)lumpData( LUMP_SURFACES );
 	int numSurfaces = lumpCount( LUMP_SURFACES, sizeof( dsurface_t ) );
 	VK_LoadVis( base, header, numSurfaces );
+	VK_LoadMarkSurfaces( base, header );
 
 	VK_LoadLightmaps( lumpData( LUMP_LIGHTMAPS ), header->lumps[LUMP_LIGHTMAPS].filelen );
 	VK_LoadWorldFog( lumpData( LUMP_FOGS ), header->lumps[LUMP_FOGS].filelen );
