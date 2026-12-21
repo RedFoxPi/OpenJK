@@ -4912,8 +4912,9 @@ screenshot timing, not projection or camera input.
   "Ghoul2 models across vid_restart" below.)
 - (BSP inline models - doors, movers, fans - are drawn per entity now; see
   "BSP inline models" below.)
-- t3_rift's `textures/rift/env_crystal` crystals look purple where vanilla
-  shows them blue-white (tcGen environment, additive).
+- (t3_rift's `textures/rift/env_crystal` crystals are blue-white like
+  vanilla's now - see "Single-stage shaders on models". Checked again on
+  an Intel GPU: vanilla, rd-vulkan and the reference match there.)
 - `VK_LoadGhoul2Model` still logs "no drawable surfaces" for some
   `model.glm` loads with skin 0 (kyle, luke, ...), and failing loads
   aren't negatively cached.
@@ -6694,6 +6695,26 @@ renderer):
   testable here (Linux only).
 
 All 25 reference scenes pass.
+
+## Missing skins: warned once, like vanilla
+
+The first `laptop_check.sh` run on real hardware (Intel HD 620) listed
+missing `.skin` files among rd-vulkan's warnings:
+`models/players/player/model_default.skin` 53 times,
+`models/players//model_default.skin`, `mouse/lower_default.skin` and
+`remote_sp/lower_default.skin`. The game asks for these files, and they
+aren't in the assets: vanilla's logs of the same scenes warn about the
+same four. The difference was the count. Vanilla's `RE_RegisterSkin`
+keeps a failed name in `tr.skins` (no surfaces) and returns 0 for it from
+then on without reading the file again. `VK_RegisterSkin` cached only
+successes, so it read the file and warned again on every request (5 per
+t2_rancor scene, vanilla 1). It caches failures as 0 now, and matches
+names case-insensitively, like vanilla's `Q_stricmp`. The handles
+returned are unchanged (0 before, 0 now).
+
+The same run listed "loaded sky '-' (using flat fallback colour, real
+faces not found)" for hoth2 and vjun1. That's no error: their sky shaders
+say `skyParms -`, a sky without a box. The line says so now.
 
 ## Game divergence: what's left
 

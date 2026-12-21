@@ -906,8 +906,18 @@ static void VK_LoadSky( const char *baseName )
 		VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &s_skyIndexBuffer, &s_skyIndexBufferMemory );
 
 	s_skyLoaded = true;
-	ri.Printf( PRINT_ALL, "rd-vulkan: loaded sky '%s'%s\n", baseName,
-		allFacesFound ? "" : " (using flat fallback colour, real faces not found)" );
+	// "-" is a sky without a box by design (hoth2, vjun1), not missing files:
+	// say so, so the line isn't mistaken for an error (laptop_check.sh's
+	// summary looked for "not found").
+	if ( !strcmp( baseName, "-" ) )
+	{
+		ri.Printf( PRINT_ALL, "rd-vulkan: sky shader has no box (skyParms -), using a flat colour\n" );
+	}
+	else
+	{
+		ri.Printf( PRINT_ALL, "rd-vulkan: loaded sky '%s'%s\n", baseName,
+			allFacesFound ? "" : " (using flat fallback colour, a face is missing)" );
+	}
 }
 
 // Loads every one of this map's BSP LUMP_FOGS entries - both its single

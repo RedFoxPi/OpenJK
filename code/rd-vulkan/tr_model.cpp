@@ -222,6 +222,12 @@ struct VulkanSkin
 // own embedded mdxmSurfHierarchy_t::shader, unchanged behavior for models
 // that don't need one, e.g. weapons).
 static std::vector<VulkanSkin> s_skins;
+// Lowercased name -> handle, 0 for a name that failed to load. Like
+// rd-vanilla's RE_RegisterSkin, which keeps a failed name in tr.skins (with
+// no surfaces) and matches with Q_stricmp: a skin that isn't there is read
+// and warned about once, not on every request. The game asks for some that
+// don't exist several times per map (models/players/player/
+// model_default.skin, for one).
 static std::unordered_map<std::string, int> s_skinsByName;
 
 // Parses one real .skin file's "surfacename,shaderpath" lines into skin,
@@ -358,7 +364,9 @@ int VK_RegisterSkin( const char *name )
 	{
 		return 0;
 	}
-	auto cached = s_skinsByName.find( name );
+	std::string key( name );
+	for ( char &c : key ) c = (char)tolower( (unsigned char)c );
+	auto cached = s_skinsByName.find( key );
 	if ( cached != s_skinsByName.end() )
 	{
 		return cached->second;
@@ -393,6 +401,7 @@ int VK_RegisterSkin( const char *name )
 	}
 	if ( !ok )
 	{
+		s_skinsByName[key] = 0;
 		return 0;
 	}
 
@@ -402,7 +411,7 @@ int VK_RegisterSkin( const char *name )
 	}
 	s_skins.push_back( std::move( skin ) );
 	int index = (int)s_skins.size() - 1;
-	s_skinsByName[name] = index;
+	s_skinsByName[key] = index;
 	return index;
 }
 
