@@ -380,7 +380,7 @@ void FX_Add( bool portal )
 //-------------------------
 // FX_AddPrimitive
 //
-// Takes the effect by value. It used to take a CEffect** that every caller
+// Takes the effect pointer itself. It used to take a CEffect** that every caller
 // made by casting the address of its own derived pointer
 // ( (CEffect**)&fx with fx a CEmitter*, CParticle*, ... ). Reading a
 // CEmitter* through a CEffect* lvalue breaks strict aliasing, and GCC 15
