@@ -22,7 +22,8 @@ layout(push_constant) uniform PushConstants {
     mat4 mvp;
     vec4 lightOrigin;   // xyz in the surface's own space, w = radius
     vec4 lightColor;    // rgb 0..1, a = 1 when diffuseTex is the surface texture
-    vec4 camPos;        // xyz in the surface's own space
+    vec4 camPos;        // xyz in the surface's own space, w = fog volume's
+                        // opaque distance (0: none)
 } pc;
 
 void main() {
@@ -73,5 +74,16 @@ void main() {
     // Without: the light alone, blended DST_COLOR, ONE (framebuffer * (1 +
     // light)). Alpha 0 leaves the framebuffer's alpha as it was.
     vec3 base = ( pc.lightColor.a > 0.5 ) ? texture( diffuseTex, fragUV ).rgb : vec3( 1.0 );
+    // A fog volume: vanilla draws its fog pass over the lit surface,
+    // mix( surface + light, fog, f ), and world.frag already fogged the
+    // surface, so the light is scaled by 1 - f (exact for the textured
+    // ONE, ONE blend; for DST_COLOR, ONE the framebuffer it multiplies is
+    // the fogged surface already). Global fog: vanilla turns its hardware
+    // fog off for this pass, so nothing.
+    if ( pc.camPos.w > 0.0 )
+    {
+        float depth = 1.0 / gl_FragCoord.w;	// world.vert's fragFogDist
+        light *= 1.0 - sqrt( clamp( depth / pc.camPos.w, 0.0, 1.0 ) );
+    }
     outColor = vec4( base * light, 0.0 );
 }

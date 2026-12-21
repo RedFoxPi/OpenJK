@@ -626,7 +626,9 @@ void VK_DecodeLatLong( int lat, int lng, float out[3] );
 // True if a model surface with this shader is lit by the entity's light
 // grid sample in rd-vanilla (tr_shader.cpp).
 bool VK_ShaderUsesEntityLighting( const char *name );
-void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push );
+// fogCenter/fogRadius: the sphere vanilla tests against the fog volumes.
+void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, const float fogCenter[3], float fogRadius,
+	vkWorldPushConstants_t &push );
 void VK_GetWorldFogColor( float outColor[3] );
 void VK_SetWorldFogColor( const float color[3] );
 // Real implementation of the "ranged fog" API (RE_SetRangedFog, tr_init.cpp)

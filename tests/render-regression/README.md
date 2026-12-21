@@ -210,7 +210,16 @@ Everything above runs on lavapipe (software Vulkan). `laptop_check.sh`
 runs the checks on a real machine (Linux) and packs the results into one
 archive to send back:
 
-    tests/render-regression/laptop_check.sh <bindir> <basepath> [outdir]
+    tests/render-regression/laptop_check.sh [--nested[=WxH]] <bindir> <basepath> [outdir]
+
+Without `--nested` the game windows open on the desktop and grab the
+mouse, so the computer can't be used meanwhile (about 10-30 minutes).
+`--nested` runs the whole check inside an invisible nested Wayland session
+instead (`kwin_wayland --virtual`, else weston's headless backend): nothing
+appears on the desktop, and the game still renders on the real GPU, it
+only presents to the virtual screen. `WxH` is that screen's size, which the
+fullscreen run uses; the default is the current desktop resolution
+(`xrandr`), else 1920x1080. `system.txt` records the nested size.
 
 `bindir` is the build's install directory (`openjk_sp.x86_64`,
 `jagamex86_64.so`, `rd-vulkan_x86_64.so`, `rdsp-vanilla_x86_64.so`),
@@ -222,8 +231,9 @@ archive to send back:
 - ms per frame on t2_rancor, t3_rift and yavin1 in both renderers (two runs
   per map, 1250 frames apart at `fixedtime 16`),
 - a fullscreen run at the desktop resolution with rd-vulkan,
-- a summary of crashes, validation messages (when the Khronos layer is
-  installed rd-vulkan enables it) and rd-vulkan warnings.
+- a summary of crashes, validation messages (the scene and fullscreen runs
+  set `r_vkValidation 1`, which uses the Khronos layer when it's installed;
+  the timing runs set 0) and rd-vulkan warnings.
 
 The archive holds screenshots and logs, no game assets. Brightness on the
 screen isn't covered: vanilla brightens through the display's gamma ramp,

@@ -22,7 +22,7 @@ layout(push_constant) uniform PushConstants {
     mat4 mvp;
     vec4 lightOrigin;   // xyz in the surface's own space, w = radius
     vec4 lightColor;    // rgb 0..1, a = 1 when diffuseTex is the surface texture
-    vec4 camPos;        // xyz in the surface's own space
+    vec4 camPos;        // xyz in the surface's own space, w: dlight.frag
 } pc;
 
 void main() {

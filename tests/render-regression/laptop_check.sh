@@ -2,10 +2,17 @@
 # Checks rd-vulkan on real hardware and packs everything for review into one
 # archive. Linux. Runs the game several times (windowed 800x600 plus one
 # fullscreen run); expect 10-30 minutes. Don't use the computer meanwhile -
-# windows open and close on their own.
+# windows open and close on their own - unless you pass --nested.
 #
 # Usage:
-#   tests/render-regression/laptop_check.sh <bindir> <basepath> [outdir]
+#   tests/render-regression/laptop_check.sh [--nested[=WxH]] <bindir> <basepath> [outdir]
+#
+#   --nested  run every game window in an invisible nested Wayland session
+#             (kwin_wayland --virtual, else weston's headless backend), so
+#             no window opens on your desktop or grabs the mouse and the
+#             computer stays usable. The game still renders on your GPU.
+#             WxH is the nested screen size, used by the fullscreen run
+#             (default: your current resolution, else 1920x1080).
 #
 #   bindir    the directory with openjk_sp.x86_64, jagamex86_64.so,
 #             rd-vulkan_x86_64.so and rdsp-vanilla_x86_64.so (your build's
@@ -27,8 +34,50 @@
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
+nested=""
+case "${1:-}" in
+	--nested) nested=auto; shift ;;
+	--nested=*) nested="${1#--nested=}"; shift ;;
+esac
 if [ $# -lt 2 ]; then
-	sed -n '2,25p' "$0"
+	sed -n '2,33p' "$0"
+	exit 1
+fi
+
+# --nested: run this script again inside an invisible compositor.
+if [ -n "$nested" ] && [ -z "${LAPTOP_CHECK_NESTED_INNER:-}" ]; then
+	size="$nested"
+	if [ "$size" = auto ]; then
+		size=$(xrandr --current 2>/dev/null | grep -o -m1 "current [0-9]* x [0-9]*" | awk '{print $2"x"$4}')
+		[ -n "$size" ] || size=1920x1080
+	fi
+	w="${size%x*}"; h="${size#*x}"
+	socket="laptop-check-$$"
+	# Absolute paths: the compositor may start the inner run elsewhere.
+	args=("$(cd "$1" && pwd)" "$(cd "$2" && pwd)" "${3:-$PWD/laptop-check-$(date +%Y%m%d-%H%M)}")
+	case "${args[2]}" in /*) ;; *) args[2]="$PWD/${args[2]}" ;; esac
+	inner=(env LAPTOP_CHECK_NESTED_INNER="$size" SDL_VIDEODRIVER=wayland WAYLAND_DISPLAY="$socket" DISPLAY= \
+		"$here/$(basename "$0")" "${args[@]}")
+	echo "running nested at ${w}x${h} (no windows on your desktop)"
+	if command -v kwin_wayland >/dev/null; then
+		# kwin starts one program: a wrapper that runs the inner script.
+		wrapper=$(mktemp "${TMPDIR:-/tmp}/laptop-check-XXXXXX.sh")
+		{ echo "#!/usr/bin/env bash"; printf '%q ' "${inner[@]}"; echo; } > "$wrapper"
+		chmod +x "$wrapper"
+		WAYLAND_DISPLAY= kwin_wayland --virtual --width "$w" --height "$h" --no-lockscreen --no-global-shortcuts \
+			--socket "$socket" --exit-with-session "$wrapper" 2>/dev/null
+		rc=$?
+		rm -f "$wrapper"
+		exit $rc
+	elif command -v weston >/dev/null; then
+		weston --backend=headless --width="$w" --height="$h" --socket="$socket" --idle-time=0 >/dev/null 2>&1 &
+		wpid=$!
+		for _ in $(seq 50); do [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$socket" ] && break; sleep 0.1; done
+		"${inner[@]}"; rc=$?
+		kill "$wpid" 2>/dev/null
+		exit $rc
+	fi
+	echo "--nested needs kwin_wayland or weston"
 	exit 1
 fi
 bindir="$(cd "$1" && pwd)" || exit 1
@@ -68,6 +117,7 @@ log "system info"
 	echo "== cpu"; grep -m1 "model name" /proc/cpuinfo; nproc
 	echo "== memory"; free -h 2>/dev/null
 	echo "== session"; echo "XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-} DISPLAY=${DISPLAY:-} SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-}"
+	echo "nested: ${LAPTOP_CHECK_NESTED_INNER:-no}"
 	echo "== gpu (lspci)"; lspci 2>/dev/null | grep -Ei "vga|3d|display"
 	echo "== vulkaninfo --summary"
 	if command -v vulkaninfo >/dev/null; then vulkaninfo --summary 2>&1 | head -60; else echo "(not installed: package vulkan-tools)"; fi

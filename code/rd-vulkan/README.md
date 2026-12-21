@@ -4818,8 +4818,35 @@ global fog, whose bounds are the whole world). `VK_SetEntityFogPush` now
 applies the map's global fog to every model draw. The camera goes into
 entity-local space because `world.vert` measures distance from the
 untransformed vertex, and distances are divided by the entity's scale.
-Local fog volumes are not applied to entities, because their bounds aren't
-kept.
+Local fog volumes are applied to entities too now ("Models in fog
+volumes").
+
+### Models in fog volumes
+
+`VK_LoadWorldFog` keeps each fog's bounds as vanilla's `R_LoadFogs` does:
+a volume's from its brush's first six (axial) sides, the global fog's the
+whole world. `VK_EntityFogIndex` is `R_GComputeFogNum`/`R_ComputeFogNum`:
+the first fog that holds the entity's whole sphere (Ghoul2: `ent.radius`
+round the origin; MD3: the frame's `localOrigin` and `radius`), else the
+first one it overlaps that is the eye's fog or has its red and green
+(`R_FogParmsMatch` compares only those), else the first it overlaps. The
+eye's fog is `R_SetViewFogIndex`'s: fog contents at the view origin and
+inside a fog's bounds. When the eye is in no fog vanilla's index is its
+unused slot 0, whose colour is zero, so a black volume matches; that is
+kept. The global fog's world bounds hold every entity, so a volume only
+wins if the BSP lists it before the global fog, as in vanilla.
+
+Checked in t2_rancor's black fog tunnel with the player 300 units from the
+camera, both inside: the player model was (24.6, 23.3, 17.4) on average,
+unfogged, and is (17.4, 16.5, 12.3) now; vanilla's is (17.4, 16.8, 12.5).
+No reference scene changed.
+
+Still different there: a slit window in the tunnel wall shows the lit room
+behind it unfogged, where vanilla's is dark. Vanilla draws the volume's
+visible side (`textures/fogs/fog_black`, a shader with no stages) and fogs
+it, which fogs whatever lies behind it; rd-vulkan doesn't draw stageless
+surfaces, so geometry outside a volume seen from inside it is unfogged.
+Open point 15.
 
 ### Back-face culling for world geometry
 
@@ -5622,10 +5649,28 @@ fails the reference check with `r_dynamiclight 0` (frac16 0.0036 vs 0.0024,
 blob 103 vs 70); all 13 scenes pass. Cost on lavapipe: about +1 ms on the
 saber view (3 extra draws), none measurable on t2_rancor (~12k batches).
 
-Not verified: lights on inline models (no easily staged scene), and fog.
-Vanilla draws the fog pass over a fog volume's dlit surfaces, and leaves
-global GL fog off for the dlight pass; here the dlight pass is unfogged in
-both cases.
+**Fog.** Vanilla draws the dlight pass before `RB_FogPass`, so a fog
+volume's fog goes over the lit surface: `mix(base + light, fog, f)`. Global
+fog is GL fog, which is off during the dlight pass, so there the light
+stays unfogged. `dlight.frag` now does the first: `camPos.w` carries the
+surface's volume opaque distance (0 for none or the global fog), and the
+light is scaled by `1 - f` with the volume curve `world.frag` uses
+(`sqrt(depth/opaque)`). Since the base was already fogged, the sum is
+vanilla's mix. Draws merge only when the fog matches too. In t2_rancor's
+black fog tunnel (`fog_black`, opaque at 3456) with a lit saber, about half
+of the dlit surfaces are in the volume. The light's sum over the screen
+(lit minus unlit, blade masked) is within the run-to-run noise of the
+unfogged version at the 100-unit third-person distance, where the fog is
+about 17%: rd-vulkan's light there is 10-15% stronger than vanilla's in red
+and green, as it is 7% stronger outside fog (next paragraph), so most of
+that difference isn't the fog.
+
+**Inline models, checked.** The same saber at t2_rancor's `func_door`
+(model 75) and in front of a `func_static` wall panel (model 15),
+`r_dynamiclight 1` minus `0`: the lit area has the same shape and place on
+the brush model and the floor, and the sums are within 4-8% (vanilla
+903k/953k/157k RGB, rd-vulkan 861k/884k/150k at the panel; 361k/420k/63k
+against 388k/436k/72k at the door).
 
 ## Single-stage shaders on models (t3_rift's crystals)
 
@@ -6902,6 +6947,25 @@ Without the layer (Intel laptop, 800x600, `laptop_check.sh`'s method):
 `r_frameStats` now also counts static MD3 entities, their draws and the
 other commands recorded for them.
 
+**Remeasured** with the whole `laptop_check.sh --nested` run (all fixes up
+to the patch LOD; the nested session presents to a virtual screen, the
+GPU is the same). The older numbers in "Checks on real hardware" included
+the validation layer.
+
+| map | rd-vulkan | rdsp-vanilla |
+|---|---|---|
+| t2_rancor | 3.11 ms/frame | 5.05 ms/frame |
+| t3_rift | 3.30 ms/frame | 6.49 ms/frame |
+| yavin1 | 6.31 ms/frame | 5.67 ms/frame |
+
+yavin1 got slower than the 5.84 above. A profile shows why: about 14% of
+the samples are `R_MarkFragments` and its clipping, which cgame calls
+every frame there and which returned nothing before it was ported
+("`R_MarkFragments`: the stub that split the fight"). Vanilla does the
+same work with the same code. Another 10% is skinning Ghoul2 models on
+the CPU (see "GPU skinning measured, not done"). Recording takes 4.5 ms
+of yavin1's 5.3 ms frame, for 219 draws.
+
 ## Static MD3 draws merged
 
 t3_rift's crystal models are one shader over up to 61 surfaces
@@ -6990,6 +7054,11 @@ API was checked against vanilla. Fixed:
   `doLAGoggles`. Lighting for the game (`RE_GetLighting`) was already
   vanilla's. t3_rift through the goggles: mean difference to vanilla 2.33
   (the same view without them: 1.70).
+  Vanilla also sets the goggles fog's `depthForOpaque` 10000 as hardware
+  `GL_EXP2` fog, on top of the volume curve; world.frag adds that term
+  for a volume fog with `fogStart.x` set (the goggles pass 10000). It is
+  below 0.2% within 200 units, so the t3_rift view doesn't change; it
+  matters only far away.
 - **Models are back-face culled.** Opaque model surfaces drew both faces.
   The goggles' eye view sits inside the player's head, and rd-vulkan drew
   its inside: a large teal shape in front of the camera (also seen through
@@ -7261,8 +7330,8 @@ been done since, see their sections above):
    Related and confirmed: rd-vulkan ignores `r_gamma`, which the menu's
    brightness slider sets - see "Checks on real hardware".
 3. (Fixed: dynamic lights light the world and characters - see "Dynamic
-   lights". Still unfogged on fog-volume surfaces; inline models
-   unverified.)
+   lights". Fog volumes fog them as in vanilla, and lights on inline
+   models are checked.)
 4. (Fixed: t3_rift's crystals - see "Single-stage shaders on models".)
 5. **Log noise:** "no drawable surfaces" for some `model.glm` loads with
    skin 0, and failed model loads aren't negatively cached. (Failed loads
@@ -7293,7 +7362,9 @@ been done since, see their sections above):
 9. (Fixed: the first-person weapon - see "First-person weapon: tag-only
    MD3s, `R_LerpTag` and depth ranges".)
 10. (Fixed: skin gore is drawn - see "Skin gore". Growing and fading gore
-    aren't, and SP never uses them.)
+    aren't, and SP never uses them: `CG_AddGhoul2Mark` sets
+    `growDuration -1`, and its fade-out is commented out ("causes sorting
+    issues"). Expiry (`mDeleteTime`) is vanilla's.)
 11. (Fixed: t2_rancor's tunnel walls - see "Mipmaps and vanilla's patch
     subdivision". Patch draw-time LOD, `r_lodCurveError`, is ported too -
     see "Patch LOD".)
@@ -7304,6 +7375,11 @@ been done since, see their sections above):
     LODs".)
 14. (Fixed: hoth2's lighter snow band - see "Shader precedence: the last
     file wins".)
+15. **Geometry behind a fog volume's surface is unfogged.** Vanilla draws a
+    fog volume's visible side and fogs it, which fogs what is behind it,
+    from inside or outside the volume; rd-vulkan skips that stageless
+    surface. Seen in t2_rancor's black fog tunnel through a wall slit (see
+    "Models in fog volumes").
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does

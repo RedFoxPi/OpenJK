@@ -277,6 +277,7 @@ struct WorldDlightSurface
 	bool forceSight;
 	int deformGroup;
 	int patchLod;	// WorldSurfaceBatch::patchLod
+	int fogIndex;	// WorldSurfaceBatch::fogIndex
 };
 static std::vector<WorldDlightSurface> s_dlightSurfaces;
 // s_dlightSurfaces indexes per inline model (0 = the world itself).
@@ -426,8 +427,14 @@ struct WorldFogEntry
 {
 	float color[3];
 	float opaqueDist;
+	// rd-vanilla's fog_t bounds: the fog brush's axial planes, the whole
+	// world for the global fog. For the entity and view fog choices.
+	float bounds[2][3];
 };
 static std::vector<WorldFogEntry> s_worldFogs;
+// rd-vanilla's tr.refdef.fogIndex (R_SetViewFogIndex) for the scene being
+// drawn, as a BSP fog index: the fog volume the eye is in, else -1.
+static int s_viewFogIndex = -1;
 // The light amplification goggles (cgame's zoomMode 3): RE_LAGoggles before
 // the scene, cleared by RE_ClearScene, as rd-vanilla's tr.refdef.doLAGoggles.
 // While on, every world surface and entity is in one fog of its own (vanilla
@@ -975,28 +982,48 @@ static void VK_LoadSky( const char *baseName )
 // dsurface_t.fogNum (WorldSurfaceBatch::fogIndex, set per-surface below in
 // RE_LoadWorldMap) can look an entry up directly with no remapping needed.
 //
-// Deliberately does NOT re-derive a local fog's world-space bounds from its
-// brush's planes the way rd-vanilla's real R_LoadFogs does (bounds[0]/
-// bounds[1], read off the brush's first 6 - always axial-first by
-// convention - sides): this renderer's fog is a simplified per-vertex
-// distance-from-camera ramp (see world.vert's own comment), not a
-// signed-distance-to-boundary-plane test, so it never needs to ask "is this
-// point inside the volume" at draw time at all - trusting the BSP
-// compiler's own per-surface fogNum assignment (confirmed by direct BSP
-// parsing: every one of a map's surfaces already carries the fogNum of
-// whichever single fog volume, local or global, it was compiled into) is
-// both sufficient and exactly what determines which surfaces get fogged
-// with which fog's colour in real Quake3 too - re-deriving that from brush
-// geometry at load time would be redundant, not more correct.
-static void VK_LoadWorldFog( const byte *fogData, int fogDataLen )
+// Each fog's bounds are vanilla R_LoadFogs': a volume's from its brush's
+// first six sides (always the axial ones), the global fog's the whole
+// world. Surfaces don't need them (the BSP gives each its fogNum), but
+// entities and the eye do: R_ComputeFogNum, R_GComputeFogNum and
+// R_SetViewFogIndex test against them.
+static void VK_LoadWorldFog( const byte *fogData, int fogDataLen, const dbrush_t *brushes, int numBrushes,
+	const dbrushside_t *sides, int numSides, const dplane_t *planes, int numPlanes )
 {
 	int numFogs = fogDataLen / (int)sizeof( dfog_t );
 	const dfog_t *fogs = (const dfog_t *)fogData;
 
-	s_worldFogs.assign( (size_t)numFogs, WorldFogEntry{ { 0.0f, 0.0f, 0.0f }, 0.0f } );
+	s_worldFogs.assign( (size_t)numFogs, WorldFogEntry{ { 0.0f, 0.0f, 0.0f }, 0.0f,
+		{ { MIN_WORLD_COORD, MIN_WORLD_COORD, MIN_WORLD_COORD }, { MAX_WORLD_COORD, MAX_WORLD_COORD, MAX_WORLD_COORD } } } );
 
 	for ( int i = 0; i < numFogs; i++ )
 	{
+		const int brushNum = fogs[i].brushNum;
+		if ( brushNum != -1 )
+		{
+			// Vanilla drops the map for these; here the fog just keeps
+			// the world bounds.
+			const int firstSide = ( brushNum >= 0 && brushNum < numBrushes ) ? brushes[brushNum].firstSide : -1;
+			if ( firstSide >= 0 && firstSide <= numSides - 6 )
+			{
+				bool planesOk = true;
+				for ( int k = 0; k < 6; k++ )
+				{
+					planesOk = planesOk && sides[firstSide + k].planeNum >= 0 && sides[firstSide + k].planeNum < numPlanes;
+				}
+				for ( int k = 0; planesOk && k < 6; k++ )
+				{
+					const float dist = planes[sides[firstSide + k].planeNum].dist;
+					// Sides 0/1 are -x/+x, 2/3 -y/+y, 4/5 -z/+z.
+					s_worldFogs[i].bounds[k & 1][k >> 1] = ( k & 1 ) ? dist : -dist;
+				}
+			}
+			else
+			{
+				ri.Printf( PRINT_WARNING, "rd-vulkan: fog %d: brush %d out of range, no bounds\n", i, brushNum );
+			}
+		}
+
 		float color[3];
 		float opaqueDist;
 		if ( !VK_GetShaderFogParms( fogs[i].shader, color, &opaqueDist ) )
@@ -1208,7 +1235,7 @@ static bool VK_SurfaceFogPush( int fogIndex, float color[3], float &pushDistance
 	{
 		VectorCopy( s_laGogglesFog.color, color );
 		pushDistance = -s_laGogglesFog.opaqueDist;
-		start = 0.0f;
+		start = 10000.0f;	// plus GL_EXP2 at its depthForOpaque (world.frag)
 		return true;
 	}
 	if ( fogIndex < 0 )
@@ -3128,7 +3155,10 @@ void RE_LoadWorldMap( const char *name )
 	VK_LoadMarkSurfaces( base, header );
 
 	VK_LoadLightmaps( lumpData( LUMP_LIGHTMAPS ), header->lumps[LUMP_LIGHTMAPS].filelen );
-	VK_LoadWorldFog( lumpData( LUMP_FOGS ), header->lumps[LUMP_FOGS].filelen );
+	VK_LoadWorldFog( lumpData( LUMP_FOGS ), header->lumps[LUMP_FOGS].filelen,
+		(const dbrush_t *)lumpData( LUMP_BRUSHES ), lumpCount( LUMP_BRUSHES, sizeof( dbrush_t ) ),
+		(const dbrushside_t *)lumpData( LUMP_BRUSHSIDES ), lumpCount( LUMP_BRUSHSIDES, sizeof( dbrushside_t ) ),
+		(const dplane_t *)lumpData( LUMP_PLANES ), lumpCount( LUMP_PLANES, sizeof( dplane_t ) ) );
 	// std::string, not the raw lump pointer directly - see
 	// VK_LoadWorldspawnFogKeys' own comment on why it needs a guaranteed
 	// null terminator.
@@ -3870,6 +3900,7 @@ void RE_LoadWorldMap( const char *name )
 		d.forceSight = b.forceSight;
 		d.deformGroup = b.deformGroup;
 		d.patchLod = b.patchLod;
+		d.fogIndex = b.fogIndex;
 		const int m = ( b.bmodel > 0 && (size_t)b.bmodel < s_dlightSurfacesByModel.size() ) ? b.bmodel : 0;
 		s_dlightSurfacesByModel[m].push_back( (uint32_t)s_dlightSurfaces.size() );
 		s_dlightSurfaces.push_back( d );
@@ -4381,6 +4412,7 @@ static void VK_RestoreFullViewport( VkCommandBuffer cmd )
 
 
 static void VK_RenderSceneView( const refdef_t *fd );
+static void VK_SetViewFogIndex( const refdef_t *fd );
 
 // The scene's rectangle in pixels, top-down, clamped to the framebuffer, and
 // its (Y-flipped) viewport. The refdef is in the pixels the game was given
@@ -4439,6 +4471,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	{
 		return;
 	}
+	VK_SetViewFogIndex( fd );
 	// RDF_NOWORLDMODEL: a scene of entities only, no map geometry - the UI's
 	// 3D model items (the character, saber and force-power menus) and
 	// cgame's own model views. rd-vanilla draws these with no world loaded
@@ -5005,6 +5038,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			const float r = dl.radius;
 			bool pushed = false;
 			bool textured = false;
+			float pushedFog = 0.0f;
 			for ( uint32_t index : list )
 			{
 				const WorldDlightSurface &surf = s_dlightSurfaces[index];
@@ -5023,6 +5057,10 @@ static void VK_RenderSceneView( const refdef_t *fd )
 					const WorldDeformGroup &group = s_deformGroups[surf.deformGroup];
 					vertexOffset = (int32_t)group.bufferBase - (int32_t)group.firstVertex;
 				}
+				// A fog volume's (or the goggles') opaque distance: dlight.frag
+				// fades the light as vanilla's fog pass over it does.
+				const float fog = s_laGoggles ? s_laGogglesFog.opaqueDist
+					: ( surf.fogIndex >= 0 && surf.fogIndex != s_globalFogIndex ) ? s_worldFogs[surf.fogIndex].opaqueDist : 0.0f;
 				// The same rows and columns as the surface's own draw.
 				uint32_t firstIndex = surf.firstIndex, indexCount = surf.indexCount;
 				if ( surf.patchLod >= 0 )
@@ -5030,7 +5068,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 					VK_PatchLodRange( surf.patchLod, camPos, forward, firstIndex, indexCount );
 				}
 				// Contiguous with the pending draw in the same state: extend.
-				if ( pending.count && pushed && textured == surf.textured && surf.pipeline == vk.lastBoundPipeline &&
+				if ( pending.count && pushed && textured == surf.textured && fog == pushedFog && surf.pipeline == vk.lastBoundPipeline &&
 					surf.descriptorSet == boundSet && deformed == deformBufferBound && vertexOffset == pending.vertexOffset &&
 					firstIndex == pending.firstIndex + pending.count )
 				{
@@ -5043,7 +5081,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 					vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, surf.pipeline );
 					vk.lastBoundPipeline = surf.pipeline;
 				}
-				if ( !pushed || textured != surf.textured )
+				if ( !pushed || textured != surf.textured || fog != pushedFog )
 				{
 					memcpy( push.mvp, modelMvp, sizeof( push.mvp ) );
 					VectorCopy( origin, push.lightOrigin );
@@ -5051,11 +5089,12 @@ static void VK_RenderSceneView( const refdef_t *fd )
 					VectorCopy( dl.color, push.lightColor );
 					push.lightColor[3] = surf.textured ? 1.0f : 0.0f;
 					VectorCopy( camPos, push.camPos );
-					push.camPos[3] = 0.0f;
+					push.camPos[3] = fog;
 					vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 						0, sizeof( push ), &push );
 					pushed = true;
 					textured = surf.textured;
+					pushedFog = fog;
 				}
 				if ( surf.descriptorSet != boundSet )
 				{
@@ -5249,21 +5288,86 @@ bool VK_HasWorldFog( void )
 	return s_globalFogIndex >= 0;
 }
 
+// rd-vanilla's R_FogParmsMatch: compares red and green only (its loop
+// stops at 2), kept as it is.
+static bool VK_FogParmsMatch( int a, int b )
+{
+	return s_worldFogs[a].color[0] == s_worldFogs[b].color[0] && s_worldFogs[a].color[1] == s_worldFogs[b].color[1];
+}
+
+// rd-vanilla's R_SetViewFogIndex: the eye is in a fog if it's in fog
+// contents and inside a fog's bounds (the global fog's are the world, so
+// fog contents outside every volume pick it if it comes first).
+static void VK_SetViewFogIndex( const refdef_t *fd )
+{
+	s_viewFogIndex = -1;
+	if ( s_worldFogs.empty() || ( fd->rdflags & RDF_NOWORLDMODEL ) || !( ri.CM_PointContents( fd->vieworg, 0 ) & CONTENTS_FOG ) )
+	{
+		return;
+	}
+	for ( int i = 0; i < (int)s_worldFogs.size(); i++ )
+	{
+		const WorldFogEntry &fog = s_worldFogs[i];
+		if ( fd->vieworg[0] >= fog.bounds[0][0] && fd->vieworg[1] >= fog.bounds[0][1] && fd->vieworg[2] >= fog.bounds[0][2]
+			&& fd->vieworg[0] <= fog.bounds[1][0] && fd->vieworg[1] <= fog.bounds[1][1] && fd->vieworg[2] <= fog.bounds[1][2] )
+		{
+			s_viewFogIndex = i;
+			return;
+		}
+	}
+}
+
+// rd-vanilla's R_GComputeFogNum (Ghoul2) and R_ComputeFogNum (MD3), which
+// differ only in the sphere they test: the first fog whose bounds hold the
+// whole sphere; else the first one it overlaps (vanilla tests the sphere's
+// two box corners) that is the eye's fog or matches its colour; else the
+// first one it overlaps at all. The global fog's bounds are the world, so
+// it's taken unless a volume before it in the BSP holds the entity.
+static int VK_EntityFogIndex( const float c[3], float r )
+{
+	int partialFog = -1;
+	for ( int i = 0; i < (int)s_worldFogs.size(); i++ )
+	{
+		const float (*b)[3] = s_worldFogs[i].bounds;
+		if ( c[0] - r >= b[0][0] && c[0] + r <= b[1][0] && c[1] - r >= b[0][1] && c[1] + r <= b[1][1]
+			&& c[2] - r >= b[0][2] && c[2] + r <= b[1][2] )
+		{
+			return i;
+		}
+		const bool lowIn = c[0] - r >= b[0][0] && c[1] - r >= b[0][1] && c[2] - r >= b[0][2]
+			&& c[0] - r <= b[1][0] && c[1] - r <= b[1][1] && c[2] - r <= b[1][2];
+		const bool highIn = c[0] + r >= b[0][0] && c[1] + r >= b[0][1] && c[2] + r >= b[0][2]
+			&& c[0] + r <= b[1][0] && c[1] + r <= b[1][1] && c[2] + r <= b[1][2];
+		if ( lowIn || highIn )
+		{
+			// Vanilla's tr.refdef.fogIndex is 0 (its unused slot) when the
+			// eye is in no fog, and fogs[0]'s colour is zero, so a black
+			// volume "matches" then.
+			const bool matches = s_viewFogIndex >= 0 ? ( s_viewFogIndex == i || VK_FogParmsMatch( s_viewFogIndex, i ) )
+				: ( s_worldFogs[i].color[0] == 0.0f && s_worldFogs[i].color[1] == 0.0f );
+			if ( matches )
+			{
+				return i;
+			}
+			if ( partialFog < 0 )
+			{
+				partialFog = i;
+			}
+		}
+	}
+	return partialFog;
+}
+
 // Fog for one RT_MODEL entity draw (Ghoul2 or static .md3), which shares
-// world.vert/world.frag with world geometry. Real rd-vanilla fogs entities
-// too: R_GComputeFogNum (tr_ghoul2.cpp) / R_ComputeFogNum (tr_mesh.cpp)
-// pick a local fog volume the entity sits in, and otherwise the global fog,
-// whose bounds R_LoadFogs (tr_bsp.cpp) sets to the whole world, so every
-// entity counts as "totally inside" it. Only that global-fog part is ported:
-// local volumes' bounds aren't kept by VK_LoadWorldFog, so an entity inside
-// one (e.g. vjun1's fog_black) gets the global fog instead.
+// world.vert/world.frag with world geometry: the fog VK_EntityFogIndex
+// picks (vanilla's), drawn as a world surface in that fog would be.
 //
 // world.vert measures fog distance from the untransformed vertex position,
 // which for a model is entity-local. So the camera goes in entity-local
-// space (exact inverse for orthogonal axes, scaled or not), and the fog
-// distances are divided by the entity's scale so a scaled model fogs at the
-// same world-space distances (exact for uniform scale).
-void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push )
+// space (exact inverse for orthogonal axes, scaled or not); the fog
+// distance itself is clip w, which the entity's scale doesn't change.
+void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, const float fogCenter[3], float fogRadius,
+	vkWorldPushConstants_t &push )
 {
 	float delta[3] = {
 		fd->vieworg[0] - ent.origin[0],
@@ -5278,27 +5382,21 @@ void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPus
 
 	push.fogColor[0] = push.fogColor[1] = push.fogColor[2] = push.fogColor[3] = 0.0f;
 	push.fogStart[0] = 0.0f;
-	if ( ( fd->rdflags & RDF_NOWORLDMODEL ) == 0 && s_laGoggles && s_worldLoaded )
+	if ( ( fd->rdflags & RDF_NOWORLDMODEL ) || !s_worldLoaded )
+	{
+		return;
+	}
+	if ( s_laGoggles )
 	{
 		VK_SurfaceFogPush( -1, push.fogColor, push.fogColor[3], push.fogStart[0] );
 		return;
 	}
-	if ( ( fd->rdflags & RDF_NOWORLDMODEL ) || s_globalFogIndex < 0 )
+	const int fogIndex = VK_EntityFogIndex( fogCenter, fogRadius );
+	if ( fogIndex < 0 || s_worldFogs[fogIndex].opaqueDist <= 0.0f )
 	{
 		return;
 	}
-	const WorldFogEntry &fog = s_worldFogs[s_globalFogIndex];
-	if ( fog.opaqueDist <= 0.0f )
-	{
-		return;
-	}
-	push.fogColor[0] = fog.color[0];
-	push.fogColor[1] = fog.color[1];
-	push.fogColor[2] = fog.color[2];
-	// World units: the fog distance is clip w (world.vert), which the
-	// entity's scale doesn't change.
-	push.fogColor[3] = fog.opaqueDist;
-	push.fogStart[0] = VK_ComputeRangedFogStart( s_globalFogIndex, fog.opaqueDist );
+	VK_SurfaceFogPush( fogIndex, push.fogColor, push.fogColor[3], push.fogStart[0] );
 }
 
 // Decodes a light grid / MD3 lat-long byte pair the way rd-vanilla does

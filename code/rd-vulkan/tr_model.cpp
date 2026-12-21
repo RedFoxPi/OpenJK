@@ -979,6 +979,9 @@ struct VulkanStaticModel
 	std::vector<GhoulSurfaceDraw> surfaces;
 	// md3Frame_t::bounds per frame: mins then maxs.
 	std::vector<std::array<float, 6>> frameBounds;
+	// md3Frame_t::localOrigin and radius per frame, for the fog volume
+	// choice (VK_SetEntityFogPush, as vanilla's R_ComputeFogNum).
+	std::vector<std::array<float, 4>> frameSpheres;
 	// md3Tag_t for every frame (numTags per frame), for R_LerpTag.
 	std::vector<md3Tag_t> tags;
 	int numTags = 0;
@@ -1146,6 +1149,7 @@ int VK_LoadMD3Model( const char *fileName )
 	}
 	// Every frame's bounds, for RE_GetModelBounds.
 	std::vector<std::array<float, 6>> frameBounds( hdr->numFrames > 0 ? hdr->numFrames : 0 );
+	std::vector<std::array<float, 4>> frameSpheres( frameBounds.size() );
 	for ( size_t f = 0; f < frameBounds.size(); f++ )
 	{
 		const md3Frame_t *frame = (const md3Frame_t *)( base + hdr->ofsFrames ) + f;
@@ -1153,7 +1157,9 @@ int VK_LoadMD3Model( const char *fileName )
 		{
 			frameBounds[f][k] = frame->bounds[0][k];
 			frameBounds[f][3 + k] = frame->bounds[1][k];
+			frameSpheres[f][k] = frame->localOrigin[k];
 		}
+		frameSpheres[f][3] = frame->radius;
 	}
 
 	// Every frame's tags (md3Tag_t, numTags per frame), for R_LerpTag.
@@ -1184,6 +1190,7 @@ int VK_LoadMD3Model( const char *fileName )
 	VectorCopy( mdlMins, model.mins );
 	VectorCopy( mdlMaxs, model.maxs );
 	model.frameBounds = std::move( frameBounds );
+	model.frameSpheres = std::move( frameSpheres );
 	model.tags = std::move( tags );
 	model.numTags = numTags;
 	model.numFrames = numFrames;
@@ -3560,7 +3567,18 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	vkWorldPushConstants_t staticPush = {};
 	memcpy( staticPush.mvp, staticEntityMvp, sizeof( staticEntityMvp ) );
 	staticPush.camPos[3] = 0.0f; // texture matrix m1 (see world.vert)
-	VK_SetEntityFogPush( fd, ent, staticPush );
+	// Vanilla's R_ComputeFogNum: the frame's localOrigin added to the
+	// entity's origin unrotated ("FIXME: non-normalized axis issues").
+	float fogCenter[3] = { ent.origin[0], ent.origin[1], ent.origin[2] };
+	float fogRadius = 0.0f;
+	if ( !model.frameSpheres.empty() )
+	{
+		const int frame = ( ent.frame >= 0 && (size_t)ent.frame < model.frameSpheres.size() ) ? ent.frame : 0;
+		const std::array<float, 4> &sphere = model.frameSpheres[frame];
+		VectorAdd( fogCenter, sphere.data(), fogCenter );
+		fogRadius = sphere[3];
+	}
+	VK_SetEntityFogPush( fd, ent, fogCenter, fogRadius, staticPush );
 	VK_SetEntityLightingPush( fd, ent, staticPush );
 	const ModelLight staticLight = VK_MakeModelLight( staticPush, ent );
 	// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's
@@ -4554,7 +4572,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			vkWorldPushConstants_t entityPush = {};
 			memcpy( entityPush.mvp, entityMvp, sizeof( entityMvp ) );
 			entityPush.camPos[3] = 0.0f; // texture matrix m1 (see world.vert)
-			VK_SetEntityFogPush( fd, ent, entityPush );
+			VK_SetEntityFogPush( fd, ent, ent.origin, ent.radius, entityPush );
 			VK_SetEntityLightingPush( fd, ent, entityPush );
 			const ModelLight entityLight = VK_MakeModelLight( entityPush, ent );
 			// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's

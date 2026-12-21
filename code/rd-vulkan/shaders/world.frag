@@ -76,12 +76,18 @@ void main() {
     //    ranged (sniper scope) fog is on.
     //  < 0, a fog volume (opaque distance -fogColor.a): the fog pass's
     //    texture curve, R_FogFactor's fogTable = sqrt( depth / opaque )
-    //    with the eye inside the volume.
+    //    with the eye inside the volume. fogStart.x > 0 adds GL_EXP2
+    //    hardware fog with that opaque distance under it: the light
+    //    amplification goggles' fog gets both in vanilla.
     if (pc.fogColor.a != 0.0) {
         float opaque = abs(pc.fogColor.a);
         float fogFactor;
         if (pc.fogColor.a < 0.0) {
             fogFactor = sqrt(clamp(fragFogDist / opaque, 0.0, 1.0));
+            if (pc.fogStart.x > 0.0) {
+                float k = 2.35393 * fragFogDist / pc.fogStart.x;
+                fogFactor = 1.0 - (1.0 - fogFactor) * exp(-k * k);
+            }
         } else if (pc.fogStart.x > 0.0) {
             float span = max(opaque - pc.fogStart.x, 1.0);
             fogFactor = clamp((fragFogDist - pc.fogStart.x) / span, 0.0, 1.0);
