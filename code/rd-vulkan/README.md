@@ -6834,15 +6834,36 @@ driver, so the game runs under XWayland.
   `mItem = 0`. It calls `Free()` now, and optimized builds quit cleanly.
   With both fixes, all 25 SP scenes run with fully optimized builds of
   either renderer.
-- **Open: rd-vulkan's optimized build changes the game.** Vanilla's shots
-  are pixel-identical between `-O0` and `-O3` builds (game included), but
-  rd-vulkan's are not: `sp_t3_rift_saber` diverges completely (player and
-  camera elsewhere), and `sp_kor1_intro` and `sp_t3_rift_vidrestart`
-  differ even between two `-O3` runs, while the `-O0` build is identical
-  over three. Something rd-vulkan hands the game (bolts, collision, model
-  bounds, ...) depends on the build, most likely a read of uninitialized
-  data. One candidate seen on the way: `RE_GetBModelVerts` is a stub that
-  never fills `verts`, which `g_breakable.cpp` uses when glass breaks.
+- **The optimized build's different screenshots were the test, not the
+  renderer.** Three scenes differed between `-O0` and `-O3` rd-vulkan,
+  which first looked like a read of uninitialized data. It was not
+  (`-ftrivial-auto-var-init=zero` and `=pattern` and `MALLOC_PERTURB_`
+  changed nothing):
+  - `sp_t3_rift_saber`: mouse input. The capture windows take focus on
+    the desktop, and moving the mouse turned the player. Captures on a
+    machine in use now run in a nested, invisible KWin
+    (`kwin_wayland --virtual`), which still renders on the real GPU.
+  - `sp_kor1_intro` and `sp_t3_rift_vidrestart`: the screen dissolve.
+    After a level load or a `vid_restart`, the old screen wipes away over
+    0.75 s of real time (vanilla's `RE_InitDissolve`, copied). The
+    optimized renderer took the ~100-200 frames before the screenshot in
+    less than that, so the shot caught the wipe half way: the bottom of
+    the screen was still the frame from before. The wipe direction is
+    random, from the renderer module's own `Q_irand` state, so it
+    depended on whether the module had really been unloaded:
+    - the `-O0` build exports `STB_GNU_UNIQUE` symbols, which keep it
+      loaded across `vid_restart`, so its random state carried on;
+    - the `-O3` build has none, is really unloaded, and starts from the
+      same seed every time.
+  - `capture.py` now caps captures at `com_maxfps 60`. Under `fixedtime`
+    that changes no simulation, only the real time per frame, and the
+    frames before every screenshot last longer than any dissolve.
+  - Found on the way: after a real reload, `G2API_GetTime` returned 0
+    until the next server frame, because the new module's Ghoul2 time
+    bases start at 0. `CL_Vid_Restart_f` now hands the new renderer the
+    server time at once. It made no visible difference in these scenes.
+- `RE_GetBModelVerts` is still a stub that never fills `verts`;
+  `g_breakable.cpp` uses it when glass breaks.
 - **Profile** (`perf`, t3_rift fullscreen 1080p, optimized renderer):
   rd-vulkan's own code is 23% of the samples, Intel's driver
   (`libvulkan_intel.so`) 31%, the kernel 21%. Static MD3 models

@@ -74,7 +74,13 @@ def build_args(scene: dict, basepath: Path, homepath: Path, renderer: str | None
         "+set", "s_initsound", "0",
         "+set", "com_journal", "0",
         "+set", "in_nograb", "1",
-        "+set", "com_maxfps", "0",
+        # Capped, not unlimited: the screen dissolve after a level load or a
+        # vid_restart runs 0.75 s of real time (as vanilla's, which every
+        # renderer copies), and a fast renderer took the ~100 frames before a
+        # scene's screenshot in less than that - the shot caught the wipe
+        # half way, part of the screen still the frame from before. Under
+        # fixedtime the cap changes no simulation, only real time per frame.
+        "+set", "com_maxfps", "60",
         "+set", "cg_draw2D", "0" if scene.get("map") else "1",
         # Same game rand() seed every run (server/sv_game.cpp) - AI, idle
         # animations and weather would otherwise differ between captures.
