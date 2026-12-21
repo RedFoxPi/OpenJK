@@ -6741,9 +6741,8 @@ driver, so the game runs under XWayland.
   "recording" read 15.6 of 16.7 ms: the timer started before
   `vkAcquireNextImageKHR`, which is where FIFO blocks. The acquire has its
   own column now. With vsync off it is 0.15 ms, so the earlier figures
-  stand: recording is 2.8 ms (t2_rancor), 3.4 (t3_rift) and 6.6 (yavin1)
-  at 800x600, and vanilla takes longer on all three maps (5.8, 7.0 and
-  10.1 ms per frame against rd-vulkan's 4.6, 5.0 and 9.1, whole frames).
+  stand. (The frame times of this first pass came from an unoptimized
+  build - see "Build type" below for the real ones.)
 - **Recording isn't a clean CPU measure on an integrated GPU.** t3_rift's
   recording grows from 3.4 ms at 800x600 to 6.2 ms in fullscreen at
   1920x1080, with no blocking Vulkan call in between: per frame one
@@ -6754,7 +6753,7 @@ driver, so the game runs under XWayland.
   so the CPU's work takes longer when the GPU is busy. For the GPU
   skinning question ("GPU skinning measured, not done") that means the
   recording column overstates what moving work off the CPU would save
-  here; a `perf` profile at 1080p would show where the time goes.
+  here; see "Profile" below for where the time goes.
 - **Window resize can't happen on a desktop.** The game's window isn't
   created resizable (`shared/sdl/sdl_window.cpp`, no
   `SDL_WINDOW_RESIZABLE`), so the window manager refuses a resize:
@@ -6788,8 +6787,53 @@ driver, so the game runs under XWayland.
   `code/rd-vanilla/tr_arb.cpp:126`, an assert-enabled build), and its
   force sight screenshot is black. Neither is rd-vulkan's; both make
   vanilla comparisons of those scenes meaningless on this machine.
-- **Not done here:** the Khronos validation layer isn't installed on the
-  laptop, so the validation pass on a real driver is still open.
+- **Validation on a real driver found one error.** With the Khronos layer
+  (1.4.341), every scene logged `vkQueueSubmit(): pSubmits[0].
+  pSignalSemaphores[0] ... is being signaled ..., but it may still be in
+  use by VkSwapchainKHR` (VUID-vkQueueSubmit-pSignalSemaphores-00067), the
+  vid_restart scene five times. The semaphore a frame's submit signals and
+  its present waits on was one per frame in flight; the presentation
+  engine may hold it until that image is presented again, so it could be
+  signalled again while still in use. It is one per swapchain image now
+  (`vk.swapchainRenderFinished`, created and destroyed with the
+  swapchain). After that: 0 validation messages in all 25 scenes, in a
+  fullscreen run with a minimize, restore and vid_restart, and windowed
+  with `r_swapInterval 1`; all 25 scenes pass against the Intel references.
+- **Build type.** `cmake --build <dir> --config Release` selects nothing
+  with a single-config generator (Unix Makefiles, Ninja): without
+  `-DCMAKE_BUILD_TYPE=Release` at configure time the build has no `-O`
+  flag at all and asserts are on. The laptop's build was like that, so
+  its first frame times measured unoptimized code (vanilla's
+  `ARB_InitGlowShaders` assert above only fires in such a build). With
+  both renderers built `-O3` (engine and game unchanged), 800x600,
+  ms per frame:
+
+  | map | rd-vulkan | rdsp-vanilla | rd-vulkan recording |
+  |---|---|---|---|
+  | t2_rancor | 3.81 | 5.48 | 1.84 |
+  | t3_rift | 4.55 | 6.09 | 2.71 |
+  | yavin1 | 6.58 | 5.94 | 3.93 |
+
+  rd-vulkan is faster on the BSP-heavy maps and about 10% slower on
+  foliage-heavy yavin1. A full `-O3` build (engine and game too) crashes
+  in game code on this compiler (GCC 15.2): in `FX_AddPrimitive`
+  (cgame effects) a few seconds into t2_rancor, with either renderer, and
+  this branch doesn't change cgame. With only the renderers optimized,
+  every run ends in a segfault at exit, with either renderer: the game's
+  global `gentity_s` destructors still hold Ghoul2 handles and call
+  `SV_TheGhoul2InfoArray`, whose `re` table `CL_ShutdownRef` has already
+  cleared. Unoptimized renderers exit cleanly. Both are open; neither is
+  specific to rd-vulkan.
+- **Profile** (`perf`, t3_rift fullscreen 1080p, optimized renderer):
+  rd-vulkan's own code is 23% of the samples, Intel's driver
+  (`libvulkan_intel.so`) 31%, the kernel 21%. Static MD3 models
+  (`VK_DrawStaticModelEntity` -> `VK_DrawModelStagePasses`) take 24% of
+  all samples, 93% of that inside the driver's command recording: each
+  stage pass records push constants, a descriptor-set bind, a draw and
+  often a pipeline bind. Ghoul2 skinning (inlined into
+  `VK_DrawGhoul2Entities`) is about 4%. So on this hardware GPU skinning
+  would gain little; batching or instancing the MD3 props (open point 6)
+  is the bigger lever.
 
 ## Game divergence: what's left
 

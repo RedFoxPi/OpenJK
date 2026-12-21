@@ -454,6 +454,13 @@ static void VK_CreateSwapchain( void )
 		vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 		VK_Check( vkCreateImageView( vk.device, &vci, nullptr, &vk.swapchainImageViews[i] ), "vkCreateImageView (swapchain)" );
 	}
+
+	VkSemaphoreCreateInfo semInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+	vk.swapchainRenderFinished.resize( count );
+	for ( uint32_t i = 0; i < count; i++ )
+	{
+		VK_Check( vkCreateSemaphore( vk.device, &semInfo, nullptr, &vk.swapchainRenderFinished[i] ), "vkCreateSemaphore (render finished)" );
+	}
 }
 
 static VkFormat VK_FindDepthFormat( void )
@@ -647,6 +654,8 @@ static void VK_DestroySwapchainResources( void )
 	if ( vk.depthImageMemory ) { vkFreeMemory( vk.device, vk.depthImageMemory, nullptr ); vk.depthImageMemory = VK_NULL_HANDLE; }
 	for ( auto view : vk.swapchainImageViews ) vkDestroyImageView( vk.device, view, nullptr );
 	vk.swapchainImageViews.clear();
+	for ( auto sem : vk.swapchainRenderFinished ) vkDestroySemaphore( vk.device, sem, nullptr );
+	vk.swapchainRenderFinished.clear();
 	if ( vk.swapchain ) { vkDestroySwapchainKHR( vk.device, vk.swapchain, nullptr ); vk.swapchain = VK_NULL_HANDLE; }
 }
 
@@ -756,7 +765,6 @@ static void VK_CreateCommandPoolsAndSync( void )
 		VK_Check( vkAllocateCommandBuffers( vk.device, &allocInfo, &vk.frames[i].commandBuffer ), "vkAllocateCommandBuffers" );
 
 		VK_Check( vkCreateSemaphore( vk.device, &semInfo, nullptr, &vk.frames[i].imageAvailable ), "vkCreateSemaphore" );
-		VK_Check( vkCreateSemaphore( vk.device, &semInfo, nullptr, &vk.frames[i].renderFinished ), "vkCreateSemaphore" );
 		VK_Check( vkCreateFence( vk.device, &fenceInfo, nullptr, &vk.frames[i].inFlight ), "vkCreateFence" );
 	}
 }
@@ -2105,7 +2113,6 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	for ( int i = 0; i < VK_FRAMES_IN_FLIGHT; i++ )
 	{
 		if ( vk.frames[i].inFlight ) vkDestroyFence( vk.device, vk.frames[i].inFlight, nullptr );
-		if ( vk.frames[i].renderFinished ) vkDestroySemaphore( vk.device, vk.frames[i].renderFinished, nullptr );
 		if ( vk.frames[i].imageAvailable ) vkDestroySemaphore( vk.device, vk.frames[i].imageAvailable, nullptr );
 		if ( vk.frames[i].commandPool ) vkDestroyCommandPool( vk.device, vk.frames[i].commandPool, nullptr );
 	}
@@ -2114,6 +2121,8 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	if ( vk.renderPass ) vkDestroyRenderPass( vk.device, vk.renderPass, nullptr );
 	if ( vk.renderPassResume ) vkDestroyRenderPass( vk.device, vk.renderPassResume, nullptr );
 	for ( auto view : vk.swapchainImageViews ) vkDestroyImageView( vk.device, view, nullptr );
+	for ( auto sem : vk.swapchainRenderFinished ) vkDestroySemaphore( vk.device, sem, nullptr );
+	vk.swapchainRenderFinished.clear();
 	if ( vk.swapchain ) vkDestroySwapchainKHR( vk.device, vk.swapchain, nullptr );
 	if ( vk.device ) vkDestroyDevice( vk.device, nullptr );
 	if ( vk.surface ) vkDestroySurfaceKHR( vk.instance, vk.surface, nullptr );

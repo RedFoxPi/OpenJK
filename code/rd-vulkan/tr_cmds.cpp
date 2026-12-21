@@ -457,13 +457,15 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 	submitInfo.commandBufferCount = 1;
 	submitInfo.pCommandBuffers = &frame.commandBuffer;
 	submitInfo.signalSemaphoreCount = 1;
-	submitInfo.pSignalSemaphores = &frame.renderFinished;
+	// Per swapchain image - see vk.swapchainRenderFinished (tr_local.h).
+	VkSemaphore renderFinished = vk.swapchainRenderFinished[vk.currentSwapchainImage];
+	submitInfo.pSignalSemaphores = &renderFinished;
 
 	vkQueueSubmit( vk.graphicsQueue, 1, &submitInfo, frame.inFlight );
 
 	VkPresentInfoKHR presentInfo = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
 	presentInfo.waitSemaphoreCount = 1;
-	presentInfo.pWaitSemaphores = &frame.renderFinished;
+	presentInfo.pWaitSemaphores = &renderFinished;
 	presentInfo.swapchainCount = 1;
 	presentInfo.pSwapchains = &vk.swapchain;
 	presentInfo.pImageIndices = &vk.currentSwapchainImage;

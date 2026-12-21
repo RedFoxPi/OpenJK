@@ -168,7 +168,6 @@ struct vkFrame_t
 	VkCommandPool commandPool = VK_NULL_HANDLE;
 	VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
 	VkSemaphore imageAvailable = VK_NULL_HANDLE;
-	VkSemaphore renderFinished = VK_NULL_HANDLE;
 	VkFence inFlight = VK_NULL_HANDLE;
 };
 
@@ -321,6 +320,12 @@ typedef struct
 	VkExtent2D swapchainExtent = {};
 	std::vector<VkImage> swapchainImages;
 	std::vector<VkImageView> swapchainImageViews;
+	// Signalled by a frame's submit, waited on by its present: one per
+	// swapchain image, not per frame in flight. The presentation engine may
+	// hold the semaphore until that image is presented again, so a frame
+	// slot's own semaphore could be signalled again while still in use
+	// (VUID-vkQueueSubmit-pSignalSemaphores-00067, seen on Intel/anv).
+	std::vector<VkSemaphore> swapchainRenderFinished;
 	std::vector<VkFramebuffer> swapchainFramebuffers;
 
 	VkRenderPass renderPass = VK_NULL_HANDLE;
