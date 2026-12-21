@@ -286,6 +286,12 @@ static vkBlendMode_t BlendFactorsToMode( const char *src, const char *dst )
 // tr_local.h), keyed by lower-case name. Kept separate from ParseShaderFile's
 // first-stage tables below, which models, flares and the 2D path still use.
 static std::unordered_map<std::string, std::vector<vkShaderStage_t>> s_shaderStages;
+// Names (lower case) of the definitions ParseShaderFile and
+// ParseShaderFileStages have already taken. A name defined again is skipped
+// whole, so no table takes a property from a definition that lost: several
+// are written only when a definition has that property (fogParms, deforms,
+// ...), so a later duplicate used to fill in what the winner lacks.
+static std::unordered_set<std::string> s_shaderDefined, s_shaderStagesDefined;
 static std::unordered_map<std::string, std::vector<vkDeform_t>> s_shaderDeforms;
 
 static std::string VK_LowerShaderKey( const char *name )
@@ -808,15 +814,16 @@ static void ParseShaderFileStages( const char *text )
 			}
 			if ( VK_SkipLineTokens( &p ) ) break;
 		}
-		if ( !deforms.empty() && s_shaderDeforms.find( key ) == s_shaderDeforms.end() )
+		// First definition wins, like every other table in this file.
+		if ( !s_shaderStagesDefined.insert( key ).second )
+		{
+			continue;
+		}
+		if ( !deforms.empty() )
 		{
 			s_shaderDeforms[key] = deforms;
 		}
-		// First definition wins, like every other table in this file.
-		if ( s_shaderStages.find( key ) == s_shaderStages.end() )
-		{
-			s_shaderStages[key] = std::move( stages );
-		}
+		s_shaderStages[key] = std::move( stages );
 	}
 	COM_EndParseSession();
 }
@@ -1403,9 +1410,12 @@ static void ParseShaderFile( const char *text )
 			}
 		}
 
-		// First definition wins, matching rd-vanilla's "later pk3s can't
-		// override earlier-loaded shaders" behavior closely enough for our
-		// purposes here.
+		// First definition wins (VK_LoadShaderScripts reads the files in
+		// rd-vanilla's order for that), and wins whole.
+		if ( !s_shaderDefined.insert( VK_LowerShaderKey( name.c_str() ) ).second )
+		{
+			continue;
+		}
 		if ( s_shaderBlendModes.find( name ) == s_shaderBlendModes.end() )
 		{
 			s_shaderBlendModes[name] = blendMode;
@@ -1518,7 +1528,13 @@ void VK_LoadShaderScripts( void )
 		return;
 	}
 
-	for ( int i = 0; i < numShaderFiles; i++ )
+	// Last file first: rd-vanilla's ScanAndLoadShaderFiles joins the files in
+	// reverse order and takes a name's first definition in that text, so of
+	// a shader defined in two files the later-listed file's wins. hoth2's
+	// terrain_0to1 is one: hoth.shader's has an unlit first stage,
+	// hoth_test_terrain.shader's (the one vanilla draws) a vertex-lit one -
+	// reading forward drew the blend strips on hoth2 too light.
+	for ( int i = numShaderFiles - 1; i >= 0; i-- )
 	{
 		char filename[MAX_QPATH];
 		Com_sprintf( filename, sizeof( filename ), "shaders/%s", shaderFiles[i] );

@@ -1018,6 +1018,8 @@ int VK_LoadMD3Model( const char *fileName )
 	std::vector<WorldVertex> cpuVerts;
 	std::vector<uint32_t> cpuIndexes;
 	std::vector<GhoulSurfaceDraw> drawSurfaces;
+	// The shader of drawSurfaces.back(), for merging (see below).
+	char lastShader[MAX_QPATH] = "";
 
 	const md3Surface_t *surf = (const md3Surface_t *)( base + hdr->ofsSurfaces );
 	for ( int i = 0; i < hdr->numSurfaces; i++ )
@@ -1086,6 +1088,22 @@ int VK_LoadMD3Model( const char *fileName )
 					cpuIndexes.push_back( vertBase + (uint32_t)tris[t].indexes[1] );
 					cpuIndexes.push_back( vertBase + (uint32_t)tris[t].indexes[2] );
 				}
+
+				// A surface with the previous one's shader joins its draw:
+				// the indexes follow on, and one draw over both ranges
+				// rasterizes exactly like the two in a row. rd-vanilla does
+				// the same and more (RB_RenderDrawSurfList puts an entity's
+				// surfaces with one shader into one tess and runs each stage
+				// over all of it). t3_rift's crystal models are one shader
+				// over up to 61 surfaces: 440 draws a frame became about 40.
+				if ( !drawSurfaces.empty() && !Q_stricmp( lastShader, shaders[0].name ) &&
+					drawSurfaces.back().firstIndex + drawSurfaces.back().indexCount == firstIndex )
+				{
+					drawSurfaces.back().indexCount += (uint32_t)surf->numTriangles * 3;
+					surf = (const md3Surface_t *)( (const byte *)surf + surf->ofsEnd );
+					continue;
+				}
+				Q_strncpyz( lastShader, shaders[0].name, sizeof( lastShader ) );
 
 				// Same pool/white-lightmap reasoning as Ghoul2's identical call
 				// (see vkGlobals_t::ghoul2DescriptorPool's comment) - a static
@@ -3090,6 +3108,11 @@ static ModelLight VK_MakeModelLight( const vkWorldPushConstants_t &push, const r
 	return light;
 }
 
+// r_frameStats' md3 counters: set while VK_DrawStaticModelEntity records.
+static bool s_countStaticModel = false;
+static inline void VK_CountModelState( uint32_t n = 1 ) { if ( s_countStaticModel ) vk.statsModelStateCmds += n; }
+static inline void VK_CountModelDraw( void ) { if ( s_countStaticModel ) vk.statsModelDraws++; }
+
 // Re-pushes a model draw's push constants for the next single-pass surface's
 // own state (GhoulSurfaceDraw::entityLit/entityColor/alphaFunc), only when
 // that changes from what was last pushed - push mirrors the GPU state.
@@ -3108,6 +3131,7 @@ static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t
 	push.uvScale[3] = alphaFunc;
 	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		0, sizeof( push ), &push );
+	VK_CountModelState();
 }
 
 // Draws one model surface's multi-stage passes (GhoulSurfaceDraw::
@@ -3204,9 +3228,11 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 		{
 			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pass.pipeline );
 			vk.lastBoundPipeline = pass.pipeline;
+			VK_CountModelState();
 		}
 		vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 			0, sizeof( p ), &p );
+		VK_CountModelState();
 		const VkDescriptorSet *set = &pass.descriptorSet;
 		if ( !pass.animFrames.empty() )
 		{
@@ -3220,13 +3246,17 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 		}
 		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout, 0, 1, set, 0, nullptr );
 		vkCmdDrawIndexed( cmd, indexCount, 1, firstIndex, 0, 0 );
+		VK_CountModelState();
+		VK_CountModelDraw();
 	}
 	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		0, sizeof( push ), &push );
+	VK_CountModelState();
 	if ( vk.worldPipeline != vk.lastBoundPipeline )
 	{
 		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipeline );
 		vk.lastBoundPipeline = vk.worldPipeline;
+		VK_CountModelState();
 	}
 }
 
@@ -3520,6 +3550,9 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	staticPush.uvScale[1] = 1.0f;
 	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		0, sizeof( staticPush ), &staticPush );
+	s_countStaticModel = true;
+	vk.statsModelEntities++;
+	VK_CountModelState( 3 );
 
 	VkDeviceSize vertexOffset = 0;
 	vkCmdBindVertexBuffers( cmd, 0, 1, &model.vertexBuffer, &vertexOffset );
@@ -3540,14 +3573,20 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 		}
 	}
 	const std::vector<ModelStagePass> *customPasses = staticCustom ? ( stageImageOverride ? &overridden : &staticCustom->passes ) : nullptr;
+	if ( staticCustom )
+	{
+		// One shader on every surface: all of the model's indexes (they
+		// follow on, see VK_LoadMD3Model) in one draw per stage, as
+		// rd-vanilla's one tess for them.
+		const GhoulSurfaceDraw &last = model.surfaces.back();
+		const uint32_t first = model.surfaces.front().firstIndex;
+		VK_DrawModelStagePasses( cmd, staticPush, staticLight, *customPasses, last.firstIndex + last.indexCount - first, first,
+			shaderSeconds );
+		s_countStaticModel = false;
+		return true;
+	}
 	for ( const GhoulSurfaceDraw &surface : model.surfaces )
 	{
-		if ( staticCustom )
-		{
-			VK_DrawModelStagePasses( cmd, staticPush, staticLight, *customPasses, surface.indexCount, surface.firstIndex,
-				shaderSeconds );
-			continue;
-		}
 		if ( !surface.stagePasses.empty() )
 		{
 			VK_DrawModelStagePasses( cmd, staticPush, staticLight, surface.stagePasses, surface.indexCount, surface.firstIndex,
@@ -3562,7 +3601,10 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
 			0, 1, &surface.descriptorSet, 0, nullptr );
 		vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
+		VK_CountModelState();
+		VK_CountModelDraw();
 	}
+	s_countStaticModel = false;
 	return true;
 }
 

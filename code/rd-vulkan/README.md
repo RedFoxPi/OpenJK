@@ -6318,7 +6318,7 @@ clang, i.e. macOS and iOS - crashed on the first `vid_restart`, in cgame
   present mode: 0 presents without waiting for vertical blank (IMMEDIATE,
   else MAILBOX), as vanilla's `SDL_GL_SetSwapInterval( 0 )`; anything else
   is FIFO. rd-vulkan always used FIFO.
-- With the Khronos validation layer (rd-vulkan enables it when installed)
+- With the Khronos validation layer (`r_vkValidation 1`, see "Validation layer off by default")
   the only errors in the restart run were the 2D pipelines being created
   without a depth-stencil state while the render pass has a depth
   attachment. They now state "no depth test, no depth write" explicitly.
@@ -6575,7 +6575,8 @@ shadowtrooper spawned in front of the player, with `notarget` so it doesn't
 attack and uncloak): the refracted silhouette matches vanilla's in shape
 and content. The same picture shows a lighter band of snow left of the
 player that vanilla doesn't have; it is there without the cloak too, so
-it's a separate world-surface difference (open point 14).
+it's a separate world-surface difference (open point 14, fixed since: see
+"Shader precedence: the last file wins").
 
 **Screen dissolve.** `RE_InitDissolve` / `RE_ProcessDissolve` are vanilla's
 now (they returned false before). When a level has loaded (vanilla's
@@ -6862,8 +6863,7 @@ driver, so the game runs under XWayland.
     until the next server frame, because the new module's Ghoul2 time
     bases start at 0. `CL_Vid_Restart_f` now hands the new renderer the
     server time at once. It made no visible difference in these scenes.
-- `RE_GetBModelVerts` is still a stub that never fills `verts`;
-  `g_breakable.cpp` uses it when glass breaks.
+- `RE_GetBModelVerts` is vanilla's now (see "`RE_GetBModelVerts`").
 - **Profile** (`perf`, t3_rift fullscreen 1080p, optimized renderer):
   rd-vulkan's own code is 23% of the samples, Intel's driver
   (`libvulkan_intel.so`) 31%, the kernel 21%. Static MD3 models
@@ -6874,6 +6874,68 @@ driver, so the game runs under XWayland.
   `VK_DrawGhoul2Entities`) is about 4%. So on this hardware GPU skinning
   would gain little; batching or instancing the MD3 props (open point 6)
   is the bigger lever.
+
+## Validation layer off by default
+
+rd-vulkan enabled the Khronos validation layer whenever it was installed.
+On this laptop it is, and every performance number measured here so far
+included it: it took over half of the CPU time (`perf`: 53% of samples in
+`libVkLayer_khronos_validation.so`). It is now enabled only with
+`r_vkValidation 1` (latched, archived; a warning if the layer is missing).
+`capture.py` sets it, so the reference scenes are still checked; the
+performance runs of `laptop_check.sh` set it to 0.
+
+Without the layer (Intel laptop, 800x600, `laptop_check.sh`'s method):
+
+| map | rd-vulkan | rdsp-vanilla |
+|---|---|---|
+| t2_rancor | 2.95 ms/frame | 5.03 ms/frame |
+| t3_rift | 3.69 ms/frame | 6.27 ms/frame |
+| yavin1 | 5.84 ms/frame | 5.62 ms/frame |
+
+`r_frameStats` now also counts static MD3 entities, their draws and the
+other commands recorded for them.
+
+## Static MD3 draws merged
+
+t3_rift's crystal models are one shader over up to 61 surfaces
+(`crystal_pilar_b.md3`), each drawn on its own through the stage-pass path:
+440 draws and 2,203 state commands a frame for 21 entities, 25% of the CPU
+samples. `VK_LoadMD3Model` now merges a surface into the previous one when
+it has the same shader and its indexes follow on: one draw over both ranges
+rasterizes exactly like the two in a row. A `customShader` draws all of the
+model's indexes at once. rd-vanilla does the same and more
+(`RB_RenderDrawSurfList` puts an entity's surfaces with one shader into one
+tess). t3_rift: 35 draws, 178 state commands, about 0.3 ms a frame less;
+the reference scenes are pixel-identical. Skipping static MD3s entirely
+would save only 0.2-0.9 ms more, mostly GPU time, so instancing isn't
+worth it.
+
+## Shader precedence: the last file wins
+
+rd-vanilla's `ScanAndLoadShaderFiles` joins the `.shader` files in reverse
+order and takes a name's first definition in that text, so of a shader
+defined in two files the later-listed file's wins. rd-vulkan read the files
+forward and kept the first definition, i.e. the other one. 26 names in the
+game data have different definitions in several files. hoth2's
+`textures/hoth/terrain_0to1` is one: `hoth.shader`'s has an unlit first
+stage, `hoth_test_terrain.shader`'s (vanilla's) a vertex-lit one, so
+rd-vulkan drew the terrain blend strips too light (open point 14). The
+files are now read last first. A name defined again is also skipped whole:
+several tables were written only when a definition had that property
+(fogParms, deforms, ...), so a losing duplicate could fill in what the
+winner lacked. hoth2 matches vanilla now; yavin1b's plants
+(`models/map_objects/yavin/plant`) changed slightly, also towards vanilla.
+
+## `RE_GetBModelVerts`
+
+The game asks for it when breakable glass breaks (`funcGlassDie`,
+`g_breakable.cpp`) and spreads the shards over the 4 points. It was a stub
+that left them unset. Now vanilla's: at map load each brush model keeps the
+first 4 vertices and the normal of its planar faces; the call picks the two
+largest faces and returns the one facing the last rendered view more
+(vanilla's comparisons, area truncated to int). On t2_dpred all 56
+`func_glass` models return exactly vanilla's points.
 
 ## Game divergence: what's left
 
@@ -6923,8 +6985,8 @@ Found on the way:
 
 ## Validation-layer pass over the reference scenes
 
-With the Khronos validation layer installed (rd-vulkan enables it when
-present), all 22 SP reference scenes were captured and the logs searched
+With the Khronos validation layer installed (rd-vulkan enabled it whenever
+present at the time; now `r_vkValidation 1`), all 22 SP reference scenes were captured and the logs searched
 for its messages. Three real problems, all fixed:
 
 - **The resumed render pass wasn't compatible** with the main one
@@ -7070,11 +7132,10 @@ been done since, see their sections above):
 4. (Fixed: t3_rift's crystals - see "Single-stage shaders on models".)
 5. **Log noise:** "no drawable surfaces" for some `model.glm` loads with
    skin 0, and failed model loads aren't negatively cached.
-6. **Performance follow-ups:** batching or instancing MD3 props (see
-   "Performance: profiling and first optimizations"). (Done: PVS culling,
-   see "Sky portals and PVS";
-   the frame no longer goes to host memory every frame - see "Screenshot
-   readback on demand".)
+6. (Done: static MD3 surfaces with one shader draw as one draw call - see
+   "Static MD3 draws merged". Instancing would gain little now. Done
+   before: PVS culling, see "Sky portals and PVS"; the frame no longer goes
+   to host memory every frame - see "Screenshot readback on demand".)
 7. (Checked, not a bug: surface-sprite grass. Eight views of t2_rancor's
    canyon grass from the same position - four directions, and from 60 and
    200 units higher for distance fading - show the same bushes and blades
@@ -7108,9 +7169,8 @@ been done since, see their sections above):
 
 13. (Fixed: Ghoul2 models draw at the LOD the core picks - see "Ghoul2
     LODs".)
-14. **A lighter band of snow on hoth2.** Seen in the cloak scene: left of
-    the player a strip of ground is lighter than vanilla's. It is there
-    without the cloak; not investigated yet.
+14. (Fixed: hoth2's lighter snow band - see "Shader precedence: the last
+    file wins".)
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does

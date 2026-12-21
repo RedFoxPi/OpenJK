@@ -116,7 +116,7 @@ run_game() { # renderer homepath logfile args...
 		+set r_fullscreen 0 +set r_mode -1 +set r_customwidth 800 +set r_customheight 600 \
 		+set nosound 1 +set s_initsound 0 +set com_journal 0 +set in_nograb 1 +set com_maxfps 0 \
 		+set r_swapInterval 0 +set cg_draw2D 0 +set fixedtime 16 +set helpusobi 1 +set sv_randomSeed 1 \
-		+set com_skipIntroVideo 1 "$@" > "$lf" 2>&1)
+		+set com_skipIntroVideo 1 +set r_vkValidation 0 "$@" > "$lf" 2>&1)
 }
 mkdir -p "$out/perf"
 : > "$out/perf.txt"
@@ -141,7 +141,7 @@ mkdir -p "$out/fullscreen"
 h="$out/fullscreen/home"
 fresh_home "$h"
 (cd "$bindir" && "$exe" +set fs_basepath "$basepath" +set fs_homepath "$h" +set cl_renderer rd-vulkan \
-	+set r_fullscreen 1 +set r_mode -2 +set nosound 1 +set s_initsound 0 +set com_journal 0 +set fixedtime 16 \
+	+set r_fullscreen 1 +set r_mode -2 +set r_vkValidation 1 +set nosound 1 +set s_initsound 0 +set com_journal 0 +set fixedtime 16 \
 	+set helpusobi 1 +set com_skipIntroVideo 1 +devmap t3_rift +waittime 6000 +screenshot_png fullscreen +quit \
 	> "$out/fullscreen/fullscreen.log" 2>&1)
 cp "$h"/base/screenshots/*.png "$out/fullscreen/" 2>/dev/null

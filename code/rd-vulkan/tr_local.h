@@ -437,6 +437,11 @@ typedef struct
 	// passed culling, and the vkCmdDrawIndexed calls they took.
 	uint32_t statsWorldBatches = 0;
 	uint32_t statsWorldDraws = 0;
+	// Static (.md3) model entities drawn, their draw calls, and the other
+	// commands recorded for them (pipeline/descriptor binds, push constants).
+	uint32_t statsModelEntities = 0;
+	uint32_t statsModelDraws = 0;
+	uint32_t statsModelStateCmds = 0;
 	VkShaderModule worldVertModule = VK_NULL_HANDLE;
 	VkShaderModule worldFragModule = VK_NULL_HANDLE;
 	// dlight.vert/frag, the world's dynamic light pass
@@ -702,6 +707,7 @@ bool VK_LerpModelTag( qhandle_t handle, int startFrame, int endFrame, float frac
 // map's inline models (tr_world.cpp).
 int VK_BrushModelIndex( const char *name );
 bool VK_BrushModelBounds( qhandle_t handle, float mins[3], float maxs[3] );
+void RE_GetBModelVerts( int bmodelIndex, vec3_t *verts, vec3_t normal );
 // Scene entities that draw an inline BSP model (tr_model.cpp).
 void VK_GetBrushEntities( std::vector<const refEntity_t *> &out );
 

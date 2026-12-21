@@ -204,16 +204,28 @@ static void VK_CreateInstance( void )
 	std::vector<const char *> extensions( extCount );
 	SDL_Vulkan_GetInstanceExtensions( vk.window, &extCount, extensions.data() );
 
+	// The Khronos validation layer, only when asked for (r_vkValidation 1)
+	// and installed. It used to be enabled whenever it was installed, which
+	// on a machine with the Vulkan SDK roughly halved the frame rate: over
+	// half the CPU time went into the layer.
+	static cvar_t *r_vkValidation = ri.Cvar_Get( "r_vkValidation", "0", CVAR_ARCHIVE_ND | CVAR_LATCH );
 	bool wantValidation = false;
-	uint32_t layerCount = 0;
-	vkEnumerateInstanceLayerProperties( &layerCount, nullptr );
-	std::vector<VkLayerProperties> layers( layerCount );
-	vkEnumerateInstanceLayerProperties( &layerCount, layers.data() );
-	for ( const auto &l : layers )
+	if ( r_vkValidation->integer )
 	{
-		if ( !strcmp( l.layerName, "VK_LAYER_KHRONOS_validation" ) )
+		uint32_t layerCount = 0;
+		vkEnumerateInstanceLayerProperties( &layerCount, nullptr );
+		std::vector<VkLayerProperties> layers( layerCount );
+		vkEnumerateInstanceLayerProperties( &layerCount, layers.data() );
+		for ( const auto &l : layers )
 		{
-			wantValidation = true;
+			if ( !strcmp( l.layerName, "VK_LAYER_KHRONOS_validation" ) )
+			{
+				wantValidation = true;
+			}
+		}
+		if ( !wantValidation )
+		{
+			ri.Printf( PRINT_WARNING, "rd-vulkan: r_vkValidation is set, but VK_LAYER_KHRONOS_validation isn't installed\n" );
 		}
 	}
 
@@ -2431,7 +2443,6 @@ void RE_GetLightStyle( int style, color4ub_t color ) { VK_GetLightStyle( style, 
 // Stored for light grid sampling (VK_SetEntityLightingPush, tr_world.cpp),
 // like rd-vanilla's styleColors.
 void RE_SetLightStyle( int style, int color ) { VK_SetLightStyle( style, color ); }
-void RE_GetBModelVerts( int bmodelIndex, vec3_t *vec, vec3_t normal ) { (void)bmodelIndex; (void)vec; (void)normal; }
 // Real implementation - tr_weather.cpp. See that file's own header comment
 // and tr_local.h's declarations for the full picture (a scoped port of
 // rd-vanilla's real tr_WorldEffects.cpp).

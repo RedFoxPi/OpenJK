@@ -239,12 +239,24 @@ static std::vector<WorldSurfaceBatch> s_worldSurfaces;
 // One per LUMP_MODELS entry ([0] = the world, left empty): its bounds in
 // its own (compile-time) coordinates and its batches, as indices into the
 // sorted s_worldSurfaces.
+// One planar face of an inline model, for RE_GetBModelVerts: its first
+// four points and its plane normal, as rd-vanilla's srfSurfaceFace_t has
+// them (ParseFace: the drawVerts in order, the normal from lightmapVecs[2]).
+struct BrushFace
+{
+	float points[4][3];
+	float normal[3];
+};
 struct BrushSubmodel
 {
 	float mins[3], maxs[3];
 	std::vector<uint32_t> batches;
+	std::vector<BrushFace> faces;	// planar faces with 4+ points, in surface order
 };
 static std::vector<BrushSubmodel> s_brushModels;
+// The last scene's view direction (rd-vanilla's tr.refdef.viewaxis[0]),
+// which RE_GetBModelVerts picks the face against.
+static float s_lastViewForward[3] = { 1.0f, 0.0f, 0.0f };
 
 // Opaque surfaces that dynamic lights can light (RE_RenderScene's drawDlights):
 // rd-vanilla projects dlights onto surfaces whose shader sorts opaque and
@@ -2968,6 +2980,18 @@ void RE_LoadWorldMap( const char *name )
 				if ( s >= 0 && s < numSurfaces )
 				{
 					surfaceModel[s] = m;
+					const dsurface_t &face = surfaces[s];
+					if ( face.surfaceType == MST_PLANAR && face.numVerts >= 4 && face.firstVert >= 0 &&
+						face.firstVert + face.numVerts <= lumpCount( LUMP_DRAWVERTS, sizeof( drawVert_t ) ) )
+					{
+						BrushFace bf;
+						for ( int p = 0; p < 4; p++ )
+						{
+							VectorCopy( verts[face.firstVert + p].xyz, bf.points[p] );
+						}
+						VectorCopy( face.lightmapVecs[2], bf.normal );
+						s_brushModels[m].faces.push_back( bf );
+					}
 				}
 			}
 		}
@@ -3683,6 +3707,72 @@ int VK_BrushModelIndex( const char *name )
 	return ( index > 0 && (size_t)index < s_brushModels.size() ) ? index : 0;
 }
 
+// rd-vanilla's RE_GetBModelVerts (tr_world.cpp): the corners of the face
+// breakable glass shatters from (g_breakable.cpp's funcGlassDie, then
+// CG_DoGlass). Of the two largest faces, the one facing the last scene's
+// view, else the largest. Like vanilla, the area is compared as an int and
+// `normal` is not written (CG_DoGlass doesn't read it).
+static float VK_QuadArea( const float *v1, const float *v2, const float *v3, const float *v4 )
+{
+	vec3_t vec1, vec2, dis1, dis2;
+	VectorSubtract( v1, v2, vec1 );
+	VectorSubtract( v1, v4, vec2 );
+	CrossProduct( vec1, vec2, dis1 );
+	VectorScale( dis1, 0.25f, dis1 );
+	VectorSubtract( v3, v2, vec1 );
+	VectorSubtract( v3, v4, vec2 );
+	CrossProduct( vec1, vec2, dis2 );
+	VectorScale( dis2, 0.25f, dis2 );
+	return DotProduct( dis1, dis1 ) + DotProduct( dis2, dis2 );
+}
+
+void RE_GetBModelVerts( int bmodelIndex, vec3_t *verts, vec3_t normal )
+{
+	(void)normal;
+	const int index = bmodelIndex - VK_BRUSH_MODEL_HANDLE_BASE;
+	if ( !verts || index <= 0 || (size_t)index >= s_brushModels.size() || s_brushModels[index].faces.empty() )
+	{
+		if ( verts )
+		{
+			for ( int t = 0; t < 4; t++ )
+			{
+				VectorClear( verts[t] );
+			}
+		}
+		return;
+	}
+	const std::vector<BrushFace> &faces = s_brushModels[index].faces;
+	int maxDist[2] = { 0, 0 };
+	int maxIndx[2] = { 0, 0 };
+	for ( int i = 0; i < (int)faces.size(); i++ )
+	{
+		const int dist = (int)VK_QuadArea( faces[i].points[0], faces[i].points[1], faces[i].points[2], faces[i].points[3] );
+		if ( dist > maxDist[0] )
+		{
+			maxDist[1] = maxDist[0];
+			maxIndx[1] = maxIndx[0];
+			maxDist[0] = dist;
+			maxIndx[0] = i;
+		}
+		else if ( dist >= maxDist[1] )
+		{
+			maxDist[1] = dist;
+			maxIndx[1] = i;
+		}
+	}
+	const float dot1 = DotProduct( faces[maxIndx[0]].normal, s_lastViewForward );
+	const float dot2 = DotProduct( faces[maxIndx[1]].normal, s_lastViewForward );
+	int i = maxIndx[0];
+	if ( dot2 < dot1 && dot2 < 0.0f )
+	{
+		i = maxIndx[1];
+	}
+	for ( int t = 0; t < 4; t++ )
+	{
+		VectorCopy( faces[i].points[t], verts[t] );
+	}
+}
+
 bool VK_BrushModelBounds( qhandle_t handle, float mins[3], float maxs[3] )
 {
 	const int index = handle - VK_BRUSH_MODEL_HANDLE_BASE;
@@ -4056,6 +4146,7 @@ static void VK_SceneRect( const refdef_t *fd, VkViewport &viewport, VkRect2D &sc
 
 void RE_RenderScene( const refdef_t *fd )
 {
+	VectorCopy( fd->viewaxis[0], s_lastViewForward );
 	// Dynamic glow (r_DynamicGlow): like vanilla, for scenes with a world.
 	const bool glow = r_DynamicGlow->integer && vk.frameActive && s_worldLoaded && !( fd->rdflags & RDF_NOWORLDMODEL );
 	vk.glowRecord = glow;

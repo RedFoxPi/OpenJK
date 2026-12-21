@@ -285,19 +285,21 @@ static void VK_FrameStatsBegin( void )
 		s_frameStats.lastPrint = now;
 		s_frameStats.started = true;
 		vk.statsWorldBatches = vk.statsWorldDraws = 0;
+		vk.statsModelEntities = vk.statsModelDraws = vk.statsModelStateCmds = 0;
 	}
 	else if ( s_frameStats.frames >= r_frameStats->integer )
 	{
 		const double n = s_frameStats.frames;
 		const double totalUs = std::chrono::duration<double, std::micro>( now - s_frameStats.lastPrint ).count();
 		ri.Printf( PRINT_ALL, "rd-vulkan: %d frames: %.2f ms/frame (fence wait %.2f, acquire %.2f, recording %.2f, submit/present %.2f, rest %.2f), "
-			"world: %.0f batches in %.0f draws/frame\n",
+			"world: %.0f batches in %.0f draws/frame, md3: %.0f entities, %.0f draws, %.0f state commands/frame\n",
 			s_frameStats.frames, totalUs / n / 1000.0, s_frameStats.fenceUs / n / 1000.0, s_frameStats.acquireUs / n / 1000.0,
 			s_frameStats.recordUs / n / 1000.0, s_frameStats.endUs / n / 1000.0,
 			( totalUs - s_frameStats.fenceUs - s_frameStats.acquireUs - s_frameStats.recordUs - s_frameStats.endUs ) / n / 1000.0,
-			vk.statsWorldBatches / n, vk.statsWorldDraws / n );
+			vk.statsWorldBatches / n, vk.statsWorldDraws / n, vk.statsModelEntities / n, vk.statsModelDraws / n, vk.statsModelStateCmds / n );
 		s_frameStats.fenceUs = s_frameStats.acquireUs = s_frameStats.recordUs = s_frameStats.endUs = 0.0;
 		vk.statsWorldBatches = vk.statsWorldDraws = 0;
+		vk.statsModelEntities = vk.statsModelDraws = vk.statsModelStateCmds = 0;
 		s_frameStats.frames = 0;
 		s_frameStats.lastPrint = now;
 	}

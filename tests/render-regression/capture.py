@@ -81,6 +81,9 @@ def build_args(scene: dict, basepath: Path, homepath: Path, renderer: str | None
         # half way, part of the screen still the frame from before. Under
         # fixedtime the cap changes no simulation, only real time per frame.
         "+set", "com_maxfps", "60",
+        # rd-vulkan's Khronos validation layer, if installed (off by
+        # default, it costs half the frame rate); other renderers ignore it.
+        "+set", "r_vkValidation", "1",
         "+set", "cg_draw2D", "0" if scene.get("map") else "1",
         # Same game rand() seed every run (server/sv_game.cpp) - AI, idle
         # animations and weather would otherwise differ between captures.
@@ -149,10 +152,10 @@ def build_args(scene: dict, basepath: Path, homepath: Path, renderer: str | None
         args += ["+" + tokens[0], *tokens[1:]]
     # Optional console script, run after "commands": written to a .cfg in
     # the homepath by run_scene and exec'd. For anything longer than a few
-    # lines - the engine keeps only the first 32 "+command" entries of its
-    # command line (MAX_CONSOLE_LINES, qcommon/common.cpp) and silently
-    # drops the rest, the screenshot included; the settings above already
-    # use about 20.
+    # lines - the engine keeps only the first 31 "+command" entries of its
+    # command line (see MAX_PLUS_COMMANDS; fit_command_line moves a
+    # scene's commands here when they don't fit); the settings above
+    # already use about 20.
     if scene.get("script"):
         args += ["+exec", script_name(scene)]
     args += ["+screenshot_png", scene["id"]]
@@ -160,10 +163,32 @@ def build_args(scene: dict, basepath: Path, homepath: Path, renderer: str | None
     return args
 
 
+# The engine splits its command line at each "+" into at most 32 console
+# lines (MAX_CONSOLE_LINES, qcommon/common.cpp), the first being whatever
+# precedes the first "+", and silently drops the rest - the screenshot and
+# the quit included, so the game then runs until the timeout.
+MAX_PLUS_COMMANDS = 31
+
+
+def fit_command_line(scene: dict, basepath: Path, homepath: Path, renderer: str | None) -> tuple[dict, list[str]]:
+    """The scene and its arguments, with the scene's "commands" moved to the
+    front of its exec'd script when the command line would be too long. The
+    script runs at the same point, so the commands run in the same order."""
+    args = build_args(scene, basepath, homepath, renderer)
+    if sum(a.startswith("+") for a in args) > MAX_PLUS_COMMANDS and scene.get("commands"):
+        scene = dict(scene, script=scene["commands"] + scene.get("script", []), commands=[])
+        args = build_args(scene, basepath, homepath, renderer)
+    count = sum(a.startswith("+") for a in args)
+    if count > MAX_PLUS_COMMANDS:
+        raise SystemExit(f"{scene['id']}: {count} +commands, the engine keeps {MAX_PLUS_COMMANDS}; "
+                         "move extra_set or commands into the scene's script")
+    return scene, args
+
+
 def run_scene(scene: dict, bindir: Path, basepath: Path, homepath: Path,
               out_dir: Path, timeout: int, env: dict, renderer: str | None) -> dict:
     exe = bindir / BINARIES[scene["binary"]]["exe"]
-    args = build_args(scene, basepath, homepath, renderer)
+    scene, args = fit_command_line(scene, basepath, homepath, renderer)
     log_path = out_dir / f"{scene['id']}.log"
 
     result = {"id": scene["id"], "ok": False, "sanitizer_hits": [], "log": str(log_path)}
