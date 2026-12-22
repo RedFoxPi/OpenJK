@@ -123,7 +123,7 @@ extern cvar_t *r_DynamicGlow, *r_DynamicGlowPasses, *r_DynamicGlowDelta, *r_Dyna
 // above the real numbers seen in this checkout's own test maps (hoth2: 98,
 // vjun1: 45 - see rd-vulkan/README.md). 512 flares' worth
 // (FLARE_VERTEX_BUFFER_CAPACITY / 6 verts-per-quad).
-#define FLARE_VERTEX_BUFFER_CAPACITY 3072u
+#define FLARE_VERTEX_BUFFER_CAPACITY 12288u
 
 // Blend mode a UI draw needs, taken from the first stage of the image's
 // matching .shader script (see tr_shader.cpp). Vulkan bakes blend factors
@@ -294,7 +294,9 @@ static inline void VK_PolyPushIdentity( vkPolyPushConstants_t &pc, const float *
 //                tcGen environment/lightmap, specular - see world.vert)
 //   ambientPacked/directedPacked  a model's light-grid ambient/directed
 //                light (unorm8; ambient alpha = "lit" flag and directed
-//                scale A/64, directed alpha = lit alpha), or for an unlit pass directedPacked is the
+//                scale A/64, directed alpha = lit alpha,
+//                or on a specular stage the light direction's length times
+//                16), or for an unlit pass directedPacked is the
 //                stage colour.
 struct vkWorldPushConstants_t
 {
@@ -625,6 +627,24 @@ void VK_ShutdownWorld( void );
 // own comment (tr_world.cpp) for the full picture; RE_RenderScene is the
 // only caller.
 void VK_DrawWorldFlares( const float *mvp, const refdef_t *fd );
+// Before a frame's render pass: takes in which flares the slot's last frame
+// saw, and makes its queries ready again.
+void VK_BeginFlareFrame( VkCommandBuffer cmd );
+void VK_ShutdownFlareQueries( void );
+
+// Vanilla's CollapseMultitexture merges a shader's first two stages when the
+// second multiplies onto the first and their colour sources agree, and keeps
+// the first one's: true if b must then be drawn without its colour.
+struct vkShaderStage_t;
+// The picture of an animMap to show, as vanilla's R_BindAnimatedImage: by the
+// time, or given by the entity (RF_SETANIMINDEX: a door's lock light, a switch).
+// VK_EntityAnimIndex: that picture, or -1.
+int VK_AnimMapFrame( const vkShaderStage_t *stage, int numFrames, float freq, float time, int entityIndex );
+inline int VK_EntityAnimIndex( const refEntity_t &ent )
+{
+	return ( ent.renderfx & RF_SETANIMINDEX ) ? ( ent.skinNum > 0 ? ent.skinNum : 0 ) : -1;
+}
+bool VK_StagesShareColor( const vkShaderStage_t &a, const vkShaderStage_t &b );
 // Small helpers implemented in tr_world.cpp but reused by tr_model.cpp
 // (Ghoul2 models are just more indexed triangle batches drawn through the
 // same pipeline/descriptor-set shape as world surfaces - see tr_model.cpp's
@@ -649,9 +669,10 @@ void VK_MultiplyMatrix( const float *a, const float *b, float *out );
 bool VK_HasWorldFog( void );
 // Fills camPos.xyz (entity-local) and the global fog for one RT_MODEL draw.
 // Fills the packed light-grid lighting for one RT_MODEL draw (tr_world.cpp).
-// outLocalLightDir: the entity-space light direction (vanilla's ent->lightDir),
+// Returns the length vanilla's entity-space light direction would have (1, or
+// the entity's scale). outLocalLightDir: the entity-space light direction (vanilla's ent->lightDir),
 // for stencil shadows.
-void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push,
+float VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push,
 	float *outLocalLightDir = nullptr );
 void VK_GetLightStyle( int style, byte color[4] );
 void VK_SetLightStyle( int style, int color );
@@ -936,6 +957,9 @@ struct vkSurfaceSprite_t
 	// rd-vanilla's SURFSPRITE_FACING_*.
 	int facing = 0;
 };
+// A stage's depth test (`depthFunc`).
+enum { STAGEDEPTH_LEQUAL, STAGEDEPTH_EQUAL, STAGEDEPTH_DISABLE };
+
 struct vkShaderStage_t
 {
 	vkStageMap_t mapType = STAGEMAP_IMAGE;
@@ -950,6 +974,7 @@ struct vkShaderStage_t
 	VkBlendFactor dstBlend = VK_BLEND_FACTOR_ZERO;
 	int alphaFunc = 0;		// same modes as VK_GetShaderAlphaFunc
 	bool depthWrite = false;	// explicit `depthWrite` keyword
+	int depthFunc = STAGEDEPTH_LEQUAL;	// `depthFunc equal` / `disable`
 	vkStageColorGen_t rgbGen = STAGECOLOR_IDENTITY;
 	float rgbConst[3] = { 1.0f, 1.0f, 1.0f };
 	vkStageWave_t rgbWave;
@@ -1049,7 +1074,7 @@ void VK_DynamicGlowEnd( const VkRect2D &view, const VkViewport &viewport );
 bool VK_CopyLastFrameToImage( image_t *dst );
 qboolean RE_InitDissolve( qboolean bForceCircularExtroWipe );
 qboolean RE_ProcessDissolve( void );
-VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool polygonOffset = false );
+VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool polygonOffset = false, int depthFunc = 0 );
 // A stage's affine tcMods composed for this frame, as s' = m[0]s + m[1]t +
 // m[2], t' = m[3]s + m[4]t + m[5] (rd-vanilla's ComputeTexCoords order).
 // entityTexCoord is the entity's shaderTexCoord (tcMod entityTranslate),
@@ -1073,7 +1098,7 @@ VkPipeline VK_FogPassPipeline( bool culled, bool polygonOffset, bool alphaTest )
 // Opaque walls with several light styles in one pass (world_styles.vert/frag).
 VkPipeline VK_GetWorldStylesPipeline( bool culled, bool polygonOffset );
 VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
-	bool polygonOffset = false, bool dlight = false, bool alphaTest = true );
+	bool polygonOffset = false, bool dlight = false, bool alphaTest = true, int depthFunc = 0 );
 // The version of one of the fixed world pipelines (vk.worldPipeline and its
 // variants) for a draw with this alphaFunc: 0 gets the one whose shader has
 // no discard (world.frag's ALPHA_TEST).

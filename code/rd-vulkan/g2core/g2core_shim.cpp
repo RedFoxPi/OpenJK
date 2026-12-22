@@ -316,6 +316,22 @@ float ProjectRadius( float r, vec3_t location )
 	return pr;
 }
 
+int G2Core_ComputeMD3Lod( float radius, const vec3_t origin, int numLods, int lodBias )
+{
+	vec3_t location;
+	VectorCopy( origin, location );
+	const float projectedRadius = ProjectRadius( radius, location );
+	// 0: it meets the near plane, e.g. a view weapon
+	float flod = 0.0f;
+	if ( projectedRadius != 0 )
+	{
+		flod = 1.0f - projectedRadius * r_lodscale->value;
+		flod *= numLods;
+	}
+	const int lod = Com_Clampi( 0, numLods - 1, Q_ftol( flod ) );
+	return Com_Clampi( 0, numLods - 1, lod + lodBias );
+}
+
 // ----------------------------------------------------------------------------
 // Entry points for rd-vulkan.
 // ----------------------------------------------------------------------------

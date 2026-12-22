@@ -44,6 +44,10 @@ void G2Core_RestoreGhoul2Instances( void );
 qboolean G2Core_IsCoreModelName( const char *name );
 // Per scene: the view the core culls entities and picks LODs against.
 void G2Core_SetView( const refdef_t &fd, float distanceCull );
+
+// Vanilla's R_ComputeLOD for an MD3 with numLods levels, whose frame's bounds
+// have this radius, against that view.
+int G2Core_ComputeMD3Lod( float radius, const vec3_t origin, int numLods, int lodBias );
 // The entity orientation the core's cull reads (tr.ori).
 void G2Core_SetEntityOrientation( const refEntity_t &ent );
 

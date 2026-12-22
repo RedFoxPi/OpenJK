@@ -612,12 +612,14 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 		// inside the player's head) would see its inside.
 		const bool culled = !VK_GetShaderTwoSided( shaderName );
 		pass.pipeline = VK_GetWorldStagePipeline( st.blend, st.srcBlend, st.dstBlend, !st.blend || st.depthWrite, culled,
-			VK_GetShaderPolygonOffset( shaderName ), false, st.alphaFunc != 0 );
+			VK_GetShaderPolygonOffset( shaderName ), false, st.alphaFunc != 0, st.depthFunc );
 		pass.culled = culled;
 		pass.polygonOffset = VK_GetShaderPolygonOffset( shaderName );
 		pass.stage = &st;
-		pass.entityLit = st.rgbLightingDiffuse;
-		pass.entityColor = st.rgbEntityColor;
+		// The first two stages' common colour counts once.
+		const bool plain = &st == &( *stages )[0] + 1 && passes.size() == 1 && VK_StagesShareColor( ( *stages )[0], st );
+		pass.entityLit = st.rgbLightingDiffuse && !plain;
+		pass.entityColor = st.rgbEntityColor && !plain;
 		pass.alphaFunc = st.alphaFunc;
 		pass.envMap = st.tcGenEnvironment;
 		pass.scaleS = st.scaleS;
@@ -632,7 +634,11 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 			// Model vertices are white, so "vertex" sources and identity
 			// agree; only const/wave need the stage constant.
 			pass.stageFlags = 1u | 2u;
-			if ( st.rgbGen == STAGECOLOR_CONST )
+			if ( plain )
+			{
+				// white
+			}
+			else if ( st.rgbGen == STAGECOLOR_CONST )
 			{
 				pass.stageColor[0] = st.rgbConst[0];
 				pass.stageColor[1] = st.rgbConst[1];
@@ -643,7 +649,11 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 				pass.rgbWave = true;
 				pass.rgbWaveParams = st.rgbWave;
 			}
-			if ( st.alphaGen == STAGECOLOR_CONST )
+			if ( plain )
+			{
+				// opaque
+			}
+			else if ( st.alphaGen == STAGECOLOR_CONST )
 			{
 				pass.stageColor[3] = st.alphaConst;
 			}
@@ -991,19 +1001,12 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 // comment) - here paired with vk.whiteImage in the lightmap slot exactly
 // like Ghoul2, for the same reason (no baked lightmap of its own).
 //
-// Deliberately simpler than Ghoul2: single LOD (MD3's ofsSurfaces already
-// points at LOD 0, the first and highest-detail one - MD3 LODs are whole
-// separate model chunks the game selects between, not something this
-// renderer implements) and single frame (frame 0's XyzNormals entry only -
-// an MD3 with real vertex animation, e.g. an old-style weapon muzzle flash
-// model, would freeze on its bind pose instead of animating, needing
-// something like VK_SkinGhoul2Model's per-frame reskin to fix - not
-// implemented since raven_cockpit.md3, the confirmed real case this was
-// built for, is a single static set piece with exactly one frame). Static,
-// device-local geometry, uploaded once - unlike Ghoul2, nothing here ever
-// changes per-instance, so every entity referencing the same cached model
-// just draws the one shared vertex/index buffer with its own entity model
-// matrix (VK_DrawGhoul2Entities), no per-slot vertexBuffer needed.
+// Frame 0 is uploaded once, and every entity that shows it draws that one
+// vertex buffer with its own matrix. A model with more frames (switches,
+// turbines, beacons) also keeps them here; an entity at another frame or
+// between two gets its vertices blended into this frame's stream
+// (VK_StaticModelVertices). The simpler versions vanilla draws at a distance
+// are models of their own, name_1.md3 and name_2.md3 (`lods`).
 struct VulkanStaticModel
 {
 	std::vector<GhoulSurfaceDraw> surfaces;
@@ -1016,6 +1019,12 @@ struct VulkanStaticModel
 	std::vector<md3Tag_t> tags;
 	int numTags = 0;
 	int numFrames = 0;
+	// Only with more than one frame: frame 0's vertices, and every frame's
+	// positions and normals, baseVerts.size() per frame.
+	std::vector<WorldVertex> baseVerts;
+	std::vector<md3XyzNormal_t> frameVerts;
+	// Levels of detail 1 and up, into s_staticModels.
+	std::vector<int> lods;
 	VkBuffer vertexBuffer = VK_NULL_HANDLE;
 	VkDeviceMemory vertexBufferMemory = VK_NULL_HANDLE;
 	VkBuffer indexBuffer = VK_NULL_HANDLE;
@@ -1026,8 +1035,8 @@ struct VulkanStaticModel
 	// (this file) for the real caller this exists for.
 	float mins[3] = { 0.0f, 0.0f, 0.0f };
 	float maxs[3] = { 0.0f, 0.0f, 0.0f };
-	// The box of the vertices drawn, for culling: the file's bounds need not
-	// hold them all.
+	// The box of the vertices drawn, in any frame, for culling: the file's
+	// bounds need not hold them all.
 	vec3_t drawMins, drawMaxs;
 };
 // Index 0 reserved/invalid, same convention as s_ghoul2Models.
@@ -1063,6 +1072,7 @@ int VK_LoadMD3Model( const char *fileName )
 
 	std::vector<WorldVertex> cpuVerts;
 	std::vector<uint32_t> cpuIndexes;
+	std::vector<std::vector<md3XyzNormal_t>> frameVerts( hdr->numFrames > 1 ? hdr->numFrames : 0 );
 	std::vector<GhoulSurfaceDraw> drawSurfaces;
 	// The shader of drawSurfaces.back(), for merging (see below).
 	char lastShader[MAX_QPATH] = "";
@@ -1099,10 +1109,13 @@ int VK_LoadMD3Model( const char *fileName )
 			if ( img || !stagePasses.empty() )
 			{
 				const md3St_t *st = (const md3St_t *)( (const byte *)surf + surf->ofsSt );
-				// Frame 0 only - see this cache's own comment. XyzNormals is
-				// laid out [numFrames][numVerts]; frame 0 is just its first
-				// numVerts entries, no extra offset needed.
+				// XyzNormals is laid out [numFrames][numVerts].
 				const md3XyzNormal_t *xyz = (const md3XyzNormal_t *)( (const byte *)surf + surf->ofsXyzNormals );
+
+				for ( size_t f = 0; f < frameVerts.size(); f++ )
+				{
+					frameVerts[f].insert( frameVerts[f].end(), xyz + f * surf->numVerts, xyz + ( f + 1 ) * surf->numVerts );
+				}
 
 				uint32_t vertBase = (uint32_t)cpuVerts.size();
 				for ( int v = 0; v < surf->numVerts; v++ )
@@ -1230,6 +1243,20 @@ int VK_LoadMD3Model( const char *fileName )
 	{
 		AddPointToBounds( v.pos, model.drawMins, model.drawMaxs );
 	}
+	if ( drawable && !frameVerts.empty() )
+	{
+		model.baseVerts = cpuVerts;
+		model.frameVerts.reserve( cpuVerts.size() * frameVerts.size() );
+		for ( const std::vector<md3XyzNormal_t> &verts : frameVerts )
+		{
+			for ( const md3XyzNormal_t &v : verts )
+			{
+				const vec3_t pos = { v.xyz[0] * (float)MD3_XYZ_SCALE, v.xyz[1] * (float)MD3_XYZ_SCALE, v.xyz[2] * (float)MD3_XYZ_SCALE };
+				AddPointToBounds( pos, model.drawMins, model.drawMaxs );
+				model.frameVerts.push_back( v );
+			}
+		}
+	}
 	model.tags = std::move( tags );
 	model.numTags = numTags;
 	model.numFrames = numFrames;
@@ -1252,7 +1279,59 @@ int VK_LoadMD3Model( const char *fileName )
 	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: loaded static model %s: %d surfaces, %d verts, %d indexes\n",
 		fileName, (int)s_staticModels[index].surfaces.size(), (int)cpuVerts.size(), (int)cpuIndexes.size() );
 
+	// Vanilla looks for the levels of detail of any "name.md3".
+	const char *extension = strrchr( fileName, '.' );
+	for ( int lod = 1; lod < MD3_MAX_LODS && extension && strstr( fileName, ".md3" ); lod++ )
+	{
+		char lodName[MAX_QPATH];
+		Com_sprintf( lodName, sizeof( lodName ), "%.*s_%d.md3", (int)( extension - fileName ), fileName, lod );
+		const int lodIndex = ri.FS_ReadFile( lodName, nullptr ) > 0 ? VK_LoadMD3Model( lodName ) : 0;
+		if ( lodIndex <= 0 )
+		{
+			break;
+		}
+		s_staticModels[index].lods.push_back( lodIndex );
+	}
+
 	return index;
+}
+
+// The frames an entity shows, as vanilla's R_AddMD3Surfaces corrects them.
+static void VK_StaticModelFrames( const VulkanStaticModel &model, const refEntity_t &ent, int &frame, int &oldframe )
+{
+	const int numFrames = std::max( model.numFrames, 1 );
+	frame = ent.frame;
+	oldframe = ent.oldframe;
+	if ( ent.renderfx & RF_CAP_FRAMES )
+	{
+		frame = std::min( frame, numFrames - 1 );
+		oldframe = std::min( oldframe, numFrames - 1 );
+	}
+	else if ( ent.renderfx & RF_WRAP_FRAMES )
+	{
+		frame %= numFrames;
+		oldframe %= numFrames;
+	}
+	if ( frame < 0 || frame >= numFrames || oldframe < 0 || oldframe >= numFrames )
+	{
+		frame = oldframe = 0;
+	}
+}
+
+// The model to draw for an entity: itself, or a simpler one at a distance
+// (vanilla's R_ComputeLOD).
+static const VulkanStaticModel &VK_StaticModelLod( const VulkanStaticModel &model, const refEntity_t &ent )
+{
+	int frame, oldframe;
+	VK_StaticModelFrames( model, ent, frame, oldframe );
+	if ( model.lods.empty() || (size_t)frame >= model.frameBounds.size() )
+	{
+		return model;
+	}
+	const std::array<float, 6> &bounds = model.frameBounds[frame];
+	const float radius = RadiusFromBounds( &bounds[0], &bounds[3] );
+	const int lod = G2Core_ComputeMD3Lod( radius, ent.origin, (int)model.lods.size() + 1, r_lodbias->integer );
+	return lod > 0 ? s_staticModels[model.lods[lod - 1]] : model;
 }
 
 // Real R_ModelBounds (rd-vanilla's tr_model.cpp) dispatches on the model's
@@ -1932,7 +2011,7 @@ static bool VK_DrawPolyStages( VkCommandBuffer cmd, const image_t *img, uint32_t
 		push.tex0[0] = m[0]; push.tex0[1] = m[1]; push.tex0[2] = m[2]; push.tex0[3] = (float)flags;
 		push.tex1[0] = m[3]; push.tex1[1] = m[4]; push.tex1[2] = m[5]; push.tex1[3] = 0.0f;
 
-		VkPipeline pipeline = VK_GetPolyStagePipeline( st.blend, st.srcBlend, st.dstBlend, polygonOffset );
+		VkPipeline pipeline = VK_GetPolyStagePipeline( st.blend, st.srcBlend, st.dstBlend, polygonOffset, st.depthFunc );
 		if ( pipeline != vk.lastBoundPipeline )
 		{
 			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
@@ -3472,6 +3551,8 @@ struct ModelLight
 {
 	uint32_t ambient, directed;
 	uint32_t tintAmbient, tintDirected;
+	int animIndex;			// VK_EntityAnimIndex
+	uint32_t specularScale;	// for directedPacked's alpha, see world.vert
 	// The entity's shaderRGBA (rgbGen/alphaGen entity) and shaderTexCoord
 	// (tcMod entityTranslate).
 	byte rgba[4];
@@ -3578,9 +3659,11 @@ static void VK_DisintegrateVertices( const refEntity_t &ent, int time, WorldVert
 // are scaled before world.vert adds and clamps them - the same result except
 // where the lighting saturates - and the entity alpha rides in directed's
 // alpha byte, which world.vert uses as the lit alpha.
-static ModelLight VK_MakeModelLight( const vkWorldPushConstants_t &push, const refEntity_t &ent, const refdef_t *fd )
+static ModelLight VK_MakeModelLight( const vkWorldPushConstants_t &push, const refEntity_t &ent, const refdef_t *fd, float lightDirLength )
 {
 	ModelLight light;
+	light.animIndex = VK_EntityAnimIndex( ent );
+	light.specularScale = (uint32_t)Com_Clamp( 0.0f, 255.0f, lightDirLength * 16.0f + 0.5f ) << 24;
 	light.ambient = push.ambientPacked;
 	light.directed = push.directedPacked;
 	auto tint = [&ent]( uint32_t packed, bool isAmbient ) -> uint32_t {
@@ -3803,6 +3886,10 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 			p.directedPacked = packed;
 			p.lightDirPacked = ( push.lightDirPacked & 0x00ffffffu ) | ( ( stageFlags | extraFlags ) << 24 );
 		}
+		if ( extraFlags & 16u )
+		{
+			p.directedPacked = ( p.directedPacked & 0x00ffffffu ) | light.specularScale;
+		}
 		if ( pass.fogFade >= 0 && !light.alphaFade && !light.disintegrate )
 		{
 			VK_FadeByFog( p, pass.fogFade );
@@ -3832,13 +3919,7 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 		const VkDescriptorSet *set = &pass.descriptorSet;
 		if ( !pass.animFrames.empty() )
 		{
-			const int numFrames = (int)pass.animFrames.size();
-			int frame = (int)floorf( timeSeconds * pass.animFreq ) % numFrames;
-			if ( frame < 0 )
-			{
-				frame += numFrames;
-			}
-			set = &pass.animFrames[frame];
+			set = &pass.animFrames[VK_AnimMapFrame( pass.stage, (int)pass.animFrames.size(), pass.animFreq, timeSeconds, light.animIndex )];
 		}
 		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout, 0, 1, set, 0, nullptr );
 		vkCmdDrawIndexed( cmd, indexCount, 1, firstIndex, 0, 0 );
@@ -4021,6 +4102,48 @@ static byte *VK_AllocGoreStream( VkDeviceSize bytes, VkBuffer *buffer, VkDeviceS
 	return block.mapped + *offset;
 }
 
+// The vertices of an entity's MD3: the uploaded ones for frame 0, else the
+// two frames blended as in vanilla's LerpMeshVertexes, in this frame's stream.
+static void VK_StaticModelVertices( const VulkanStaticModel &model, const refEntity_t &ent, VkBuffer *buffer, VkDeviceSize *offset )
+{
+	int frame, oldframe;
+	VK_StaticModelFrames( model, ent, frame, oldframe );
+	const float backlerp = frame == oldframe ? 0.0f : ent.backlerp;
+	const size_t numVerts = model.baseVerts.size();
+	if ( !numVerts || ( frame == 0 && backlerp == 0.0f ) )
+	{
+		*buffer = model.vertexBuffer;
+		*offset = 0;
+		return;
+	}
+	const md3XyzNormal_t *newVerts = &model.frameVerts[frame * numVerts];
+	const md3XyzNormal_t *oldVerts = &model.frameVerts[oldframe * numVerts];
+	const float newScale = (float)( MD3_XYZ_SCALE * ( 1.0 - backlerp ) );
+	const float oldScale = (float)( MD3_XYZ_SCALE * backlerp );
+	WorldVertex *out = (WorldVertex *)VK_AllocGoreStream( numVerts * sizeof( WorldVertex ), buffer, offset );
+	for ( size_t i = 0; i < numVerts; i++ )
+	{
+		WorldVertex v = model.baseVerts[i];
+		VK_DecodeLatLong( ( newVerts[i].normal >> 8 ) & 0xff, newVerts[i].normal & 0xff, v.normal );
+		for ( int k = 0; k < 3; k++ )
+		{
+			v.pos[k] = newVerts[i].xyz[k] * newScale;
+		}
+		if ( backlerp != 0.0f )
+		{
+			vec3_t oldNormal;
+			VK_DecodeLatLong( ( oldVerts[i].normal >> 8 ) & 0xff, oldVerts[i].normal & 0xff, oldNormal );
+			for ( int k = 0; k < 3; k++ )
+			{
+				v.pos[k] += oldVerts[i].xyz[k] * oldScale;
+				v.normal[k] = oldNormal[k] * backlerp + v.normal[k] * ( 1.0f - backlerp );
+			}
+			VectorNormalize( v.normal );
+		}
+		out[i] = v;
+	}
+}
+
 static void VK_ShutdownGoreStream( void )
 {
 	for ( std::vector<GoreStreamBlock> &blocks : s_goreBlocks )
@@ -4116,6 +4239,7 @@ struct SolidModelEntity
 	ModelLight light;
 	float shaderSeconds;
 	VkBuffer vertexBuffer, indexBuffer;
+	VkDeviceSize vertexOffset;
 };
 struct SolidModelDraw
 {
@@ -4153,7 +4277,8 @@ static void VK_DrawSolidModels( VkCommandBuffer cmd )
 		return a.pipelineRank != b.pipelineRank ? a.pipelineRank < b.pipelineRank : a.setRank < b.setRank;
 	} );
 	uint32_t entity = UINT32_MAX;
-	VkBuffer vertexBuffer = VK_NULL_HANDLE;
+	VkBuffer vertexBuffer = VK_NULL_HANDLE, indexBuffer = VK_NULL_HANDLE;
+	VkDeviceSize vertexOffset = 0;
 	VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
 	s_countStaticModel = true;
 	for ( const SolidModelDraw &draw : s_solidModelDraws )
@@ -4164,11 +4289,12 @@ static void VK_DrawSolidModels( VkCommandBuffer cmd )
 			entity = draw.entity;
 			s_modelPushStale = true;	// another entity's are pushed
 		}
-		if ( ent.vertexBuffer != vertexBuffer )
+		if ( ent.vertexBuffer != vertexBuffer || ent.vertexOffset != vertexOffset || ent.indexBuffer != indexBuffer )
 		{
 			vertexBuffer = ent.vertexBuffer;
-			const VkDeviceSize offset = 0;
-			vkCmdBindVertexBuffers( cmd, 0, 1, &ent.vertexBuffer, &offset );
+			vertexOffset = ent.vertexOffset;
+			indexBuffer = ent.indexBuffer;
+			vkCmdBindVertexBuffers( cmd, 0, 1, &ent.vertexBuffer, &ent.vertexOffset );
 			vkCmdBindIndexBuffer( cmd, ent.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
 			VK_CountModelState( 2 );
 		}
@@ -4212,7 +4338,7 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	{
 		return false;
 	}
-	VulkanStaticModel &model = s_staticModels[modelIndex];
+	const VulkanStaticModel &model = VK_StaticModelLod( s_staticModels[modelIndex], ent );
 	if ( model.surfaces.empty() )
 	{
 		return false;
@@ -4265,24 +4391,29 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	float fogRadius = 0.0f;
 	if ( !model.frameSpheres.empty() )
 	{
-		const int frame = ( ent.frame >= 0 && (size_t)ent.frame < model.frameSpheres.size() ) ? ent.frame : 0;
+		int frame, oldframe;
+		VK_StaticModelFrames( model, ent, frame, oldframe );
+		frame = (size_t)frame < model.frameSpheres.size() ? frame : 0;
 		const std::array<float, 4> &sphere = model.frameSpheres[frame];
 		VectorAdd( fogCenter, sphere.data(), fogCenter );
 		fogRadius = sphere[3];
 	}
 	VK_SetEntityFogPush( fd, ent, fogCenter, fogRadius, staticPush );
-	VK_SetEntityLightingPush( fd, ent, staticPush );
-	const ModelLight staticLight = VK_MakeModelLight( staticPush, ent, fd );
+	const float lightDirLength = VK_SetEntityLightingPush( fd, ent, staticPush );
+	const ModelLight staticLight = VK_MakeModelLight( staticPush, ent, fd, lightDirLength );
 	// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's
 	// own comment (tr_local.h). tcMod scale isn't wired up for
 	// static (.md3) models, same scope as tcMod scroll.
 	staticPush.uvScale[0] = 1.0f;
 	staticPush.uvScale[1] = 1.0f;
+	VkBuffer vertexBuffer;
+	VkDeviceSize vertexOffset;
+	VK_StaticModelVertices( model, ent, &vertexBuffer, &vertexOffset );
 	if ( part == MODEL_SOLID && !( ent.renderfx & ( RF_DEPTHHACK | RF_NODEPTH ) ) )
 	{
 		// Drawn by VK_DrawSolidModels.
 		const uint32_t entity = (uint32_t)s_solidModelEntities.size();
-		s_solidModelEntities.push_back( { staticPush, staticLight, shaderSeconds, model.vertexBuffer, model.indexBuffer } );
+		s_solidModelEntities.push_back( { staticPush, staticLight, shaderSeconds, vertexBuffer, model.indexBuffer, vertexOffset } );
 		vk.statsModelEntities++;
 		if ( staticCustom )
 		{
@@ -4315,8 +4446,7 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	vk.statsModelEntities++;
 	VK_CountModelState( 3 );
 
-	VkDeviceSize vertexOffset = 0;
-	vkCmdBindVertexBuffers( cmd, 0, 1, &model.vertexBuffer, &vertexOffset );
+	vkCmdBindVertexBuffers( cmd, 0, 1, &vertexBuffer, &vertexOffset );
 	vkCmdBindIndexBuffer( cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
 	std::vector<ModelStagePass> overridden;
 	if ( staticCustom && stageImageOverride )
@@ -5497,8 +5627,8 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			memcpy( entityPush.mvp, entityMvp, sizeof( entityMvp ) );
 			entityPush.camPos[3] = 0.0f; // texture matrix m1 (see world.vert)
 			VK_SetEntityFogPush( fd, ent, ent.origin, ent.radius, entityPush );
-			VK_SetEntityLightingPush( fd, ent, entityPush );
-			const ModelLight entityLight = VK_MakeModelLight( entityPush, ent, fd );
+			const float lightDirLength = VK_SetEntityLightingPush( fd, ent, entityPush );
+			const ModelLight entityLight = VK_MakeModelLight( entityPush, ent, fd, lightDirLength );
 			// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's
 			// own comment (tr_local.h). tcMod scale isn't wired up for
 			// Ghoul2 models, same scope as tcMod scroll.

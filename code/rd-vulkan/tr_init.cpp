@@ -1448,7 +1448,7 @@ VkPipeline VK_WorldPipelineFor( VkPipeline pipeline, int alphaFunc )
 static std::unordered_map<uint32_t, VkPipeline> s_worldStagePipelines;
 
 static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
-	bool polygonOffset, bool dlight, bool stencilMark, bool alphaTest, bool styles = false );
+	bool polygonOffset, bool dlight, bool stencilMark, bool alphaTest, bool styles = false, int depthFunc = STAGEDEPTH_LEQUAL );
 
 // The cloak's distortion marker surfaces (customShader 2, vanilla's
 // tr.distortionShader with stencil): no colour, depth tested but not
@@ -1468,21 +1468,21 @@ VkPipeline VK_GetStencilMarkPipeline( void )
 }
 
 VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
-	bool polygonOffset, bool dlight, bool alphaTest )
+	bool polygonOffset, bool dlight, bool alphaTest, int depthFunc )
 {
 	if ( !blend )
 	{
 		src = VK_BLEND_FACTOR_ONE;
 		dst = VK_BLEND_FACTOR_ZERO;
 	}
-	const uint32_t key = ( blend ? 1u : 0u ) | ( depthWrite ? 2u : 0u ) | ( culled ? 4u : 0u ) | ( polygonOffset ? 8u : 0u ) | ( dlight ? 16u : 0u ) | ( alphaTest ? 32u : 0u ) |
+	const uint32_t key = ( blend ? 1u : 0u ) | ( depthWrite ? 2u : 0u ) | ( culled ? 4u : 0u ) | ( polygonOffset ? 8u : 0u ) | ( dlight ? 16u : 0u ) | ( alphaTest ? 32u : 0u ) | ( (uint32_t)depthFunc << 24 ) |
 		( (uint32_t)src << 8 ) | ( (uint32_t)dst << 16 );
 	auto it = s_worldStagePipelines.find( key );
 	if ( it != s_worldStagePipelines.end() )
 	{
 		return it->second;
 	}
-	VkPipeline pipeline = VK_BuildWorldStagePipeline( blend, src, dst, depthWrite, culled, polygonOffset, dlight, false, alphaTest );
+	VkPipeline pipeline = VK_BuildWorldStagePipeline( blend, src, dst, depthWrite, culled, polygonOffset, dlight, false, alphaTest, false, depthFunc );
 	s_worldStagePipelines[key] = pipeline;
 	return pipeline;
 }
@@ -1503,7 +1503,7 @@ VkPipeline VK_GetWorldStylesPipeline( bool culled, bool polygonOffset )
 }
 
 static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
-	bool polygonOffset, bool dlight, bool stencilMark, bool alphaTest, bool styles )
+	bool polygonOffset, bool dlight, bool stencilMark, bool alphaTest, bool styles, int depthFunc )
 {
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
@@ -1540,10 +1540,15 @@ static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkB
 		{ 6, 2, VK_FORMAT_R32G32_SFLOAT, offsetof( WorldVertex, lightmapUV ) },
 		{ 7, 3, VK_FORMAT_R32G32_SFLOAT, offsetof( WorldVertex, lightmapUV ) },
 	};
+	if ( styles )
+	{
+		// world_styles.vert has no colour or normal.
+		std::copy( attrs + 5, attrs + 8, attrs + 3 );
+	}
 	VkPipelineVertexInputStateCreateInfo vertexInput = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
 	vertexInput.vertexBindingDescriptionCount = styles ? MAXLIGHTMAPS : 1;
 	vertexInput.pVertexBindingDescriptions = binding;
-	vertexInput.vertexAttributeDescriptionCount = styles ? 8 : 5;
+	vertexInput.vertexAttributeDescriptionCount = styles ? 6 : 5;
 	vertexInput.pVertexAttributeDescriptions = attrs;
 
 	VkPipelineInputAssemblyStateCreateInfo inputAssembly = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
@@ -1576,7 +1581,9 @@ static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkB
 	// LEQUAL like rd-vanilla: a shader's later stages redraw the same
 	// triangles and must pass against the depth the first stage wrote. The
 	// dlight pass is GLS_DEPTHFUNC_EQUAL, so alpha-tested holes stay unlit.
-	depthStencil.depthCompareOp = dlight ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL;
+	// So are the later stages of a grate (`depthFunc equal`).
+	depthStencil.depthCompareOp = dlight || depthFunc == STAGEDEPTH_EQUAL ? VK_COMPARE_OP_EQUAL :
+		depthFunc == STAGEDEPTH_DISABLE ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_LESS_OR_EQUAL;
 	if ( stencilMark )
 	{
 		depthStencil.stencilTestEnable = VK_TRUE;
@@ -1937,14 +1944,14 @@ VkPipeline VK_GetShadowFinishPipeline( void )
 // entity surfaces drawn stage by stage (VK_DrawPolyRange, tr_model.cpp).
 // polygonOffset: the shader's keyword (marks), as VK_GetWorldStagePipeline's -
 // without it a mark z-fights with the surface it lies on.
-VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool polygonOffset )
+VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool polygonOffset, int depthFunc )
 {
 	if ( !blend )
 	{
 		src = VK_BLEND_FACTOR_ONE;
 		dst = VK_BLEND_FACTOR_ZERO;
 	}
-	const uint32_t key = ( blend ? 1u : 0u ) | ( polygonOffset ? 2u : 0u ) | ( (uint32_t)src << 8 ) | ( (uint32_t)dst << 16 );
+	const uint32_t key = ( blend ? 1u : 0u ) | ( polygonOffset ? 2u : 0u ) | ( (uint32_t)depthFunc << 24 ) | ( (uint32_t)src << 8 ) | ( (uint32_t)dst << 16 );
 	auto it = s_polyStagePipelines.find( key );
 	if ( it != s_polyStagePipelines.end() )
 	{
@@ -1963,9 +1970,10 @@ VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor
 	VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	ds.depthTestEnable = VK_TRUE;
 	ds.depthWriteEnable = VK_FALSE;
-	ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
-	VkPipeline pipeline = polygonOffset
-		? VK_BuildPolyPipeline( blendAttachment, &ds, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, true )
+	ds.depthCompareOp = depthFunc == STAGEDEPTH_EQUAL ? VK_COMPARE_OP_EQUAL :
+		depthFunc == STAGEDEPTH_DISABLE ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_LESS_OR_EQUAL;
+	VkPipeline pipeline = polygonOffset || depthFunc != STAGEDEPTH_LEQUAL
+		? VK_BuildPolyPipeline( blendAttachment, &ds, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, polygonOffset )
 		: VK_BuildPolyPipeline( blendAttachment );
 	s_polyStagePipelines[key] = pipeline;
 	return pipeline;
@@ -2261,6 +2269,7 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	VK_DestroyStreamBuffers( vk.weatherStream );
 	VK_DestroyStreamBuffers( vk.spriteStream );
 	VK_DestroyStreamBuffers( vk.flareStream );
+	VK_ShutdownFlareQueries();
 
 	if ( vk.depthImageView ) vkDestroyImageView( vk.device, vk.depthImageView, nullptr );
 	if ( vk.depthImage ) vkDestroyImage( vk.device, vk.depthImage, nullptr );

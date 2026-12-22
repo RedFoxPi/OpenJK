@@ -572,27 +572,40 @@ static int s_globalFogIndex = -1;
 // VK_DrawWorldFlares for how it's drawn every frame. image is never null in
 // a stored entry - VK_FindImage failing is a reason not to store one, not
 // something the draw loop needs to re-check.
-// Always drawn additive (VK_DrawWorldFlares) - see the parsing site's own
-// comment (RE_LoadWorldMap) for why no per-shader blend mode is stored here.
 struct WorldFlare
 {
 	float origin[3];
 	float normal[3];
 	image_t *image;
 	float radius;
-	// This flare's own real shader name (surf.shaderNum's shaders[].shader,
-	// not necessarily the same as image's own name - see
-	// RE_LoadWorldMap's own comment on why a flare's image often resolves
-	// through a different name entirely) - looked up once here, at load
-	// time, so VK_DrawWorldFlares doesn't need to re-derive it every frame.
-	// Used to resolve a real rgbGen const/wave override on top of the
-	// default view-angle-fade colour below - see VK_DrawWorldFlares's own
-	// comment for why most, but not all, real flare shaders need one.
-	std::string shaderName;
+	const vkShaderStage_t *stage;	// blend, colour and depth test; null: no script
 	int fogIndex;	// dsurface_t.fogNum
 	bool fogFades;	// additive: fades out with the fog (adjustColorsForFog)
 };
 static std::vector<WorldFlare> s_worldFlares;
+
+// Vanilla draws a flare whole or not at all (RB_TestZFlare): it reads back
+// the depth at the light's place in the picture, and the light may be up to 24
+// units behind it. Here that is an occlusion query over one pixel, whose
+// answer is there when the frame slot comes round again, two frames later.
+// Each scene of a frame (sky portal, main view) has its own answers.
+static const int FLARE_SCENES = 4;
+static const uint32_t FLARE_QUERIES = 1024;	// per frame
+struct FlareSeen
+{
+	uint64_t serial = 0;	// vk.frameSerial of the frame asked
+	bool visible = false;
+};
+struct FlareQueryFrame
+{
+	VkQueryPool pool = VK_NULL_HANDLE;
+	uint64_t serial = 0;
+	std::vector<std::pair<int, uint32_t>> asked;	// scene, flare
+};
+static std::vector<FlareSeen> s_flareSeen[FLARE_SCENES];
+static FlareQueryFrame s_flareQueries[VK_FRAMES_IN_FLIGHT];
+static int s_flareScene = 0;
+static uint32_t s_flareCursor = 0;	// into the frame's flare vertices
 
 // "Ranged fog" - a sniper-scope-style widening of the global fog's near/far
 // transition distance, ported from rd-vanilla's real RE_SetRangedFog
@@ -689,6 +702,14 @@ void VK_ShutdownWorld( void )
 	s_numSkies = 0;
 	s_skyIsClearColor.clear();
 	s_worldFlares.clear();
+	for ( std::vector<FlareSeen> &seen : s_flareSeen )
+	{
+		seen.clear();
+	}
+	for ( FlareQueryFrame &frame : s_flareQueries )
+	{
+		frame.asked.clear();
+	}
 	s_brushModels.clear();
 	s_dlightSurfaces.clear();
 	s_dlightSurfacesByModel.clear();
@@ -2156,6 +2177,29 @@ static bool VK_CollapsesWithLightmap( const std::vector<WorldStagePass> &passes 
 	return a.rgbGen != STAGECOLOR_WAVE && a.alphaGen != STAGECOLOR_WAVE;
 }
 
+int VK_AnimMapFrame( const vkShaderStage_t *stage, int numFrames, float freq, float time, int entityIndex )
+{
+	const int frame = entityIndex >= 0 ? entityIndex : std::max( 0, (int)floorf( time * freq ) );
+	return stage && stage->oneShotAnim ? std::min( frame, numFrames - 1 ) : frame % numFrames;
+}
+
+bool VK_StagesShareColor( const vkShaderStage_t &a, const vkShaderStage_t &b )
+{
+	if ( !b.blend || !VK_IsFilterBlend( b ) || ( a.blend && !VK_IsFilterBlend( a ) ) || a.alphaFunc != b.alphaFunc ||
+		a.depthFunc != b.depthFunc || a.rgbGen != b.rgbGen || a.alphaGen != b.alphaGen ||
+		a.rgbLightingDiffuse != b.rgbLightingDiffuse || a.rgbEntityColor != b.rgbEntityColor ||
+		a.ss.type != SURFSPRITE_TYPE_NONE || b.ss.type != SURFSPRITE_TYPE_NONE || a.unsupported || b.unsupported )
+	{
+		return false;
+	}
+	const auto sameWave = []( const vkStageWave_t &x, const vkStageWave_t &y )
+	{
+		return x.func == y.func && x.base == y.base && x.amp == y.amp && x.phase == y.phase && x.freq == y.freq;
+	};
+	return ( a.rgbGen != STAGECOLOR_WAVE || sameWave( a.rgbWave, b.rgbWave ) ) &&
+		( a.alphaGen != STAGECOLOR_WAVE || sameWave( a.alphaWave, b.alphaWave ) );
+}
+
 // Whether a surface with several light styles can be drawn in one pass,
 // texture * sum of its lightmaps (world_styles.frag), in place of a stage per
 // style (VK_AddLightStylePasses): a plain lightmap, then a texture multiplied
@@ -3117,7 +3161,7 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		// with `depthWrite` - rd-vanilla's GLS_DEPTHMASK_TRUE rule.
 		b.pipeline = VK_GetWorldStagePipeline( pass.blend, pass.stage->srcBlend, pass.stage->dstBlend,
 			!pass.blend || pass.stage->depthWrite, !twoSided,
-			polygonOffset, false, st.alphaFunc != 0 );
+			polygonOffset, false, st.alphaFunc != 0, collapsed ? (int)STAGEDEPTH_LEQUAL : st.depthFunc );
 		if ( collapsed && summed )
 		{
 			b.pipeline = VK_GetWorldStylesPipeline( !twoSided, polygonOffset );
@@ -3135,7 +3179,29 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		// vertex colour *including its alpha* unless an alphaGen says
 		// otherwise; every other rgbGen gives alpha 1 by default.
 		b.stageFlags = 0;
-		if ( !pass.exactVertex )
+		if ( k == 1 && !collapse && passes[0].index == 0 && pass.index == 1 && !passes[0].exactVertex && !pass.exactVertex &&
+			VK_StagesShareColor( *passes[0].stage, st ) )
+		{
+			b.stageFlags = 3u;	// white: the first stage had the colour
+		}
+		else if ( !pass.exactVertex && st.rgbLightingDiffuse )
+		{
+			// Vanilla has entity light for entities only: tr.worldEntity's is
+			// never set, so RB_CalcDiffuseColor gives 0, for the alpha too
+			// unless there is an alphaGen. Props baked into the map show it:
+			// lamps black but for their glow, no glass, no grass_b.
+			b.stageFlags = 3u;
+			b.stageColor[0] = b.stageColor[1] = b.stageColor[2] = 0.0f;
+			if ( !st.alphaGenExplicit || st.alphaGen == STAGECOLOR_IDENTITY )
+			{
+				b.stageColor[3] = 0.0f;
+			}
+			else if ( st.alphaGen == STAGECOLOR_CONST )
+			{
+				b.stageColor[3] = st.alphaConst;
+			}
+		}
+		else if ( !pass.exactVertex )
 		{
 			if ( st.rgbGen != STAGECOLOR_VERTEX )
 			{
@@ -4107,30 +4173,13 @@ void RE_LoadWorldMap( const char *name )
 			if ( !surfaceModel[i] && surf.shaderNum >= 0 && surf.shaderNum < numShaders &&
 				!( shaders[surf.shaderNum].surfaceFlags & SURF_NODRAW ) )
 			{
-				image_t *flareImg = VK_FindImage( shaders[surf.shaderNum].shader );
-				if ( !flareImg )
-				{
-					// Confirmed real and non-rare, not a hypothetical: of
-					// this checkout's 3 real flare shaders, only
-					// gfx/misc/flare's own name is directly a texture file -
-					// textures/flares/flare_blue_pulse (hoth2) and
-					// flare_bluehue (vjun1) both only resolve through their
-					// first stage's own `map` (flares.shader), and are the
-					// majority of real flare surfaces on both maps (55/98 on
-					// hoth2, 29/45 on vjun1 - see rd-vulkan/README.md).
-					// Unlike RE_LoadWorldMap's opaque-world-surface fallback
-					// just below (gated to BLEND_OPAQUE specifically, see
-					// its own comment for why), this one is unconditional:
-					// a flare quad always draws through this renderer's own
-					// dedicated alpha/additive poly pipeline, never the
-					// opaque world one, so there's no equivalent "silently
-					// wrong opaque wash" failure mode to gate against here.
-					const char *mapImage = VK_GetShaderMapImage( shaders[surf.shaderNum].shader );
-					if ( mapImage )
-					{
-						flareImg = VK_FindImage( mapImage );
-					}
-				}
+				// The image of the shader's stage. Its name can be another
+				// image's: flare_white maps standard_flare, a soft glow,
+				// but there is a flare_white.jpg too, a flat disc.
+				const std::vector<vkShaderStage_t> *flareStages = VK_GetShaderStages( shaders[surf.shaderNum].shader );
+				const vkShaderStage_t *flareStage = flareStages && !flareStages->empty() && !( *flareStages )[0].unsupported &&
+					!( *flareStages )[0].images.empty() ? &( *flareStages )[0] : nullptr;
+				image_t *flareImg = VK_FindImage( flareStage ? flareStage->images[0].c_str() : shaders[surf.shaderNum].shader );
 				if ( flareImg )
 				{
 					WorldFlare flare;
@@ -4142,35 +4191,10 @@ void RE_LoadWorldMap( const char *name )
 					flare.normal[2] = surf.lightmapVecs[2][2];
 					flare.image = flareImg;
 					flare.fogIndex = surf.fogNum >= 0 && surf.fogNum < (int)s_worldFogs.size() ? surf.fogNum : -1;
-					const std::vector<vkShaderStage_t> *flareStages = VK_GetShaderStages( shaders[surf.shaderNum].shader );
-					flare.fogFades = flareStages && !flareStages->empty() && ( *flareStages )[0].blend &&
-						( *flareStages )[0].srcBlend == VK_BLEND_FACTOR_ONE && ( *flareStages )[0].dstBlend == VK_BLEND_FACTOR_ONE;
-					// Always additive, regardless of what VK_GetShaderBlendMode
-					// would classify this shader's own blendFunc as - not just
-					// a default for the "no blendFunc keyword" case (unlike
-					// ordinary world geometry's BLEND_OPAQUE default). Checked
-					// against real data first: hoth2's flare_blue_pulse (55 of
-					// its 98 real flare surfaces) declares `blendFunc GL_ONE
-					// GL_ONE_MINUS_SRC_COLOR` - a softer "screen"-style
-					// additive our binary blend-mode classifier can't
-					// represent, so BlendFactorsToMode's fallback maps it to
-					// BLEND_ALPHA instead. Tried that classified value first
-					// and it was actively wrong, not just imprecise: standard
-					// src-alpha blending an opaque-alpha glow texture whose
-					// RGB has been faded near-black by this flare's own view-
-					// angle fade (d, below) paints a solid black square over
-					// the sky rather than a dim glow - confirmed directly in
-					// a real hoth2 capture (rows of solid black boxes along
-					// the horizon where the beacon flares are). Additive can't
-					// produce that failure mode at any fade value (it only
-					// ever brightens, never overwrites), and every one of
-					// this checkout's 3 real flare shaders (flares.shader/
-					// gfx.shader) is visually a glow effect - so additive is
-					// the strictly-safer approximation for all of them, not
-					// just the one (gfx/misc/flare) whose own blendFunc
-					// already says so.
+					flare.stage = flareStage;
+					flare.fogFades = flareStage && flareStage->blend &&
+						flareStage->srcBlend == VK_BLEND_FACTOR_ONE && flareStage->dstBlend == VK_BLEND_FACTOR_ONE;
 					flare.radius = VK_GetShaderPortalRange( shaders[surf.shaderNum].shader );
-					flare.shaderName = shaders[surf.shaderNum].shader;
 					s_worldFlares.push_back( flare );
 				}
 			}
@@ -5170,210 +5194,206 @@ bool VK_BoxOutsideView( const float *mvp, const float mins[3], const float maxs[
 	return VK_AABBOutsideFrustum( mins, maxs, planes );
 }
 
-// Draws every static MST_FLARE surface loaded by RE_LoadWorldMap - camera-
-// facing quads, one draw call per contiguous same-image run
-// (s_worldFlares isn't sorted for this, but real maps only ever use 1-2
-// distinct flare shaders - see rd-vulkan/README.md - so this rarely batches
-// worse than a full sort would buy). Ported from rd-vanilla's real
-// RB_SurfaceFlare (tr_surface.cpp): same "push 3 units off the surface along
-// its normal", same view-angle intensity fade
-// (`d = -DotProduct(dir, normal)`), same distance-scaled radius clamped to a
-// 5-unit floor. What's NOT ported is RB_TestZFlare, real rd-vanilla's own
-// single-point glReadPixels-against-the-depth-buffer pre-test - deliberately
-// so, not just skipped: vk.polyPipeline/polyPipelineAdditive (reused here
-// wholesale, like tr_weather.cpp's particles) already render with depth-test
-// on and depth-write off, so a flare occluded by a wall already fails the
-// real per-pixel depth test the GPU performs anyway - a strictly
-// finer-grained equivalent (whole-quad partial occlusion falls out for
-// free) of what RB_TestZFlare's single sample point approximates, without
-// needing a CPU-side readback at all. Not independently confirmed by eye
-// against a real occluded flare in this checkout's own captures (none of
-// the 4 test maps' fixed spawn cameras happens to frame a flare from behind
-// an intervening wall) - the depth-test mechanism itself is standard Vulkan
-// pipeline state already exercised correctly by every other draw call in
-// this renderer, not new or flare-specific.
-//
-// The view-angle fade `d` is only the DEFAULT colour, not the final one for
-// every real flare shader - a real, previously-mis-assumed gap this
-// renderer's own earlier comments got wrong (see WorldFlare's own history):
-// `RB_SurfaceFlare` writes `d` into the tessellation buffer's per-vertex
-// colour input, but that's only what real rd-vanilla's `rgbGen vertex`
-// actually reads back out - `rgbGen const`/`rgbGen wave` (real
-// `RB_IterateStagesGeneric`/`RB_CalcWaveColor`, tr_shade.cpp/
-// tr_shade_calc.cpp) *replace* the colour outright, discarding `d`
-// entirely, regardless of what RB_SurfaceFlare wrote. Confirmed which of
-// this checkout's 3 real flare shaders needs which: `gfx/misc/flare`
-// declares `rgbGen vertex` (the `d`-fade default below is exactly correct
-// for it), but `textures/flares/flare_blue_pulse` (55 of hoth2's 98 real
-// flare surfaces) declares `rgbGen wave sin 0.5 1 0.2 0.5` and
-// `textures/flares/flare_bluehue` (29 of vjun1's 45) declares `rgbGen
-// const ( 0.784314 0.843137 0.917647 )` - both majority cases on their
-// respective maps, both silently rendering the wrong (fade-based, not
-// pulsing/tinted) colour before this fix.
-void VK_DrawWorldFlares( const float *mvp, const refdef_t *fd )
+void VK_BeginFlareFrame( VkCommandBuffer cmd )
 {
-	if ( s_worldFlares.empty() || !vk.frameActive )
+	FlareQueryFrame &frame = s_flareQueries[vk.currentFrame];
+	s_flareScene = 0;
+	s_flareCursor = 0;
+	if ( s_worldFlares.empty() )
 	{
 		return;
 	}
-
-	VkCommandBuffer cmd = vk.activeCommandBuffer;
-
-	static const float cornerUv[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
-	static const int winding[6] = { 0, 1, 2, 0, 2, 3 };
-
-	uint32_t cursor = 0;
-	image_t *lastImage = nullptr;
-	uint32_t drawStart = 0;
-	// For rgbGen wave's own time-varying formula below - same seconds-since-
-	// map-start convention RE_RenderScene's own tcMod scroll offset already
-	// uses.
-	float timeSeconds = (float)fd->time / 1000.0f;
-
-	auto flushDraw = [&]( uint32_t drawEnd )
+	if ( !frame.pool )
 	{
-		if ( drawEnd <= drawStart || !lastImage )
+		VkQueryPoolCreateInfo info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+		info.queryType = VK_QUERY_TYPE_OCCLUSION;
+		info.queryCount = FLARE_QUERIES;
+		VK_Check( vkCreateQueryPool( vk.device, &info, nullptr, &frame.pool ), "vkCreateQueryPool (flares)" );
+	}
+	else if ( !frame.asked.empty() )
+	{
+		// Value and availability; the frame's fence has been waited for.
+		std::vector<std::array<uint32_t, 2>> results( frame.asked.size() );
+		vkGetQueryPoolResults( vk.device, frame.pool, 0, (uint32_t)results.size(), results.size() * sizeof( results[0] ), results.data(),
+			sizeof( results[0] ), VK_QUERY_RESULT_WITH_AVAILABILITY_BIT );
+		for ( size_t i = 0; i < results.size(); i++ )
 		{
-			return;
+			if ( results[i][1] )
+			{
+				s_flareSeen[frame.asked[i].first][frame.asked[i].second] = { frame.serial, results[i][0] != 0 };
+			}
 		}
-		// Always additive - see WorldFlare's own comment for why every
-		// flare uses this one pipeline regardless of its real shader's
-		// blendFunc.
-		if ( vk.polyPipelineAdditive != vk.lastBoundPipeline )
+	}
+	frame.asked.clear();
+	frame.serial = vk.frameSerial;
+	vkCmdResetQueryPool( cmd, frame.pool, 0, FLARE_QUERIES );
+}
+
+void VK_ShutdownFlareQueries( void )
+{
+	for ( FlareQueryFrame &frame : s_flareQueries )
+	{
+		if ( frame.pool )
 		{
-			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineAdditive );
-			vk.lastBoundPipeline = vk.polyPipelineAdditive;
+			vkDestroyQueryPool( vk.device, frame.pool, nullptr );
 		}
+		frame = FlareQueryFrame();
+	}
+}
+
+// Draws the map's flares (MST_FLARE, glows on light sources), camera-facing
+// quads: rd-vanilla's RB_SurfaceFlare with the shader's stage. The quad is 3
+// units off the surface and shrinks with the distance below 512 units.
+void VK_DrawWorldFlares( const float *mvp, const refdef_t *fd )
+{
+	static cvar_t *r_flares = ri.Cvar_Get( "r_flares", "1", CVAR_ARCHIVE_ND );
+	if ( s_worldFlares.empty() || !vk.frameActive || !r_flares->integer || vk.glowPass )
+	{
+		return;
+	}
+	VkCommandBuffer cmd = vk.activeCommandBuffer;
+	const int scene = s_flareScene++;
+	FlareQueryFrame &queries = s_flareQueries[vk.currentFrame];
+	// (Not in a frame that began before the map was there: its queries weren't reset.)
+	const bool test = r_flares->integer == 1 && scene < FLARE_SCENES && queries.pool && queries.serial == vk.frameSerial;
+	if ( test && s_flareSeen[scene].size() != s_worldFlares.size() )
+	{
+		s_flareSeen[scene].assign( s_worldFlares.size(), FlareSeen() );
+	}
+	const float timeSeconds = (float)fd->time / 1000.0f;
+
+	// Six vertices of a camera-facing quad.
+	auto addQuad = [&]( const float origin[3], float halfWidth, float halfHeight, const float color[4] )
+	{
+		static const float corner[6][2] = { { 1, 1 }, { -1, 1 }, { 1, -1 }, { 1, -1 }, { -1, 1 }, { -1, -1 } };	// left, up
+		PolyVertex *out = (PolyVertex *)vk.flareVertexBufferMapped + s_flareCursor;
+		for ( const float *c : corner )
 		{
-			vkPolyPushConstants_t polyPush;
-			VK_PolyPushIdentity( polyPush, mvp );
-			vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( polyPush ), &polyPush );
+			PolyVertex v = {};
+			for ( int k = 0; k < 3; k++ )
+			{
+				v.pos[k] = origin[k] + fd->viewaxis[1][k] * c[0] * halfWidth + fd->viewaxis[2][k] * c[1] * halfHeight;
+			}
+			v.uv[0] = c[0] > 0.0f ? 0.0f : 1.0f;
+			v.uv[1] = c[1] > 0.0f ? 0.0f : 1.0f;
+			memcpy( v.color, color, sizeof( v.color ) );
+			*out++ = v;
 		}
-		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineLayout,
-			0, 1, &lastImage->descriptorSet, 0, nullptr );
-		VkDeviceSize offset = (VkDeviceSize)drawStart * sizeof( PolyVertex );
-		vkCmdBindVertexBuffers( cmd, 0, 1, &vk.flareVertexBuffer, &offset );
-		vkCmdDraw( cmd, drawEnd - drawStart, 1, 0, 0 );
+		s_flareCursor += 6;
 	};
 
-	for ( const WorldFlare &flare : s_worldFlares )
+	// The flares to draw (first vertex, flare), and the tests for the next
+	// frames, a pixel each.
+	static std::vector<std::pair<uint32_t, const WorldFlare *>> draws;
+	static std::vector<std::pair<uint32_t, uint32_t>> tests;
+	draws.clear();
+	tests.clear();
+	for ( uint32_t n = 0; n < (uint32_t)s_worldFlares.size() && s_flareCursor + 12 <= FLARE_VERTEX_BUFFER_CAPACITY; n++ )
 	{
-		if ( cursor + 6 > FLARE_VERTEX_BUFFER_CAPACITY )
+		const WorldFlare &flare = s_worldFlares[n];
+		vec3_t delta;
+		VectorSubtract( flare.origin, fd->vieworg, delta );
+		const float depth = DotProduct( delta, fd->viewaxis[0] );
+		const float w = tanf( DEG2RAD( fd->fov_x * 0.5f ) ), h = tanf( DEG2RAD( fd->fov_y * 0.5f ) );
+		if ( depth <= 4.0f || fabsf( DotProduct( delta, fd->viewaxis[1] ) ) >= depth * w || fabsf( DotProduct( delta, fd->viewaxis[2] ) ) >= depth * h )
 		{
-			break;
+			continue;	// off the screen
+		}
+		// Nothing can be 24 units nearer than a light that near.
+		if ( test && depth > 29.0f )
+		{
+			const float nearer = ( depth - 24.0f ) / depth;
+			vec3_t at;
+			VectorMA( fd->vieworg, nearer, delta, at );
+			static const float black[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			if ( queries.asked.size() + tests.size() < FLARE_QUERIES )
+			{
+				tests.push_back( { s_flareCursor, n } );
+				addQuad( at, w * ( depth - 24.0f ) / fd->width, h * ( depth - 24.0f ) / fd->height, black );
+			}
+			const FlareSeen &seen = s_flareSeen[scene][n];
+			if ( !seen.visible || seen.serial + VK_FRAMES_IN_FLIGHT + 1 < vk.frameSerial )
+			{
+				continue;
+			}
 		}
 
-		float origin[3] = {
-			flare.origin[0] + flare.normal[0] * 3.0f,
-			flare.origin[1] + flare.normal[1] * 3.0f,
-			flare.origin[2] + flare.normal[2] * 3.0f,
-		};
-		float dir[3] = { origin[0] - fd->vieworg[0], origin[1] - fd->vieworg[1], origin[2] - fd->vieworg[2] };
-		float dist = sqrtf( dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2] );
-		if ( dist > 0.0f )
+		vec3_t origin, dir;
+		VectorMA( flare.origin, 3.0f, flare.normal, origin );
+		VectorSubtract( origin, fd->vieworg, dir );
+		const float dist = VectorNormalize( dir );
+		// rgbGen vertex: fades as the light's surface turns away.
+		float color[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		const vkStageColorGen_t rgbGen = flare.stage ? flare.stage->rgbGen : STAGECOLOR_VERTEX;
+		if ( rgbGen == STAGECOLOR_VERTEX )
 		{
-			dir[0] /= dist; dir[1] /= dist; dir[2] /= dist;
+			color[0] = color[1] = color[2] = fabsf( DotProduct( dir, flare.normal ) );
 		}
-
-		float d = -( dir[0] * flare.normal[0] + dir[1] * flare.normal[1] + dir[2] * flare.normal[2] );
-		if ( d < 0.0f )
+		else if ( rgbGen == STAGECOLOR_CONST )
 		{
-			d = -d;
+			VectorCopy( flare.stage->rgbConst, color );
 		}
-
-		// Real rgbGen const/wave override, when this flare's own shader
-		// declares one - see this function's own comment above for why
-		// most, but not all, real flare shaders need this. Falls back to
-		// the view-angle fade (d,d,d) computed above, correct for
-		// `gfx/misc/flare`'s own `rgbGen vertex` and for any flare shader
-		// with no rgbGen keyword at all.
-		float colorR = d, colorG = d, colorB = d;
-		float rgbConst[3];
-		float waveBase, waveAmp, wavePhase, waveFreq;
-		if ( VK_GetShaderRgbGenConst( flare.shaderName.c_str(), rgbConst ) )
+		else if ( rgbGen == STAGECOLOR_WAVE )
 		{
-			colorR = rgbConst[0];
-			colorG = rgbConst[1];
-			colorB = rgbConst[2];
-		}
-		else if ( VK_GetShaderRgbWave( flare.shaderName.c_str(), &waveBase, &waveAmp, &wavePhase, &waveFreq ) )
-		{
-			// Real EvalWaveFormClamped/WAVEVALUE (tr_shade_calc.cpp):
-			// base + amp*sin(2*pi*(phase + time*freq)), clamped to [0,1] -
-			// not rederived, ported directly.
-			float glow = waveBase + waveAmp * sinf( 2.0f * (float)M_PI * ( wavePhase + waveFreq * timeSeconds ) );
-			if ( glow < 0.0f ) glow = 0.0f;
-			if ( glow > 1.0f ) glow = 1.0f;
-			colorR = colorG = colorB = glow;
+			color[0] = color[1] = color[2] = Com_Clamp( 0.0f, 1.0f, VK_EvalStageWave( flare.stage->rgbWave, timeSeconds ) );
 		}
 		// rd-vanilla's adjustColorsForFog for an additive stage (poly.vert's
 		// flag 8). The quad faces the camera, so all of it is at one depth.
 		if ( flare.fogFades && ( s_laGoggles || flare.fogIndex >= 0 ) )
 		{
 			const float opaque = s_laGoggles ? s_laGogglesFog.opaqueDist : s_worldFogs[flare.fogIndex].opaqueDist;
-			const float depth = DotProduct( origin, fd->viewaxis[0] ) - DotProduct( fd->vieworg, fd->viewaxis[0] );
-			if ( opaque > 0.0f && depth > 0.0f )
+			const float fogDepth = DotProduct( origin, fd->viewaxis[0] ) - DotProduct( fd->vieworg, fd->viewaxis[0] );
+			if ( opaque > 0.0f && fogDepth > 0.0f )
 			{
-				const float keep = 1.0f - sqrtf( std::min( depth / opaque, 1.0f ) );
-				colorR *= keep;
-				colorG *= keep;
-				colorB *= keep;
+				VectorScale( color, 1.0f - sqrtf( std::min( fogDepth / opaque, 1.0f ) ), color );
 			}
 		}
-
-		float radius = flare.radius;
-		if ( dist < 512.0f )
-		{
-			radius = radius * dist / 512.0f;
-		}
-		if ( radius < 5.0f )
-		{
-			radius = 5.0f;
-		}
-
-		if ( flare.image != lastImage )
-		{
-			flushDraw( cursor );
-			drawStart = cursor;
-			lastImage = flare.image;
-		}
-
-		float left[3] = { fd->viewaxis[1][0] * radius, fd->viewaxis[1][1] * radius, fd->viewaxis[1][2] * radius };
-		float up[3] = { fd->viewaxis[2][0] * radius, fd->viewaxis[2][1] * radius, fd->viewaxis[2][2] * radius };
-		float leftPlusUp[3] = { left[0] - up[0], left[1] - up[1], left[2] - up[2] };
-		float leftMinusUp[3] = { left[0] + up[0], left[1] + up[1], left[2] + up[2] };
-
-		float corners[4][3];
-		for ( int i = 0; i < 3; i++ )
-		{
-			corners[0][i] = origin[i] - leftMinusUp[i];
-			corners[1][i] = origin[i] - leftPlusUp[i];
-			corners[2][i] = origin[i] + leftMinusUp[i];
-			corners[3][i] = origin[i] + leftPlusUp[i];
-		}
-
-		PolyVertex *out = (PolyVertex *)vk.flareVertexBufferMapped + cursor;
-		for ( int i = 0; i < 6; i++ )
-		{
-			int c = winding[i];
-			out[i].pos[0] = corners[c][0];
-			out[i].pos[1] = corners[c][1];
-			out[i].pos[2] = corners[c][2];
-			out[i].uv[0] = cornerUv[c][0];
-			out[i].uv[1] = cornerUv[c][1];
-			// colorR/G/B already resolved above (real rgbGen const/wave
-			// override, or the view-angle fade default) - alphaGen still
-			// isn't applied (see s_worldFlares' own comment), alpha stays
-			// 1.0 so the texture's own alpha (a flare glow's real falloff
-			// shape) survives the poly.frag modulate untouched.
-			out[i].color[0] = colorR;
-			out[i].color[1] = colorG;
-			out[i].color[2] = colorB;
-			out[i].color[3] = 1.0f;
-		}
-		cursor += 6;
+		const float radius = std::max( 5.0f, dist < 512.0f ? flare.radius * dist / 512.0f : flare.radius );
+		draws.push_back( { s_flareCursor, &flare } );
+		addQuad( origin, radius, radius, color );
 	}
-	flushDraw( cursor );
+	if ( draws.empty() && tests.empty() )
+	{
+		return;
+	}
+
+	vkPolyPushConstants_t polyPush;
+	VK_PolyPushIdentity( polyPush, mvp );
+	vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( polyPush ), &polyPush );
+	const VkDeviceSize offset = 0;
+	vkCmdBindVertexBuffers( cmd, 0, 1, &vk.flareVertexBuffer, &offset );
+	auto bindPipeline = [&]( VkPipeline pipeline )
+	{
+		if ( pipeline != vk.lastBoundPipeline )
+		{
+			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
+			vk.lastBoundPipeline = pipeline;
+		}
+	};
+	if ( !tests.empty() )
+	{
+		// Leaves the picture as it is.
+		bindPipeline( VK_GetPolyStagePipeline( true, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE ) );
+		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineLayout,
+			0, 1, &s_worldFlares[0].image->descriptorSet, 0, nullptr );
+		for ( const std::pair<uint32_t, uint32_t> &t : tests )
+		{
+			const uint32_t query = (uint32_t)queries.asked.size();
+			vkCmdBeginQuery( cmd, queries.pool, query, 0 );
+			vkCmdDraw( cmd, 6, 1, t.first, 0 );
+			vkCmdEndQuery( cmd, queries.pool, query );
+			queries.asked.push_back( { scene, t.second } );
+		}
+	}
+	for ( const std::pair<uint32_t, const WorldFlare *> &draw : draws )
+	{
+		const WorldFlare &flare = *draw.second;
+		bindPipeline( flare.stage
+			? VK_GetPolyStagePipeline( flare.stage->blend, flare.stage->srcBlend, flare.stage->dstBlend, false, flare.stage->depthFunc )
+			: vk.polyPipelineAdditive );
+		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineLayout, 0, 1, &flare.image->descriptorSet, 0, nullptr );
+		vkCmdDraw( cmd, 6, 1, draw.first, 0 );
+	}
 }
 
 // Back to the full-screen viewport/scissor after a scene: 2D drawing
@@ -5711,7 +5731,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	// being drawn: the world's, or an inline model's (drawBrushEntities).
 	const float *lodCam = fd->vieworg;
 	const float *lodForward = fd->viewaxis[0];
-	auto drawBatch = [&]( const WorldSurfaceBatch &batch, const vkWorldPushConstants_t &base, float batchTime )
+	auto drawBatch = [&]( const WorldSurfaceBatch &batch, const vkWorldPushConstants_t &base, float batchTime, int animIndex )
 	{
 		if ( batch.forceSight && !( fd->rdflags & RDF_ForceSightOn ) )
 		{
@@ -5925,18 +5945,10 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			memcpy( next.turb, colors, sizeof( next.turb ) );
 			next.ambientPacked = colors[2];
 		}
-		// animMap: frame = floor(time * freq) mod frame count, like
-		// rd-vanilla's R_BindAnimatedImage.
 		VkDescriptorSet set = batch.descriptorSet;
 		if ( !batch.animFrames.empty() )
 		{
-			const int numFrames = (int)batch.animFrames.size();
-			int frame = (int)floorf( batchTime * batch.animFreq ) % numFrames;
-			if ( frame < 0 )
-			{
-				frame += numFrames;
-			}
-			set = batch.animFrames[frame];
+			set = batch.animFrames[VK_AnimMapFrame( batch.stage, (int)batch.animFrames.size(), batch.animFreq, batchTime, animIndex )];
 		}
 		// A deformed surface draws its per-frame copy: same indices, which
 		// point into the world buffer, shifted by vertexOffset onto the
@@ -6079,7 +6091,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 				const WorldSurfaceBatch &batch = s_worldSurfaces[index];
 				if ( ( batch.blendMode != BLEND_OPAQUE ) == blended )
 				{
-					drawBatch( batch, base, entTime );
+					drawBatch( batch, base, entTime, VK_EntityAnimIndex( *ent ) );
 				}
 			}
 			lodCam = fd->vieworg;
@@ -6511,7 +6523,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		{
 			drawSkyOverWorld();
 		}
-		drawBatch( batch, viewPush, timeSeconds );
+		drawBatch( batch, viewPush, timeSeconds, -1 );
 	}
 
 	if ( !solidDone )
@@ -6681,9 +6693,11 @@ bool VK_GetPolyFog( const refdef_t *fd, const float mins[3], const float maxs[3]
 // picks (vanilla's), drawn as a world surface in that fog would be.
 //
 // world.vert measures fog distance from the untransformed vertex position,
-// which for a model is entity-local. So the camera goes in entity-local
-// space (exact inverse for orthogonal axes, scaled or not); the fog
-// distance itself is clip w, which the entity's scale doesn't change.
+// which for a model is entity-local. The fog distance itself is clip w. The
+// camera, for environment maps and specular light, is vanilla's viewOrigin
+// (R_RotateForEntity): on a scaled model that isn't the true place in the
+// model's space (it is divided by the scale once, not twice), and the
+// highlights show it (t1_fatal's generators, 2.75 times their size).
 void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, const float fogCenter[3], float fogRadius,
 	vkWorldPushConstants_t &push )
 {
@@ -6692,10 +6706,15 @@ void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, const floa
 		fd->vieworg[1] - ent.origin[1],
 		fd->vieworg[2] - ent.origin[2],
 	};
+	float axisScale = 1.0f;
+	if ( ent.nonNormalizedAxes )
+	{
+		const float length = VectorLength( ent.axis[0] );
+		axisScale = length > 0.0f ? 1.0f / length : 0.0f;
+	}
 	for ( int i = 0; i < 3; i++ )
 	{
-		float len2 = DotProduct( ent.axis[i], ent.axis[i] );
-		push.camPos[i] = ( len2 > 0.0f ) ? DotProduct( delta, ent.axis[i] ) / len2 : 0.0f;
+		push.camPos[i] = DotProduct( delta, ent.axis[i] ) * axisScale;
 	}
 
 	push.fogColor[0] = push.fogColor[1] = push.fogColor[2] = push.fogColor[3] = 0.0f;
@@ -6868,7 +6887,7 @@ static uint32_t VK_PackSnorm4x8( float x, float y, float z )
 // comment, tr_local.h), which evaluates RB_CalcDiffuseColor per vertex.
 // tr.identityLight is 1 here (overbright bits are always 0, see
 // VK_ColorShiftLightingBytes).
-void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push, float *outLocalLightDir )
+float VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push, float *outLocalLightDir )
 {
 	const float *lightOrigin = ( ent.renderfx & RF_LIGHTING_ORIGIN ) ? ent.lightingOrigin : ent.origin;
 	float ambient[3], directed[3], dir[3];
@@ -6925,7 +6944,14 @@ void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWor
 		DotProduct( dir, ent.axis[1] ),
 		DotProduct( dir, ent.axis[2] ),
 	};
-	VectorNormalize( localDir );
+	// Vanilla leaves the direction as long as the entity's scale makes it, so
+	// a model twice its size gets twice the directed light, and highlights 16
+	// times as strong.
+	const float length = VectorNormalize( localDir );
+	if ( fabsf( length - 1.0f ) > 0.001f )
+	{
+		VectorScale( directed, length, directed );
+	}
 
 	// rd-vanilla clamps only the ambient light; the directed light (which
 	// dlights can push far past 255) is clamped per vertex after the
@@ -6948,6 +6974,7 @@ void VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWor
 	{
 		VectorCopy( localDir, outLocalLightDir );
 	}
+	return length;
 }
 
 void VK_GetWorldFogColor( float outColor[3] )

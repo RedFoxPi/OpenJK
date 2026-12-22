@@ -119,9 +119,11 @@ void main() {
             // rd-vanilla's RB_CalcSpecularAlpha: reflect the light
             // direction about the normal, alpha = (R . V)^4 clamped, 0 when
             // facing away. Models use the entity light direction; world
-            // geometry the fixed light origin (-960, 1980, 96).
+            // geometry the fixed light origin (-960, 1980, 96). On a scaled
+            // model vanilla's direction isn't of length 1; the length is in
+            // directedPacked's alpha, times 16.
             vec3 L = ( ( stageFlags & 32u ) != 0u )
-                ? unpackSnorm4x8( pc.lightDirPacked ).xyz
+                ? unpackSnorm4x8( pc.lightDirPacked ).xyz * ( unpackUnorm4x8( pc.directedPacked ).a * ( 255.0 / 16.0 ) )
                 : normalize( vec3( -960.0, 1980.0, 96.0 ) - inPos );
             vec3 R = inNormal * ( 2.0 * dot( inNormal, L ) ) - L;
             float l = dot( R, normalize( pc.camPos.xyz - inPos ) );
@@ -150,7 +152,8 @@ void main() {
         // Alpha: 1, or the entity's own alpha for rgbGen
         // lightingDiffuseEntity (VK_TintEntityLight, tr_model.cpp), carried
         // in directedPacked's otherwise unused alpha byte.
-        fragColor = vec4( lit, unpackUnorm4x8( pc.directedPacked ).a );
+        // A specular stage has its alpha already.
+        fragColor = vec4( lit, ( stageFlags & 16u ) != 0u ? fragColor.a : unpackUnorm4x8( pc.directedPacked ).a );
     }
     else if ( ( pc.ambientPacked & 0xffffffu ) != 0u )
     {

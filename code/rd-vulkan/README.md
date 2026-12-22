@@ -2938,6 +2938,10 @@ code review, not by assuming a diff percentage alone means success.
 
 ## Static flares (MST_FLARE)
 
+*Superseded where it says how flares are blended, tested and where their image
+comes from: they use their shader's stage and are visible as a whole or not at
+all, like vanilla's. See "Every map compared with vanilla".*
+
 Closes the last explicitly-flagged "skipped entirely" gap in
 `RE_LoadWorldMap`'s surface loop: BSP `MST_FLARE` surfaces (light-source
 glow sprites - landing-beacon lights, console/warning lights - not a
@@ -4253,9 +4257,9 @@ screenshot diff.
 
 ## `rgbGen lightingDiffuse` investigated and declined (real usage exists, but not a safe or well-scoped fix)
 
-**Superseded for models**: the light grid now exists and lights model
-surfaces - see "Models are lit from the BSP light grid" below. The
-plain-world-surface case discussed here is still not applied.
+**Superseded**: the light grid now exists and lights model surfaces - see
+"Models are lit from the BSP light grid" below. World surfaces are black as
+traced here, confirmed by screenshots - see "Every map compared with vanilla".
 
 Same evidence bar as `rgbGen exactVertex` and `tcMod rotate` above: real
 per-map usage exists, but implementing it correctly is either architecturally
@@ -7634,205 +7638,21 @@ frame counter, present mode").
   `RT_PORTALSURFACE`, correctly nothing - matching rd-vanilla's own real
   behavior for it).
 
-## What's not implemented yet (safe no-ops, won't crash, won't draw)
+## What's not implemented yet
 
-**Current open points** (as of the draw-batching work; the entries after
-this list are a historical log, partly superseded - multi-stage shaders,
-cinematics, deforms, inline models, held weapons and fog curves have all
-been done since, see their sections above):
+- **Brightness (`r_gamma`).** The menu's slider does nothing here. Vanilla
+  brightens through the display's gamma ramp, and `r_overBrightBits` would act
+  there too; every comparison in this file used vanilla without it.
+- **Texture filter settings.** Always trilinear with the most anisotropy the
+  device has, up to 16 (vanilla's defaults); `r_textureMode` and the menu's
+  anisotropy setting (`r_ext_texture_filter_anisotropic`) are ignored.
+- **Vanilla's debugging cvars** (`r_showtris`, `r_lightmap`, `r_speeds` and the
+  like). `r_frameStats` gives this renderer's own times.
+- **`tcGen vector`, the "effect" surface sprites and growing or fading gore:**
+  nothing in the shipped single-player game uses them.
+- Other GPUs than the Intel HD 620 and lavapipe are hardly tested.
 
-1. (Fixed: skies use the shader's `skyParms` farbox now - see "Sky boxes
-   from `skyParms`".)
-2. **Possible brightness gap on real displays.** rd-vanilla's
-   `r_overBrightBits` brightens through the display's gamma ramp. Every
-   comparison here used headless vanilla, where that never applies, so on a
-   real monitor vanilla may look brighter. Needs investigating first.
-   Related and confirmed: rd-vulkan ignores `r_gamma`, which the menu's
-   brightness slider sets - see "Checks on real hardware".
-3. (Fixed: dynamic lights light the world and characters - see "Dynamic
-   lights". Fog volumes fog them as in vanilla, and lights on inline
-   models are checked.)
-4. (Fixed: t3_rift's crystals - see "Single-stage shaders on models".)
-5. (Fixed: log noise. The warnings are now the same as vanilla's on every
-   reference scene - see "Log output: the same warnings as vanilla".)
-6. (Done: static MD3 surfaces with one shader draw as one draw call - see
-   "Static MD3 draws merged". Instancing would gain little now. Done
-   before: PVS culling, see "Sky portals and PVS"; the frame no longer goes
-   to host memory every frame - see "Screenshot readback on demand".)
-7. (Checked, not a bug: surface-sprite grass. Eight views of t2_rancor's
-   canyon grass from the same position - four directions, and from 60 and
-   200 units higher for distance fading - show the same bushes and blades
-   at the same places in both renderers. The average colour of the
-   grass-covered lower half matches vanilla's within 1 of 255 in every
-   view. The earlier "denser, greener" shot compared two different player
-   positions.)
-
-8. (Resolved: renderer stubs that change the game. The ones found are
-   fixed (see "Explosion edge: renderer stubs that changed the game",
-   "Ghoul2 collision", "`G2API_SetNewOrigin`, model flags and
-   `RE_GetModelBounds`", "`G2API_RemoveGhoul2Model`" and
-   "Dismemberment"), and no Ghoul2 function is empty any more: they are all
-   vanilla's (see "The vanilla Ghoul2 core"). academy1's NPCs, the last
-   known case, now stand where vanilla's do. The game draws the same 1,433
-   random numbers from the same callers in both renderers up to the
-   reference screenshot (see "Game divergence: what's left").)
-
-9. (Fixed: the first-person weapon - see "First-person weapon: tag-only
-   MD3s, `R_LerpTag` and depth ranges".)
-10. (Fixed: skin gore is drawn - see "Skin gore". Growing and fading gore
-    aren't, and SP never uses them: `CG_AddGhoul2Mark` sets
-    `growDuration -1`, and its fade-out is commented out ("causes sorting
-    issues"). Expiry (`mDeleteTime`) is vanilla's.)
-11. (Fixed: t2_rancor's tunnel walls - see "Mipmaps and vanilla's patch
-    subdivision". Patch draw-time LOD, `r_lodCurveError`, is ported too -
-    see "Patch LOD".)
-12. (Fixed: the dismemberment with gore marks on ends as in vanilla - see
-    "`R_MarkFragments`: the stub that split the fight".)
-
-13. (Fixed: Ghoul2 models draw at the LOD the core picks - see "Ghoul2
-    LODs".)
-14. (Fixed: hoth2's lighter snow band - see "Shader precedence: the last
-    file wins".)
-15. (Fixed: geometry behind a fog volume's surface is fogged through it -
-    see "Fog volume surfaces".)
-16. (Fixed: marks, effects and flares are fogged - see "Fog on marks and
-    effects".)
-17. (Fixed: the sky is drawn only where the map's sky surfaces open it up -
-    see "Sky only through sky surfaces".)
-18. **yavin1 is GPU-bound at 1920x1080 and about 11% behind vanilla**
-    (Intel HD 620, see "GPU time per frame"). A known part of it, about
-    0.5 ms, is the copy of every frame kept for screenshots and the screen
-    dissolve.
-
-Not planned: the "effect" surface-sprite type and oriented sprites (unused
-by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does
-the same).
-
-- Ghoul2: see "The vanilla Ghoul2 core" - all of it is vanilla's code now.
-- `RE_SetRangedFog`, `R_SetTempGlobalFogColor`, and per-brush *local* fog
-  volumes (a `LUMP_FOGS` entry with a real `brushNum`, bounded to one
-  convex region, e.g. vjun1's `fog_black`) are all real now - see "World
-  weather/particle effects" and "Local fog volumes and ranged fog" below.
-  Still missing: real per-brush volume bounds testing (this renderer trusts
-  the BSP compiler's own per-surface `fogNum` assignment instead - see that
-  section's own comment for why that's sufficient here) and the exact
-  EXP2/gradient-texture falloff curve rd-vanilla's real fog uses (a linear
-  distance ramp approximates it instead, same simplification as the base
-  global-fog work).
-- (Done: all three shadow modes are drawn now. These are blob shadows
-  (`cg_shadows 1`, cgame's marks), stencil shadows (`cg_shadows 2`, see
-  "Stencil shadows") and projected shadows (`cg_shadows 3`, see
-  "Projected shadows").)
-- (Done since: PVS culling of world surfaces - see "Sky portals and PVS".)
-  BSP visibility (PVS) culling. (Back-face culling for world geometry *is*
-  implemented now - see "Back-face culling for world geometry" above; the
-  history below is kept for why the first attempt was reverted.) Formerly:
-  BSP visibility (PVS) culling and back-face culling for world geometry -
-  view-frustum culling *is* implemented (see "3D world geometry" above),
-  but every surface potentially in view is still submitted regardless of
-  whether the level's BVH/PVS data would say it's actually occluded by
-  other geometry, and both triangle winding directions still draw.
-  Back-face culling specifically was investigated, not just left alone:
-  empirically determined the real winding sign under this pipeline's
-  negative-viewport-height Y-flip (temporarily culled one direction and
-  confirmed the world - walls, floor, terrain, a vjun1 cockpit interior -
-  rendered pixel-identical to the no-culling baseline on 3 of the 4 test
-  maps, meaning that direction only ever removed genuinely-invisible real
-  backfaces), and separately confirmed the sky box's own faces (wound the
-  opposite way, facing inward toward the camera) need their own
-  unconditionally-uncontrolled raster state rather than sharing the world
-  one. Reverted anyway: hoth2 (the 4th map) showed a real, if small
-  (~1% of the frame), hole - a distant background structure's silhouette
-  changed shape, exposing different underlying geometry rather than
-  just losing an invisible backface - meaning at least one real prop's
-  triangle winding isn't consistent with the rest of that map's data
-  (plausible for complex/rotated brushwork; not investigated further).
-  Per this file's own long-standing reasoning for leaving this off in the
-  first place - "a wrong cull direction silently drops geometry rather
-  than erroring, worse than the minor overdraw cost of drawing both
-  faces" - one confirmed real counter-example on real map data is enough
-  to keep this disabled rather than ship a mostly-safe-but-not-fully-
-  verified optimization.
-- Flares (`MST_FLARE`) *are* drawn now (see "Static flares" above), but
-  without rd-vanilla's real `RB_TestZFlare` occlusion pre-test specifically
-  (a real per-pixel depth test is a side effect of the pipeline state reused
-  to draw them, not a port of that function). Blend mode is still always
-  additive regardless of a flare's own `blendFunc` (see "Static flares"
-  above for why), and `rgbGen const`/`rgbGen wave sin` are real now too
-  (see "Real rgbGen const/wave for flares" above) - other `rgbGen` types
-  and all of `alphaGen` (beyond the already-real `alphaGen portal` radius)
-  still aren't evaluated.
-  Curved surfaces (`MST_PATCH`) use rd-vanilla's subdivision now (see
-  "Mipmaps and vanilla's patch subdivision") and its draw-time row/column
-  LOD (`r_lodCurveError`, see "Patch LOD").
-- Proper sky rendering: what's implemented (see "3D world geometry" above)
-  is a flat, non-subdivided skybox using the sky shader's *name* as its
-  basename - no `.shader` `skyparms` parsing (so a level whose sky script
-  points at a different-named basename won't find its faces), no dome
-  warping/subdivision (visible seams at box edges). (`RDF_SKYBOXPORTAL` is
-  drawn now - see "Sky portals and PVS".)
-- Full `.shader` script parsing: only a defined shader's first stage's
-  `map`/`clampmap`/`blendFunc`/`alphaFunc`/`depthWrite`/`tcMod scroll`/
-  `tcMod scale`/`tcMod turb`/`rgbGen const`/`rgbGen wave sin`/`alphaGen
-  portal <range>`/`tcGen environment` (see "World-geometry tcMod scroll"/
-  "`tcMod scale` for world geometry"/"`rgbGen const` and a widened additive
-  map-image fallback"/"Static flares"/"Real rgbGen const/wave for flares"/
-  "`tcGen environment` (reflection-mapped UV generation)"/"Real `clampmap`
-  addressing"/"Real `alphaFunc` alpha-testing"/"Real `tcMod turb`"/"Real
-  `depthWrite` for world geometry" above for those), whether it declares any
-  `tcGen` at all (not which kind otherwise -
-  see the `rgbGen const` section), and (for fog shaders specifically, see
-  "3D world geometry" above) a top-level `fogparms` line, are read - later
-  stages, every other `tcMod` type (`rotate`/`stretch`/`transform`/
-  `entityTranslate`), every other `tcGen` type (`tcGen lightmap`/`tcGen
-  vector` - no real per-map match on this checkout's test maps for either,
-  see the `tcMod rotate` investigation's methodology), `rgbGen
-  identityLighting`/`vertex`/non-`sin` wave functions, `alphaGen` waves,
-  `sort` (a real per-shader draw-order override - considered, not just
-  skipped, but this renderer's existing opaque/alpha/additive rank sort
-  already accepts "no full depth sort between translucent surfaces
-  themselves" as documented, and a finer per-shader `sort` value would only
-  refine that same already-accepted simplification rather than close a
-  distinct gap, so it wasn't pursued further), and `skyparms` are still
-  ignored. `alphaGen wave` and non-`sin` `rgbGen wave` functions were
-  checked directly (first-stage-only, all 4 test maps) and have zero real
-  matches, cleanly ruling both out the same way `tcMod rotate`'s
-  investigation did. `deformVertexes` has exactly one real match on this
-  checkout's test maps - vjun1's `textures/flares/flare_bluehue`,
-  `deformVertexes autoSprite` (turn independent quads into camera-facing
-  billboards) - and needs no separate implementation: this renderer's real
-  flare draw path (`VK_DrawWorldFlares`, see "Static flares" above) already
-  constructs each flare as a per-pixel depth-tested camera-facing quad by
-  design, which is exactly what `autoSprite` asks for, confirmed by reading
-  that function's own quad-orientation math rather than assumed. `skyparms`'s
-  basename-mismatch scenario (see "Proper sky rendering" below) was also
-  checked directly against every real sky shader definition in this
-  checkout's shader library - none of the 4 test maps' own sky shaders
-  hit it, so implementing `skyparms` parsing now would fix nothing
-  observable on any scene this project currently verifies against. `rgbGen lightingDiffuse` has real
-  per-map matches but was investigated and explicitly declined, not just
-  left alone - see "`rgbGen lightingDiffuse` investigated and declined"
-  above for why (a real BSP `LUMP_LIGHTGRID` subsystem this renderer
-  doesn't have, plus a genuine risk of matching real vanilla's own
-  degenerate solid-black output for plain world-BSP surfaces without
-  screenshot confirmation that's actually correct). World geometry does now get real
-  blend-mode selection (see "World geometry blend modes" above) for a
-  shader whose own
-  name directly resolves to a texture file, and the map-image fallback (see
-  "hoth2's missing terrain" above) now also covers a `BLEND_ADDITIVE`
-  shader specifically when it has no `tcGen` (see the `rgbGen const`
-  section above for exactly why that's the safe line, not blend mode
-  alone). A `BLEND_ALPHA` shader needing the fallback is now covered
-  too, under the same `tcGen` condition - see "Alpha-tested and
-  alpha-blended surfaces that were skipped" above.
-- Cinematics (`DrawStretchRaw`/`UploadCinematic`), dissolves (done since,
-  see "Cloak refraction and the screen dissolve"), tag queries
-  (`R_LerpTag` - real vanilla's own MD3-only implementation already returns
-  identity/zero for every real Ghoul2 weapon model this game actually ships
-  with, the same as this renderer's existing stub, so there is no real gap
-  left to close there). Rotated pics (`RE_DrawRotatePic`/
-  `RE_DrawRotatePic2`) and static-`.md3` model bounds (`R_ModelBounds`)
-  *are* real now - see their own sections above.
+Where the pictures differ on purpose: see "Every map compared with vanilla".
 
 ## Ghoul2 is not reused from rd-vanilla (superseded)
 
@@ -8221,3 +8041,82 @@ messages.
 Not worth more work now: the driver maps and unmaps batch memory for every
 command buffer it resets (4 to 6% of the CPU time), which can't be avoided from
 outside.
+
+## Every map compared with vanilla
+
+All 34 single-player maps, about ten views each (400 pictures per renderer,
+640x360, after the opening cutscene, `fixedtime 16`), ranked by how much each
+differs from rdsp-vanilla. Views next to animated models are taken twice. Most
+pairs differ by a camera a few units off, by the phase of an animation or by
+where a raindrop is. What was wrong:
+
+- **Animated MD3 models stood still.** Only frame 0 was loaded. Switches,
+  turbines, beacons, the holographic map and others (21 models on 18 maps) play
+  their frames now, blended as in vanilla's `LerpMeshVertexes`
+  (`VK_StaticModelVertices`).
+- **MD3 levels of detail** (`name_1.md3`, `name_2.md3`) are loaded and picked by
+  vanilla's `R_ComputeLOD`.
+- **Scaled models were too dark and hardly shone.** Vanilla turns the light's
+  direction into the model's axes and leaves it as long as they are, so a model
+  twice its size gets twice the directed light, and its highlights, a fourth
+  power, are 16 times as strong. t1_fatal's generator (2.75 times) and
+  t1_surprise's cliffs (2 times) show it. The camera for highlights and
+  environment maps is vanilla's `viewOrigin` on such models as well
+  (`VK_SetEntityFogPush`).
+- **Vertex light counted twice** on walls with two multiplied stages, both
+  `rgbGen vertex` (t1_fatal). Vanilla merges the two and applies the colour once
+  (`CollapseMultitexture`); `VK_StagesShareColor` finds such pairs, on models
+  too.
+- **Pictures chosen by an object's state** (`RF_SETANIMINDEX`): the light on a
+  door is red when it is locked and green when it isn't, and switches, turrets
+  and force fields change likewise. The flag was ignored, so they went by the
+  time (t2_dpred's open doors were red). `oneshotanimMap` stays on its last
+  picture now. See `VK_AnimMapFrame`.
+- **`rgbGen lightingDiffuse` on the map itself** (props baked into 12 maps) is
+  black in vanilla, alpha included: lamps show only their glow, some glass and
+  `grass_b` nothing at all. It was drawn white here. Eleven close-ups on seven
+  of these maps are within 0.2 to 3.2 of vanilla's.
+- **`depthFunc equal` and `disable`** were ignored. The first keeps a later stage
+  out of the holes of an alpha-tested grate or chain.
+- **Flares** had the wrong picture where an image has the shader's name
+  (`flare_white`: a flat disc instead of a soft glow), were always added, and
+  were cut off by whatever stood in front of their quad. Now they use their
+  shader's stage, and are drawn whole or not at all, as `RB_TestZFlare` decides
+  it. Vanilla reads the depth buffer back for that; here an occlusion query over
+  one pixel, 24 units nearer than the light, answers two frames later without
+  waiting for the GPU.
+
+Different on purpose:
+
+- **Fog on large surfaces that reach behind the camera.** Mesa's OpenGL fog
+  works out the distance per vertex, without its sign, and interpolates it:
+  taspir1's walkway is fogged by 0.15 to 0.18 right in front of the player,
+  where its real distance gives 0.01 to 0.03. Vulkan has the real distance. The
+  same goes for some big walls on t1_rail. Not tried with other OpenGL
+  drivers.
+
+## Long sessions
+
+`devmap` through all 34 maps twice, in three processes; on each map the opening
+cutscene skipped, four fights with spawned enemies and force powers, a save, a
+load, and on some a `vid_restart` or another window size. A preloaded library
+counted the live Vulkan objects.
+
+It found a fault in the game library, with either renderer: on the 4th
+to 9th map (each loaded twice) the game went back to the menu with "Maximum
+misc_model_static reached (2000)". The list of a map's props starts empty only when the library is
+loaded anew, and on Linux it never was: glibc doesn't unload a library that has
+a "unique" symbol, which GCC made of `std::piecewise_construct`. So the
+props of all earlier maps stayed in the list. The library is built with
+`-fno-gnu-unique` now (`code/game/CMakeLists.txt`), so all of the game's static
+data starts over at every level, as on Windows.
+
+With that, all 68 visits ran through. Graphics memory peaked at 420 MB in both
+rounds. Three maps five times over: 277 MB of graphics memory in every round from
+the second on, and the process at 257 to 259 MB, where rdsp-vanilla's still grew a
+little each round (194 to 225 MB). Everything is freed on exit. The most
+allocations at once were 2342 (one per image and buffer); drivers must allow
+4096.
+
+Speed is as before these changes: 1920x1080, within 0.1 ms on yavin1, hoth2,
+t1_rail, t2_wedge, t1_fatal and taspir1.

@@ -548,6 +548,12 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 		{
 			stage.depthWrite = true;
 		}
+		else if ( !Q_stricmp( tok, "depthFunc" ) )
+		{
+			const char *func = COM_ParseExt( p, qfalse );
+			stage.depthFunc = !Q_stricmp( func, "equal" ) ? STAGEDEPTH_EQUAL :
+				!Q_stricmp( func, "disable" ) ? STAGEDEPTH_DISABLE : STAGEDEPTH_LEQUAL;
+		}
 		else if ( !Q_stricmp( tok, "glow" ) )
 		{
 			stage.glow = true;

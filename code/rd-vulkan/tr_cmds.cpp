@@ -391,6 +391,7 @@ void RE_BeginFrame( stereoFrame_t stereoFrame )
 	VkCommandBufferBeginInfo beginInfo = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	vkBeginCommandBuffer( frame.commandBuffer, &beginInfo );
+	VK_BeginFlareFrame( frame.commandBuffer );
 
 	VkClearValue clearValues[2];
 	clearValues[0].color = { { vk.clearColor[0], vk.clearColor[1], vk.clearColor[2], vk.clearColor[3] } };
