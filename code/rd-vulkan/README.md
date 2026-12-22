@@ -7334,6 +7334,28 @@ With compression on, all but `sp_yavin1b_portal` (7.45 to 7.62) are closer
 to vanilla, e.g. `sp_t3_rift_saber` 1.44 to 0.21, `sp_t2_rancor_spawn` 0.94
 to 0.28.
 
+## Entity fade and tint (`RF_ALPHA_FADE`, `RF_RGB_TINT`)
+
+Three `renderfx` flags change how every stage of a model's shaders is drawn
+(`RB_IterateStagesGeneric`), and rd-vulkan ignored them:
+- `RF_ALPHA_FADE`, with an entity alpha below 255: plain transparency with
+  the entity's alpha, whatever the shader's `blendFunc` says, without depth
+  writes or alpha test. Such entities are drawn after the other models.
+- `RF_FORCE_ENT_ALPHA`: the same at any alpha.
+- `RF_RGB_TINT`: the entity's colour in place of the stage's `rgbGen`.
+
+The visible case was force push and pull: `effects/refraction` asks for
+`GL_SRC_ALPHA GL_SRC_COLOR`, so the bubble multiplied itself with the
+background into a dark, nearly solid ring, most obvious in first person.
+Fading debris, the copies trailing force speed and uncloaking characters
+use the flags too; those haven't been compared with vanilla yet.
+
+**Verified** on t2_rancor, 34 consecutive screenshots per effect, mean
+difference to vanilla before and after: push 3.14 to 0.55 and pull 4.21 to
+0.93 in first person, push 1.45 to 0.56 and pull 0.64 to 0.38 in third
+person. Vanilla's screenshots run four behind in these runs, with either
+build; the sequences were lined up by that. No validation messages.
+
 ## Sky only through sky surfaces
 
 rd-vulkan drew the whole sky box behind the world, so any gap in a map

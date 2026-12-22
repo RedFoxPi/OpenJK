@@ -46,6 +46,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <algorithm>
 #include <vector>
 #include <unordered_map>
 #include <string>
@@ -62,6 +63,7 @@ struct ModelStagePass
 	std::vector<VkDescriptorSet> animFrames;	// animMap frames, else empty
 	float animFreq = 0.0f;
 	VkPipeline pipeline = VK_NULL_HANDLE;
+	bool culled = false, polygonOffset = false;	// the pipeline's, for VK_ModelFadePipeline
 	bool entityLit = false;		// rgbGen lightingDiffuse(Entity)
 	bool entityColor = false;	// rgbGen lightingDiffuseEntity
 	int alphaFunc = 0;
@@ -606,6 +608,8 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 		const bool culled = !VK_GetShaderTwoSided( shaderName );
 		pass.pipeline = VK_GetWorldStagePipeline( st.blend, st.srcBlend, st.dstBlend, !st.blend || st.depthWrite, culled,
 			VK_GetShaderPolygonOffset( shaderName ), false, st.alphaFunc != 0 );
+		pass.culled = culled;
+		pass.polygonOffset = VK_GetShaderPolygonOffset( shaderName );
 		pass.stage = &st;
 		pass.entityLit = st.rgbLightingDiffuse;
 		pass.entityColor = st.rgbEntityColor;
@@ -3272,6 +3276,7 @@ static const CustomShaderDraw *VK_GetCustomShaderDraw( qhandle_t hShader )
 			pass.descriptorSet = VK_GetModelStageDescriptorSet( img, false );
 			pass.pipeline = VK_GetWorldStagePipeline( false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, true,
 				!VK_GetShaderTwoSided( img->name.c_str() ), false, false, false );
+			pass.culled = !VK_GetShaderTwoSided( img->name.c_str() );
 			pass.entityLit = true;
 			draw.passes.push_back( pass );
 		}
@@ -3289,7 +3294,21 @@ struct ModelLight
 	// (tcMod entityTranslate).
 	byte rgba[4];
 	float texCoord[2];
+	// The entity's renderfx overrides of its shaders' stages, as in
+	// rd-vanilla's RB_IterateStagesGeneric:
+	// - alphaFade (RF_ALPHA_FADE with an alpha below 255, or
+	//   RF_FORCE_ENT_ALPHA): every stage is blended with the entity's alpha,
+	//   without depth writes or alpha test, whatever its own blendFunc says;
+	// - rgbTint (RF_RGB_TINT): every stage takes the entity's colour in place
+	//   of its rgbGen (no lighting).
+	bool alphaFade, rgbTint;
 };
+
+static VkPipeline VK_ModelFadePipeline( bool culled, bool polygonOffset )
+{
+	return VK_GetWorldStagePipeline( true, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, false, culled,
+		polygonOffset, false, false );
+}
 
 // rd-vanilla's RB_CalcDiffuseEntityColor scales the lit colour by the
 // entity's shaderRGBA and takes its alpha. Here ambient and directed light
@@ -3318,6 +3337,8 @@ static ModelLight VK_MakeModelLight( const vkWorldPushConstants_t &push, const r
 	memcpy( light.rgba, ent.shaderRGBA, sizeof( light.rgba ) );
 	light.texCoord[0] = ent.shaderTexCoord[0];
 	light.texCoord[1] = ent.shaderTexCoord[1];
+	light.alphaFade = ( ( ent.renderfx & RF_ALPHA_FADE ) && ent.shaderRGBA[3] < 255 ) || ( ent.renderfx & RF_FORCE_ENT_ALPHA );
+	light.rgbTint = ( ent.renderfx & RF_RGB_TINT ) != 0;
 	return light;
 }
 
@@ -3336,22 +3357,40 @@ static bool s_modelPushStale = false;
 static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t &push, const ModelLight &light,
 	const GhoulSurfaceDraw &surface )
 {
-	VkPipeline pipeline = VK_WorldPipelineFor( surface.twoSided ? vk.worldPipeline : vk.worldPipelineCulled, surface.alphaFunc );
+	const int surfaceAlphaFunc = light.alphaFade ? 0 : surface.alphaFunc;
+	VkPipeline pipeline = light.alphaFade ? VK_ModelFadePipeline( !surface.twoSided, false )
+		: VK_WorldPipelineFor( surface.twoSided ? vk.worldPipeline : vk.worldPipelineCulled, surfaceAlphaFunc );
 	if ( pipeline != vk.lastBoundPipeline )
 	{
 		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
 		vk.lastBoundPipeline = pipeline;
 		VK_CountModelState();
 	}
-	const uint32_t ambient = surface.entityLit ? ( surface.entityColor ? light.tintAmbient : light.ambient ) : 0;
-	const uint32_t directed = surface.entityColor ? light.tintDirected : light.directed;
-	const float alphaFunc = (float)surface.alphaFunc;
-	if ( !s_modelPushStale && ambient == push.ambientPacked && directed == push.directedPacked && alphaFunc == push.uvScale[3] )
+	const bool lit = surface.entityLit && !light.rgbTint;
+	const uint32_t ambient = lit ? ( surface.entityColor ? light.tintAmbient : light.ambient ) : 0;
+	uint32_t directed = surface.entityColor ? light.tintDirected : light.directed;
+	// Stage colour bits (world.vert): rgb, alpha from directedPacked.
+	uint32_t colorFlags = 0;
+	if ( light.rgbTint )
+	{
+		directed = (uint32_t)light.rgba[0] | ( (uint32_t)light.rgba[1] << 8 ) | ( (uint32_t)light.rgba[2] << 16 ) | 0xff000000u;
+		colorFlags = 1u | 2u;
+	}
+	if ( light.alphaFade )
+	{
+		directed = ( directed & 0x00ffffffu ) | ( (uint32_t)light.rgba[3] << 24 );
+		colorFlags |= lit ? 0u : 2u;
+	}
+	const uint32_t lightDir = ( push.lightDirPacked & ~( 3u << 24 ) ) | ( colorFlags << 24 );
+	const float alphaFunc = (float)surfaceAlphaFunc;
+	if ( !s_modelPushStale && ambient == push.ambientPacked && directed == push.directedPacked && alphaFunc == push.uvScale[3]
+		&& lightDir == push.lightDirPacked )
 	{
 		return;
 	}
 	push.ambientPacked = ambient;
 	push.directedPacked = directed;
+	push.lightDirPacked = lightDir;
 	push.uvScale[3] = alphaFunc;
 	s_modelPushStale = false;
 	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -3386,7 +3425,7 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 		p.uvScale[2] = m[3];
 		p.uvScale[1] = m[4];
 		p.fogStart[2] = m[5];
-		p.uvScale[3] = (float)pass.alphaFunc;
+		p.uvScale[3] = light.alphaFade ? 0.0f : (float)pass.alphaFunc;
 		p.turb[0] = pass.turbAmplitude;
 		p.turb[1] = pass.turbPhase + pass.turbFrequency * timeSeconds;
 		uint32_t extraFlags = 0;
@@ -3394,16 +3433,20 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 		{
 			extraFlags |= 4u;
 		}
-		if ( st.alphaGen == STAGECOLOR_SPECULAR )
+		if ( st.alphaGen == STAGECOLOR_SPECULAR && !light.alphaFade )
 		{
 			// Specular from the entity's light direction, which the low
 			// bytes of lightDirPacked already carry (bit 5).
 			extraFlags |= 16u | 32u;
 		}
-		if ( pass.entityLit )
+		if ( pass.entityLit && !light.rgbTint )
 		{
 			p.ambientPacked = pass.entityColor ? light.tintAmbient : light.ambient;
 			p.directedPacked = pass.entityColor ? light.tintDirected : light.directed;
+			if ( light.alphaFade )
+			{
+				p.directedPacked = ( p.directedPacked & 0x00ffffffu ) | ( (uint32_t)light.rgba[3] << 24 );
+			}
 			p.lightDirPacked = ( push.lightDirPacked & 0x00ffffffu ) | ( extraFlags << 24 );
 		}
 		else
@@ -3432,6 +3475,20 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 			{
 				color[3] = VK_EvalStageWave( pass.alphaWaveParams, timeSeconds );
 			}
+			uint32_t stageFlags = pass.stageFlags;
+			if ( light.rgbTint )
+			{
+				for ( int c = 0; c < 3; c++ )
+				{
+					color[c] = light.rgba[c] / 255.0f;
+				}
+				stageFlags |= 1u | 2u;
+			}
+			if ( light.alphaFade )
+			{
+				color[3] = light.rgba[3] / 255.0f;
+				stageFlags |= 2u;
+			}
 			uint32_t packed = 0;
 			for ( int c = 0; c < 4; c++ )
 			{
@@ -3440,7 +3497,7 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 			}
 			p.ambientPacked = 0;
 			p.directedPacked = packed;
-			p.lightDirPacked = ( push.lightDirPacked & 0x00ffffffu ) | ( ( pass.stageFlags | extraFlags ) << 24 );
+			p.lightDirPacked = ( push.lightDirPacked & 0x00ffffffu ) | ( ( stageFlags | extraFlags ) << 24 );
 		}
 		if ( pass.fogOverride != 0 && p.fogColor[3] > 0.0f )
 		{
@@ -3448,10 +3505,11 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 			p.fogColor[0] = p.fogColor[1] = p.fogColor[2] = v;
 		}
 
-		if ( pass.pipeline != vk.lastBoundPipeline )
+		const VkPipeline pipeline = light.alphaFade ? VK_ModelFadePipeline( pass.culled, pass.polygonOffset ) : pass.pipeline;
+		if ( pipeline != vk.lastBoundPipeline )
 		{
-			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pass.pipeline );
-			vk.lastBoundPipeline = pass.pipeline;
+			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
+			vk.lastBoundPipeline = pipeline;
 			VK_CountModelState();
 		}
 		vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -4659,6 +4717,11 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 	}
 
 	VkCommandBuffer cmd = vk.activeCommandBuffer;
+
+	// Fading entities last, as vanilla sorts them (R_AddEntitySurfaces):
+	// they blend with what is drawn behind them.
+	std::stable_partition( s_sceneEntities.begin(), s_sceneEntities.end(),
+		[]( const refEntity_t &ent ) { return !( ent.renderfx & ( RF_ALPHA_FADE | RF_FORCE_ENT_ALPHA ) ); } );
 
 	// The view the vanilla Ghoul2 core culls and picks LODs against.
 	G2Core_SetView( *fd, VK_GetDistanceCull() );
