@@ -86,7 +86,8 @@ void main() {
     //    with the eye inside the volume. fogStart.x > 0 adds GL_EXP2
     //    hardware fog with that opaque distance under it: the light
     //    amplification goggles' fog gets both in vanilla.
-    if (pc.fogColor.a != 0.0) {
+    // fogStart.x < 0: the stage fades instead, done in world.vert.
+    if (pc.fogColor.a != 0.0 && pc.fogStart.x >= 0.0) {
         float opaque = abs(pc.fogColor.a);
         float fogFactor;
         if (pc.fogColor.a < 0.0) {

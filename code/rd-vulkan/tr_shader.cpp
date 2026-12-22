@@ -266,9 +266,39 @@ static std::unordered_map<std::string, std::string> s_shaderSkyBox;
 // symbols) - see VK_GetShaderPolygonOffset.
 static std::unordered_map<std::string, bool> s_shaderPolygonOffset;
 
-// Shaders with an explicit shader-level `sort`: whether it puts them no later
-// than rd-vanilla's SS_SEE_THROUGH - see VK_ShaderHasFogPass.
-static std::unordered_map<std::string, bool> s_shaderSortsEarly;
+// Shaders with an explicit shader-level `sort`: its value on rd-vanilla's
+// shaderSort_t scale - see VK_ShaderSort.
+static std::unordered_map<std::string, float> s_shaderSort;
+
+// The values of rd-vanilla's shaderSort_t (tr_local.h) used by name here.
+enum
+{
+	VK_SORT_OPAQUE = 3,
+	VK_SORT_DECAL = 4,
+	VK_SORT_SEE_THROUGH = 5,
+	VK_SORT_BLEND0 = 14,	// alpha blending, filters
+	VK_SORT_BLEND1 = 15,	// additive
+};
+
+// ParseSort: a name or a number; 0 (also for an unknown word) means none.
+static float VK_ParseSort( const char *tok )
+{
+	static const struct { const char *name; float value; } names[] =
+	{
+		{ "portal", 1 }, { "sky", 2 }, { "opaque", VK_SORT_OPAQUE }, { "decal", VK_SORT_DECAL },
+		{ "seeThrough", VK_SORT_SEE_THROUGH }, { "banner", 6 }, { "inside", 7 }, { "mid_inside", 8 },
+		{ "middle", 9 }, { "mid_outside", 10 }, { "outside", 11 }, { "underwater", 13 },
+		{ "additive", VK_SORT_BLEND1 }, { "nearest", 21 },
+	};
+	for ( const auto &n : names )
+	{
+		if ( !Q_stricmp( tok, n.name ) )
+		{
+			return n.value;
+		}
+	}
+	return (float)atof( tok );
+}
 
 static vkBlendMode_t BlendFactorsToMode( const char *src, const char *dst )
 {
@@ -1101,7 +1131,7 @@ static void ParseShaderFile( const char *text )
 		bool depthWriteKeyword = false;
 		bool twoSided = false;
 		bool polygonOffset = false;
-		int sortsEarly = -1;	// no `sort` keyword
+		float sort = 0.0f;	// no `sort` keyword
 		std::string skyBox;
 		bool haveSkyBox = false;
 
@@ -1152,16 +1182,7 @@ static void ParseShaderFile( const char *text )
 				// rd-vanilla's ParseSort; SS_SEE_THROUGH is 5, a value of 0
 				// counts as no sort at all.
 				tok = COM_ParseExt( &p, qfalse );
-				if ( !Q_stricmp( tok, "portal" ) || !Q_stricmp( tok, "sky" ) || !Q_stricmp( tok, "opaque" ) ||
-					!Q_stricmp( tok, "decal" ) || !Q_stricmp( tok, "seeThrough" ) )
-				{
-					sortsEarly = 1;
-				}
-				else
-				{
-					const float value = (float)atof( tok );
-					sortsEarly = value != 0.0f ? ( value <= 5.0f ? 1 : 0 ) : ( isdigit( (unsigned char)tok[0] ) || !tok[0] ) ? -1 : 0;
-				}
+				sort = VK_ParseSort( tok );
 				continue;
 			}
 
@@ -1524,9 +1545,9 @@ static void ParseShaderFile( const char *text )
 		{
 			s_shaderPolygonOffset[name] = true;
 		}
-		if ( sortsEarly >= 0 && s_shaderSortsEarly.find( name ) == s_shaderSortsEarly.end() )
+		if ( sort != 0.0f && s_shaderSort.find( name ) == s_shaderSort.end() )
 		{
-			s_shaderSortsEarly[name] = sortsEarly == 1;
+			s_shaderSort[name] = sort;
 		}
 		if ( haveSkyBox && s_shaderSkyBox.find( name ) == s_shaderSkyBox.end() )
 		{
@@ -1947,10 +1968,10 @@ bool VK_ShaderHasFogPass( const char *name )
 {
 	VK_LoadShaderScripts();
 
-	auto it = s_shaderSortsEarly.find( VK_StripShaderNameExtension( name ) );
-	if ( it != s_shaderSortsEarly.end() )
+	auto it = s_shaderSort.find( VK_StripShaderNameExtension( name ) );
+	if ( it != s_shaderSort.end() )
 	{
-		return it->second;
+		return it->second <= (float)VK_SORT_SEE_THROUGH;
 	}
 	if ( VK_GetShaderPolygonOffset( name ) )
 	{
@@ -1967,10 +1988,10 @@ bool VK_ShaderSortsLate( const char *name )
 {
 	VK_LoadShaderScripts();
 
-	auto it = s_shaderSortsEarly.find( VK_StripShaderNameExtension( name ) );
-	if ( it != s_shaderSortsEarly.end() )
+	auto it = s_shaderSort.find( VK_StripShaderNameExtension( name ) );
+	if ( it != s_shaderSort.end() )
 	{
-		return !it->second;
+		return it->second > (float)VK_SORT_SEE_THROUGH;
 	}
 	if ( VK_GetShaderPolygonOffset( name ) )
 	{
@@ -1978,6 +1999,38 @@ bool VK_ShaderSortsLate( const char *name )
 	}
 	const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( name );
 	return stages && !stages->empty() && ( *stages )[0].blend && !( *stages )[0].depthWrite;
+}
+
+// The shader's place in rd-vanilla's drawing order (shader.sort, the same
+// rules as above). blendMode is how a name without a script is drawn.
+float VK_ShaderSort( const char *name, vkBlendMode_t blendMode )
+{
+	VK_LoadShaderScripts();
+
+	auto it = s_shaderSort.find( VK_StripShaderNameExtension( name ) );
+	if ( it != s_shaderSort.end() )
+	{
+		return it->second;
+	}
+	if ( VK_GetShaderPolygonOffset( name ) )
+	{
+		return VK_SORT_DECAL;
+	}
+	const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( name );
+	if ( !stages )
+	{
+		return blendMode == BLEND_OPAQUE ? VK_SORT_OPAQUE : blendMode == BLEND_ADDITIVE ? VK_SORT_BLEND1 : VK_SORT_BLEND0;
+	}
+	if ( stages->empty() || !( *stages )[0].blend )
+	{
+		return VK_SORT_OPAQUE;
+	}
+	const vkShaderStage_t &first = ( *stages )[0];
+	if ( first.depthWrite )
+	{
+		return VK_SORT_SEE_THROUGH;
+	}
+	return first.srcBlend == VK_BLEND_FACTOR_ONE && first.dstBlend == VK_BLEND_FACTOR_ONE ? VK_SORT_BLEND1 : VK_SORT_BLEND0;
 }
 
 bool VK_GetShaderTwoSided( const char *name )

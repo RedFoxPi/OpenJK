@@ -76,6 +76,7 @@ struct ModelStagePass
 	bool rgbWave = false, alphaWave = false;
 	vkStageWave_t rgbWaveParams, alphaWaveParams;
 	int fogOverride = 0;		// 0 fog colour, 1 black, 2 white
+	int fogFade = -1;			// VK_StageFogFade, -1: fogged
 	// The stage (tcMods, tcGen, specular alpha, entity colour) - points into
 	// tr_shader.cpp's stage table, fixed once the scripts are loaded.
 	const vkShaderStage_t *stage = nullptr;
@@ -653,6 +654,10 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 			}
 		}
 		pass.fogOverride = VK_EntityStageFogOverride( st, (int)passes.size() );
+		if ( ( *stages )[0].blend && !VK_ShaderHasFogPass( shaderName ) )
+		{
+			pass.fogFade = VK_StageFogFade( st );
+		}
 		passes.push_back( pass );
 	}
 	if ( passes.size() < minPasses )
@@ -1675,6 +1680,37 @@ void RE_AddPolyToScene( qhandle_t hShader, int numVerts, const polyVert_t *verts
 static bool s_polyFogged = false;
 static vkPolyFog_t s_polyFog;
 
+// One effect's vertices, collected by VK_DrawPolyRange and drawn by
+// VK_DrawSortedPolys in the order of rd-vanilla's R_SortDrawSurfs: fading
+// entities (RF_ALPHA_FADE) last, then by the shader's sort, then shaders in
+// the order they were registered, then entities in scene order with polys
+// behind them. Without it an effect of several particles came out in the
+// order they were added: force drain's dark puffs over its bright core.
+struct SortedPoly
+{
+	image_t *img;
+	uint32_t firstVertex, vertexCount;
+	VkPipeline forcedPipeline;
+	float shaderTime;
+	bool fogged;
+	vkPolyFog_t fog;
+	bool alphaFade;
+	float sort;
+	int shader, entity;
+};
+static std::vector<SortedPoly> s_sortedPolys;
+
+// The entity (or poly) being added: the sort fields it shares.
+static bool s_polyAlphaFade = false;
+static int s_polyShader = 0, s_polyEntity = REFENTITYNUM_WORLD;
+
+static void VK_SetPolySort( qhandle_t shader, const refEntity_t *ent )
+{
+	s_polyShader = shader;
+	s_polyAlphaFade = ent && ( ent->renderfx & RF_ALPHA_FADE );
+	s_polyEntity = ent ? (int)( ent - s_sceneEntities.data() ) : REFENTITYNUM_WORLD;
+}
+
 static void VK_SetPolyFog( const refdef_t *fd, const float mins[3], const float maxs[3] )
 {
 	s_polyFogged = VK_GetPolyFog( fd, mins, maxs, s_polyFog );
@@ -1683,6 +1719,7 @@ static void VK_SetPolyFog( const refdef_t *fd, const float mins[3], const float 
 // R_SpriteFogNum: the entity's origin and radius, whatever its type.
 static void VK_SetSpriteFog( const refdef_t *fd, const refEntity_t &ent )
 {
+	VK_SetPolySort( ent.customShader, &ent );
 	const float r = ent.radius;
 	const float mins[3] = { ent.origin[0] - r, ent.origin[1] - r, ent.origin[2] - r };
 	const float maxs[3] = { ent.origin[0] + r, ent.origin[1] + r, ent.origin[2] + r };
@@ -1902,8 +1939,8 @@ static bool VK_DrawPolyStages( VkCommandBuffer cmd, const image_t *img, uint32_t
 	return true;
 }
 
-static void VK_DrawPolyRange( VkCommandBuffer cmd, image_t *img, uint32_t firstVertex, uint32_t vertexCount,
-	VkPipeline forcedPipeline = VK_NULL_HANDLE, float shaderTime = 0.0f )
+static void VK_DrawPolyNow( VkCommandBuffer cmd, image_t *img, uint32_t firstVertex, uint32_t vertexCount,
+	VkPipeline forcedPipeline, float shaderTime )
 {
 	if ( !forcedPipeline && VK_DrawPolyStages( cmd, img, firstVertex, vertexCount, shaderTime ) )
 	{
@@ -1965,6 +2002,61 @@ static void VK_DrawPolyRange( VkCommandBuffer cmd, image_t *img, uint32_t firstV
 	{
 		vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, pushOffset, sizeof( push ) - pushOffset, push.color );
 	}
+}
+
+static void VK_DrawPolyRange( image_t *img, uint32_t firstVertex, uint32_t vertexCount,
+	VkPipeline forcedPipeline = VK_NULL_HANDLE, float shaderTime = 0.0f )
+{
+	SortedPoly p;
+	p.img = img;
+	p.firstVertex = firstVertex;
+	p.vertexCount = vertexCount;
+	p.forcedPipeline = forcedPipeline;
+	p.shaderTime = shaderTime;
+	p.fogged = s_polyFogged;
+	p.fog = s_polyFog;
+	p.alphaFade = s_polyAlphaFade;
+	p.shader = s_polyShader;
+	p.entity = s_polyEntity;
+	// Consecutive quads of one entity share the lookup.
+	if ( !s_sortedPolys.empty() && s_sortedPolys.back().shader == p.shader )
+	{
+		p.sort = s_sortedPolys.back().sort;
+	}
+	else
+	{
+		const image_t *shaderImage = VK_GetImageByHandle( p.shader );
+		p.sort = VK_ShaderSort( shaderImage->name.c_str(), shaderImage->blendMode );
+	}
+	s_sortedPolys.push_back( p );
+}
+
+static void VK_DrawSortedPolys( VkCommandBuffer cmd )
+{
+	std::stable_sort( s_sortedPolys.begin(), s_sortedPolys.end(), []( const SortedPoly &a, const SortedPoly &b )
+	{
+		if ( a.alphaFade != b.alphaFade )
+		{
+			return b.alphaFade;
+		}
+		if ( a.sort != b.sort )
+		{
+			return a.sort < b.sort;
+		}
+		if ( a.shader != b.shader )
+		{
+			return a.shader < b.shader;
+		}
+		return a.entity < b.entity;
+	} );
+	for ( const SortedPoly &p : s_sortedPolys )
+	{
+		s_polyFogged = p.fogged;
+		s_polyFog = p.fog;
+		VK_DrawPolyNow( cmd, p.img, p.firstVertex, p.vertexCount, p.forcedPipeline, p.shaderTime );
+	}
+	s_sortedPolys.clear();
+	s_polyFogged = false;
 }
 
 // Writes one screen-facing/oriented quad (RT_SPRITE, RT_ORIENTED_QUAD) into
@@ -2063,7 +2155,7 @@ static void VK_EmitElectricityQuad( VkCommandBuffer cmd, image_t *img,
 		out[i].color[3] = color[3] / 255.0f;
 	}
 
-	VK_DrawPolyRange( cmd, img, *cursor, 6 );
+	VK_DrawPolyRange( img, *cursor, 6 );
 	*cursor += 6;
 }
 
@@ -2317,8 +2409,9 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		{
 			AddPointToBounds( vert.xyz, mins, maxs );
 		}
+		VK_SetPolySort( poly.hShader, nullptr );
 		VK_SetPolyFog( fd, mins, maxs );
-		VK_DrawPolyRange( cmd, img, cursor, (uint32_t)numOutVerts );
+		VK_DrawPolyRange( img, cursor, (uint32_t)numOutVerts );
 		cursor += (uint32_t)numOutVerts;
 	}
 
@@ -2418,7 +2511,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 
 		uint32_t firstVertex = cursor;
 		VK_EmitQuadStamp( ent.origin, left, up, ent.shaderRGBA, &cursor );
-		VK_DrawPolyRange( cmd, img, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
+		VK_DrawPolyRange( img, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
 		drawnSpriteCount++;
 	}
 
@@ -2488,7 +2581,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			VectorScale( fd->viewaxis[2], radius, up );
 			uint32_t firstVertex = cursor;
 			VK_EmitQuadStamp( segOrigin, left, up, ent.shaderRGBA, &cursor );
-			VK_DrawPolyRange( cmd, glowImage, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
+			VK_DrawPolyRange( glowImage, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
 			i -= radius * 0.65f;
 			radius += 0.017f;
 		}
@@ -2504,7 +2597,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			VectorScale( fd->viewaxis[2], hiltRadius, up );
 			uint32_t firstVertex = cursor;
 			VK_EmitQuadStamp( ent.origin, left, up, ent.shaderRGBA, &cursor );
-			VK_DrawPolyRange( cmd, glowImage, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
+			VK_DrawPolyRange( glowImage, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
 		}
 		drawnSaberGlowCount++;
 	}
@@ -2623,7 +2716,8 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			}
 		}
 
-		VK_DrawPolyRange( cmd, vk.whiteImage, cursor, (uint32_t)numOutVerts, vk.polyPipelineAdditive );
+		VK_SetPolySort( ent.customShader, &ent );
+		VK_DrawPolyRange( vk.whiteImage, cursor, (uint32_t)numOutVerts, vk.polyPipelineAdditive );
 		cursor += (uint32_t)numOutVerts;
 		drawnBeamCount++;
 	}
@@ -2702,7 +2796,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			out[i].color[3] = ent.shaderRGBA[3] / 255.0f;
 		}
 
-		VK_DrawPolyRange( cmd, img, cursor, 6, VK_NULL_HANDLE, ent.shaderTime );
+		VK_DrawPolyRange( img, cursor, 6, VK_NULL_HANDLE, ent.shaderTime );
 		cursor += 6;
 		drawnLineCount++;
 	}
@@ -2863,7 +2957,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			out[i].color[3] = ent.shaderRGBA[3] / 255.0f;
 		}
 
-		VK_DrawPolyRange( cmd, img, cursor, (uint32_t)numOutVerts, VK_NULL_HANDLE, ent.shaderTime );
+		VK_DrawPolyRange( img, cursor, (uint32_t)numOutVerts, VK_NULL_HANDLE, ent.shaderTime );
 		cursor += (uint32_t)numOutVerts;
 		drawnCylinderCount++;
 	}
@@ -3094,7 +3188,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 					out[v].color[3] = ent.shaderRGBA[3] / 255.0f;
 				}
 				cursor += 6;
-				VK_DrawPolyRange( cmd, img, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
+				VK_DrawPolyRange( img, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
 
 				oldPt[0] = pt[0]; oldPt[1] = pt[1];
 				oldPt2[0] = pt2[0]; oldPt2[1] = pt2[1];
@@ -3233,7 +3327,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 					out[v].color[3] = ent.shaderRGBA[3] / 255.0f;
 				}
 				cursor += 6;
-				VK_DrawPolyRange( cmd, img, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
+				VK_DrawPolyRange( img, firstVertex, 6, VK_NULL_HANDLE, ent.shaderTime );
 
 				VectorCopy( pt, oldPt );
 				VectorCopy( pt2, oldPt2 );
@@ -3247,7 +3341,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		s_debugCloudsLogsRemaining--;
 		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: RT_CLOUDS entities drawn: %d\n", drawnCloudsCount );
 	}
-	s_polyFogged = false;
+	VK_DrawSortedPolys( cmd );
 }
 
 // Re-pushes a model draw's push constants for the next surface's own state
@@ -3503,13 +3597,27 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 	const std::vector<ModelStagePass> &passes, uint32_t indexCount, uint32_t firstIndex, float timeSeconds )
 {
 	static const vkShaderStage_t s_identityStage;
-	for ( const ModelStagePass &pass : passes )
+	// In a fog volume (or through the goggles) a solid model's stages are
+	// fogged together, by its first stage drawn once more as the fog.
+	const bool fogPass = passes.size() > 1 && push.fogColor[3] < 0.0f && !vk.glowPass && !light.alphaFade && !light.disintegrate &&
+		!light.volumetric && !( passes[0].stage && passes[0].stage->blend );
+	for ( size_t i = 0; i < passes.size() + ( fogPass ? 1 : 0 ); i++ )
 	{
+		const bool isFog = i == passes.size();
+		const ModelStagePass &pass = passes[isFog ? 0 : i];
 		if ( vk.glowPass && !( pass.stage && pass.stage->glow ) )
 		{
 			continue;	// the glow pass draws `glow` stages only
 		}
 		vkWorldPushConstants_t p = push;
+		if ( isFog )
+		{
+			p.fogStart[0] = 0.0f;	// the volume's fog alone
+		}
+		else if ( fogPass )
+		{
+			VK_TakeVolumeFog( p );
+		}
 		const vkShaderStage_t &st = pass.stage ? *pass.stage : s_identityStage;
 		// Texture matrix and flags exactly as for world passes (see
 		// world.vert); tcMod entityTranslate scrolls by the entity's
@@ -3609,13 +3717,22 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 			p.directedPacked = packed;
 			p.lightDirPacked = ( push.lightDirPacked & 0x00ffffffu ) | ( ( stageFlags | extraFlags ) << 24 );
 		}
-		if ( pass.fogOverride != 0 && p.fogColor[3] > 0.0f )
+		if ( pass.fogFade >= 0 && !light.alphaFade && !light.disintegrate )
+		{
+			VK_FadeByFog( p, pass.fogFade );
+		}
+		else if ( pass.fogOverride != 0 && p.fogColor[3] > 0.0f )
 		{
 			const float v = pass.fogOverride == 2 ? 1.0f : 0.0f;
 			p.fogColor[0] = p.fogColor[1] = p.fogColor[2] = v;
 		}
 
-		const VkPipeline pipeline = light.alphaFade ? VK_ModelFadePipeline( pass.culled, pass.polygonOffset )
+		if ( isFog )
+		{
+			p.lightDirPacked |= 128u << 24;
+		}
+		const VkPipeline pipeline = isFog ? VK_FogPassPipeline( pass.culled, pass.polygonOffset, pass.alphaFunc != 0 )
+			: light.alphaFade ? VK_ModelFadePipeline( pass.culled, pass.polygonOffset )
 			: burning ? VK_ModelDisintegratePipeline( pass.culled, pass.polygonOffset ) : pass.pipeline;
 		if ( pipeline != vk.lastBoundPipeline )
 		{

@@ -8070,7 +8070,7 @@ colour.
   the first for both, so these walls stayed grey through the light
   amplification goggles, where vanilla's are orange. Shaders still drawn in
   several passes that multiply (the "others" above, two multiplied images)
-  still have that fault.
+  had that fault until "Fog over several stages" below.
 
 **Verified:** 14 views on t3_bounty, t1_fatal, kor2, t3_stamp and kor1 differ
 from the separate passes by at most 2 of 255; lights switched by `use <target>`
@@ -8080,3 +8080,62 @@ before, 0.71 now, t1_fatal 41.57 and 0.70. No validation messages. At 1920x1080
 (Intel HD 620, median ms per frame, before / after / vanilla): t3_bounty
 4.35 / 3.06 / 4.23, kor2 6.02 / 5.96 / 6.06, t2_rancor (no such walls)
 2.71 / 2.70 / 9.26.
+
+## Fog over several stages
+
+Two of vanilla's fog rules were only partly there for walls and models:
+
+- **In a fog volume, and through the light amplification goggles,** vanilla draws
+  all stages unfogged and then the fog once over them (`RB_FogPass`).
+  rd-vulkan fogged each stage. That's the same for added and alpha-blended
+  stages, but a multiplied one took most of the fog away again. A wall with
+  such a stage (`VK_MultipliesOnto`) now has a last batch that is only the fog
+  (`WorldSurfaceBatch::fogPass`), skipped outside fog volumes; it repeats the
+  first stage's alpha test. A solid model with several stages gets the same
+  (`VK_DrawModelStagePasses`).
+- **A surface blended from its first stage on** (glass, glows, crystals) isn't
+  fogged in vanilla unless its shader has a fog pass; its stages fade out by the
+  fog texture's curve (`adjustColorsForFog`). rd-vulkan did that for effects
+  only and mixed fog into glass. Now walls and models do it too
+  (`VK_StageFogFade`, per vertex in world.vert).
+
+A shader that is blended first *and* has a fog pass (an explicit `sort`, or
+`depthWrite`) still gets only the fog, not the fading as well.
+
+**Verified** against vanilla on the GPU, mean difference before and after:
+
+| view | before | after |
+|---|---|---|
+| kor1, red fog volume, two views | 21.8, 17.4 | 9.1, 1.7 |
+| the same through the goggles | 41.1, 40.5 | 1.2, 0.9 |
+| t3_stamp through the goggles, two views | 13.5, 17.0 | 1.6, 1.4 |
+| t3_bounty through the goggles, two views | 12.3, 2.5 | 1.0, 1.5 |
+| taspir1, security glass and map | 5.5, 6.5 | 4.4, 4.2 |
+| `sp_t3_rift_spawn` | 0.22 | 0.07 |
+| `sp_t3_rift_forcesight` | 0.32 | 0.17 |
+
+What's left in the larger ones is a camera a few frames off. No validation
+messages.
+
+## Effects in vanilla's order, and all force powers compared
+
+Effects (polys, sprites, lines, lightning, ...) were drawn in the order they
+were added, by type. rd-vanilla sorts them by shader: alpha-blended ones
+(`SS_BLEND0`) before additive ones (`SS_BLEND1`), or by the shader's own `sort`;
+then by registration, then by entity; fading entities (`RF_ALPHA_FADE`) last.
+It shows where an effect mixes both kinds: force drain's orb had its dark puffs
+over its bright core, so the middle was dark instead of white.
+
+`VK_DrawPolyRange` now only collects a draw with its fog, and
+`VK_DrawSortedPolys` sorts and draws them. The `sort` keyword is kept as its
+value (`VK_ShaderSort`) rather than only "early or late". Blended world surfaces
+are still drawn before all effects, not sorted among them.
+
+**Verified** on the GPU as series of frames, both renderers: heal, rage,
+protect, absorb, sight, speed, push, pull, lightning, drain, grip, saber throw,
+jump, and mind trick (on a trooper and on a wall). Drain's core is white as in
+vanilla, rage's cloud is closer (difference of the time averages 0.61 to 0.40).
+The others already matched; what differs is random (bolts) or a few frames of
+timing. Of the 33 reference scenes `sp_t2_rancor_disintegrate` changed visibly,
+2.27 to 2.16 from vanilla. No validation messages; t3_rift at 1080p 2.47 to
+2.49 ms (vanilla 10.25).

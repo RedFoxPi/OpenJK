@@ -851,6 +851,8 @@ bool VK_GetShaderPolygonOffset( const char *name );
 bool VK_ShaderHasFogPass( const char *name );
 // The shader sorts behind the solid surfaces (blended, no depth writes).
 bool VK_ShaderSortsLate( const char *name );
+// rd-vanilla's shader.sort, which orders the effects (VK_DrawScenePolys).
+float VK_ShaderSort( const char *name, vkBlendMode_t blendMode );
 const char *VK_GetShaderSkyBox( const char *name );
 
 // One stage of a shader script, parsed in full (VK_GetShaderStages,
@@ -1042,6 +1044,18 @@ void VK_StageTexMatrix( const vkShaderStage_t &stage, float timeSeconds, const f
 // A world pipeline for one shader stage's blend/depth/cull state, created
 // on first use and cached (tr_init.cpp). dlight: dlight.vert/frag with
 // depth-equal testing instead (the world dlight pass, tr_world.cpp).
+// Takes a fog volume's (or the goggles') fog out of a stage's push constants,
+// for a surface that gets it in a pass of its own over all its stages
+// (rd-vanilla's RB_FogPass); what's left is the goggles' hardware fog. False,
+// and nothing changed, for any other fog. VK_FogPassPipeline: that pass's
+// pipeline, for world.vert's flag bit 7.
+bool VK_TakeVolumeFog( vkWorldPushConstants_t &push );
+// How a stage of a surface whose first stage blends meets fog, when its shader
+// has no fog pass: rd-vanilla's adjustColorsForFog, 1 its rgb fades, 2 its
+// alpha, 3 both, 0 nothing happens. VK_FadeByFog turns a push's fog into that.
+int VK_StageFogFade( const vkShaderStage_t &st );
+void VK_FadeByFog( vkWorldPushConstants_t &push, int fade );
+VkPipeline VK_FogPassPipeline( bool culled, bool polygonOffset, bool alphaTest );
 // Opaque walls with several light styles in one pass (world_styles.vert/frag).
 VkPipeline VK_GetWorldStylesPipeline( bool culled, bool polygonOffset );
 VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,

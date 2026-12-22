@@ -178,4 +178,19 @@ void main() {
     // for a perspective projection, in world units even for scaled
     // entities, since mvp includes the model matrix.
     fragFogDist = gl_Position.w;
+    if ( pc.fogStart.x < 0.0 )
+    {
+        // rd-vanilla's adjustColorsForFog (RB_CalcModulate*ByFog), per vertex
+        // as there: a stage of a blended surface isn't fogged but fades out,
+        // by the fog texture's curve. -1: rgb, -2: alpha, -3: both.
+        float keep = 1.0 - sqrt( clamp( gl_Position.w / pc.fogColor.a, 0.0, 1.0 ) );
+        if ( pc.fogStart.x != -2.0 )
+        {
+            fragColor.rgb *= keep;
+        }
+        if ( pc.fogStart.x < -1.5 )
+        {
+            fragColor.a *= keep;
+        }
+    }
 }

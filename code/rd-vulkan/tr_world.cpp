@@ -247,6 +247,11 @@ struct WorldSurfaceBatch
 	// fog-only surfaces (RB_FogPass with FP_LE). What lies behind it is
 	// fogged through it.
 	bool fogOnly = false;
+	// A surface whose later stages multiply (VK_MultipliesOnto) can't be
+	// fogged stage by stage in a fog volume: its stages (foggedLast) leave
+	// that out, and a last batch (fogPass) draws it over them.
+	bool foggedLast = false, fogPass = false;
+	int fogFade = -1;	// VK_StageFogFade, -1 for a surface that is fogged
 	// This pass blends with what is behind its surface, not only with an
 	// opaque earlier pass of its own: the sky must be drawn before it
 	// (VK_FindBackdropBatches).
@@ -1356,6 +1361,49 @@ static bool VK_SurfaceFogPush( int fogIndex, float color[3], float &pushDistance
 	pushDistance = VK_FogPushDistance( fogIndex, fog.opaqueDist );
 	start = VK_ComputeRangedFogStart( fogIndex, fog.opaqueDist );
 	return true;
+}
+
+bool VK_TakeVolumeFog( vkWorldPushConstants_t &push )
+{
+	if ( push.fogColor[3] >= 0.0f )
+	{
+		return false;
+	}
+	push.fogColor[3] = push.fogStart[0];
+	push.fogStart[0] = 0.0f;
+	return true;
+}
+
+int VK_StageFogFade( const vkShaderStage_t &st )
+{
+	if ( !st.blend )
+	{
+		return 0;
+	}
+	if ( ( st.srcBlend == VK_BLEND_FACTOR_ONE && st.dstBlend == VK_BLEND_FACTOR_ONE ) ||
+		( st.srcBlend == VK_BLEND_FACTOR_ZERO && st.dstBlend == VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR ) )
+	{
+		return 1;
+	}
+	if ( st.dstBlend != VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA )
+	{
+		return 0;
+	}
+	return st.srcBlend == VK_BLEND_FACTOR_SRC_ALPHA ? 2 : st.srcBlend == VK_BLEND_FACTOR_ONE ? 3 : 0;
+}
+
+void VK_FadeByFog( vkWorldPushConstants_t &push, int fade )
+{
+	const float opaque = fabsf( push.fogColor[3] );
+	push.fogColor[0] = push.fogColor[1] = push.fogColor[2] = 0.0f;
+	push.fogColor[3] = fade ? opaque : 0.0f;
+	push.fogStart[0] = fade && opaque ? (float)-fade : 0.0f;	// world.vert
+}
+
+VkPipeline VK_FogPassPipeline( bool culled, bool polygonOffset, bool alphaTest )
+{
+	return VK_GetWorldStagePipeline( true, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, false, culled,
+		polygonOffset, false, alphaTest );
 }
 
 // rd-vanilla's RE_LAGoggles: its fog's green varies a little every frame,
@@ -2979,6 +3027,13 @@ static image_t *VK_WorldDlightImage( const std::vector<WorldStagePass> &passes, 
 	return nullptr;
 }
 
+// A blend that scales what is already drawn by the stage or the stage by it.
+static bool VK_MultipliesOnto( const vkShaderStage_t &st )
+{
+	return st.srcBlend == VK_BLEND_FACTOR_DST_COLOR || st.srcBlend == VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR ||
+		st.dstBlend == VK_BLEND_FACTOR_SRC_COLOR;
+}
+
 // Appends one WorldSurfaceBatch per pass of a multi-stage surface - see
 // WorldSurfaceBatch's multi-stage fields. lightmap is the surface's own
 // lightmap image (s_whiteLightmap without one). lightStyles: it has more
@@ -2999,6 +3054,13 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 	const bool groupDepthWrite = first.blend && first.stage->depthWrite;
 
 	const bool collapse = summed || ( !lightStyles && VK_CollapsesWithLightmap( passes ) );
+	const size_t firstBatch = s_worldSurfaces.size();
+	const bool fades = first.blend && !VK_ShaderHasFogPass( shaderName );
+	bool foggedLast = false;
+	for ( size_t k = collapse ? 2 : 1; k < passes.size(); k++ )
+	{
+		foggedLast = foggedLast || ( !first.blend && passes[k].blend && VK_MultipliesOnto( *passes[k].stage ) );
+	}
 	for ( size_t k = collapse ? 1 : 0; k < passes.size(); k++ )
 	{
 		// The collapsed pair (drawn at k == 1) blends and is fogged as its
@@ -3128,6 +3190,21 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 				b.animFrames.clear();
 			}
 		}
+		b.foggedLast = foggedLast;
+		b.fogFade = fades ? VK_StageFogFade( st ) : -1;
+		s_worldSurfaces.push_back( b );
+	}
+	if ( foggedLast )
+	{
+		// The first stage again, for its alpha test.
+		WorldSurfaceBatch b = s_worldSurfaces[firstBatch];
+		b.foggedLast = false;
+		b.fogPass = true;
+		b.needsBackdrop = true;	// it blends
+		b.pipeline = VK_FogPassPipeline( !twoSided, polygonOffset, b.alphaFunc != 0 );
+		b.styleSet = VK_NULL_HANDLE;
+		b.fogOverride = 0;
+		b.stageIndex = (int)passes.size();
 		s_worldSurfaces.push_back( b );
 	}
 }
@@ -3290,8 +3367,8 @@ static void VK_GroupWorldSurfacesByState( std::vector<uint32_t> &indexes )
 		size_t animFrameCount;
 		float animFreq, scrollS, scrollT, scaleS, scaleT, turb[3], stageColor[4];
 		uint32_t stageFlags;
-		int blendMode, alphaFunc, fogIndex, fogOverride, deformGroup, bmodel, stageIndex, lightStyle, styleLayer, sumStyles[MAXLIGHTMAPS - 1];
-		uint8_t vertexLit, envMap, depthWrite, twoSided, rgbWave, alphaWave, forceSight, pad;
+		int blendMode, alphaFunc, fogIndex, fogOverride, deformGroup, bmodel, stageIndex, lightStyle, styleLayer, fogFade, sumStyles[MAXLIGHTMAPS - 1];
+		uint8_t vertexLit, envMap, depthWrite, twoSided, rgbWave, alphaWave, forceSight, foggedLast, fogPass;
 	};
 	std::vector<int> groupOrder;							// groupIds in first-appearance order
 	std::unordered_map<int, std::string> groupKeys;
@@ -3319,6 +3396,7 @@ static void VK_GroupWorldSurfacesByState( std::vector<uint32_t> &indexes )
 		k.bmodel = b.bmodel; k.stageIndex = b.stageIndex;
 		k.vertexLit = b.vertexLit; k.envMap = b.envMap; k.depthWrite = b.depthWrite; k.twoSided = b.twoSided;
 		k.rgbWave = b.rgbWave; k.alphaWave = b.alphaWave; k.forceSight = b.forceSight;
+		k.foggedLast = b.foggedLast; k.fogPass = b.fogPass; k.fogFade = b.fogFade;
 		auto it = groupKeys.find( b.groupId );
 		if ( it == groupKeys.end() )
 		{
@@ -5553,6 +5631,10 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			// depth 0); from inside it fogs by distance.
 			return;
 		}
+		if ( batch.fogPass && ( vk.glowPass || !( s_laGoggles || ( batch.fogIndex >= 0 && batch.fogIndex != s_globalFogIndex ) ) ) )
+		{
+			return;	// not in a fog volume
+		}
 		if ( batch.lightStyle >= 0 && !( s_styleColors[batch.lightStyle][0] | s_styleColors[batch.lightStyle][1] |
 			s_styleColors[batch.lightStyle][2] ) )
 		{
@@ -5705,9 +5787,22 @@ static void VK_RenderSceneView( const refdef_t *fd )
 
 		if ( VK_SurfaceFogPush( batch.fogIndex, next.fogColor, next.fogColor[3], next.fogStart[0] ) )
 		{
+			if ( batch.fogFade >= 0 )
+			{
+				VK_FadeByFog( next, batch.fogFade );
+			}
+			else if ( batch.foggedLast )
+			{
+				VK_TakeVolumeFog( next );
+			}
+			else if ( batch.fogPass )
+			{
+				next.fogStart[0] = 0.0f;	// the volume's fog alone
+				next.lightDirPacked |= 128u << 24;
+			}
 			// A multi-stage pass may fog toward black or white instead
 			// (WorldSurfaceBatch::fogOverride).
-			if ( batch.fogOverride != 0 )
+			if ( batch.fogOverride != 0 && batch.fogFade < 0 )
 			{
 				const float v = batch.fogOverride == 2 ? 1.0f : 0.0f;
 				next.fogColor[0] = next.fogColor[1] = next.fogColor[2] = v;
