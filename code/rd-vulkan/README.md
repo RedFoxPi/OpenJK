@@ -8184,5 +8184,12 @@ gone in the fog, most of all in its middle; with `r_drawfog 0` it is as bright
 as here. That fits GL fog worked out per vertex, both ends being far away
 (deduced, not proven in the driver); here it is worked out per pixel.
 
+The 114 camera scripts that are not openings (`runscript`, 17 seconds each) and
+21 fights (ten saber fighters, troopers, every heavy weapon) showed nothing
+further to fix. Fights run the same course for a while, three or four frames
+apart, and then drift, so those were compared by eye. Seen there: in vjun2's
+ending the light of an explosion leaves out part of the floor in rdsp-vanilla,
+with a hard edge; here the floor is lit throughout.
+
 What else remains is timing: some scripts start two or three frames apart, and
 vanilla now and then leaves a single black frame at the end of a cutscene.
