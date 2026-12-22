@@ -101,7 +101,7 @@
       "binary": "sp",
       "map": "t3_rift",
       "wait_ms": 4000,
-      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 90, "cg_thirdPersonRange": 140},
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 90, "cg_thirdPersonRange": 140, "con_notifytime": 0},
       "commands": ["helpusobi 1", "setviewpos 2261 6820 2900 270", "waittime 1500", "fx play env/med_explode", "waittime 1100"],
       "notes": "An explosion effect (fx play env/med_explode): FX particles whose shader is script-only and multi-stage (gfx/exp/explosion1 and friends: two additive, cross-fading oneshotanimMap stages), drawn stage by stage; sparks; the effect's dynamic light on the rock."
     },

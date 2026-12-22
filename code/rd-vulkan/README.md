@@ -6433,6 +6433,33 @@ its screenshot later in game time, after the game had removed the corpse.
 That looked like a missing body in rd-vulkan. `capture.py` now sets
 `helpusobi` for `load` scenes too; see tests/render-regression/README.md.
 
+## Lightmap and texture stages drawn as one
+
+rd-vanilla's `CollapseMultitexture` turns a shader's first two stages into
+one when the second multiplies onto the first: `$lightmap` and then the
+texture with `blendFunc GL_DST_COLOR GL_ZERO`, or the reverse. rd-vulkan
+drew two passes. Without fog that's the same picture. In a map's global fog
+it isn't: each pass was fogged, the second one toward black, which took most
+of the first one's fog away again, so distant surfaces came out too dark (a
+beam 300 units away on hoth2: 10 instead of 35 of 255).
+
+`VK_CollapsesWithLightmap` (tr_world.cpp) now applies vanilla's conditions,
+and `VK_AddWorldStageBatches` draws the pair as one pass of texture *
+lightmap. Surfaces with several light styles keep separate passes, as in
+vanilla. Two image stages (some shaders on kor1, kor2, t1_danger,
+t1_surprise, t3_bounty and t3_hevil) are still drawn as two passes; none of
+those maps has a global fog.
+
+Seven maps have a global fog and such surfaces: hoth2, hoth3, t1_rail,
+t2_trip, t3_rift, taspir1 and vjun1.
+
+**Verified:** the hoth2 beams now have vanilla's values, and the t2_rancor
+and t3_rift scenes are closer to vanilla (t3_rift_vidrestart: mean
+difference 0.13 to 0.04). It is faster too, one pass less per surface
+(1920x1080, Intel HD 620, median ms per frame, before / after / vanilla):
+yavin1 8.10 / 7.78 / 7.67, t2_rancor 3.40 / 2.77 / 10.50, t3_rift
+2.90 / 2.48 / 11.85, hoth2 3.70 / 3.68 / 12.64.
+
 ## Screenshot readback on demand
 
 A presented image belongs to the presentation engine, so a frame that may

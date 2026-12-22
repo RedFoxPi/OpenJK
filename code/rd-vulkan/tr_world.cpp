@@ -1839,6 +1839,7 @@ struct WorldStagePass
 	std::vector<image_t *> frames;	// empty for $lightmap/$whiteimage
 	bool blend;			// stage blend, after the by-vertex collapse
 	bool exactVertex;	// rgb+alpha from the vertex colour (by-vertex collapse)
+	int index;			// the stage's place in the script
 };
 
 // Resolves a shader's parsed stages into drawable passes for one surface,
@@ -1866,7 +1867,7 @@ static void VK_BuildWorldStagePasses( const std::vector<vkShaderStage_t> &stages
 	for ( size_t i = 0; i < stages.size(); i++ )
 	{
 		const vkShaderStage_t &stage = stages[i];
-		WorldStagePass pass = { &stage, {}, stage.blend, false };
+		WorldStagePass pass = { &stage, {}, stage.blend, false, (int)i };
 		if ( byVertex && lmStage == 0 )
 		{
 			if ( i == 0 )
@@ -1954,6 +1955,48 @@ static int VK_StageFogOverride( const WorldStagePass &pass, int index, bool next
 		return 1;
 	}
 	return 0;
+}
+
+static bool VK_IsFilterBlend( const vkShaderStage_t &st )
+{
+	return ( st.srcBlend == VK_BLEND_FACTOR_DST_COLOR && st.dstBlend == VK_BLEND_FACTOR_ZERO ) ||
+		( st.srcBlend == VK_BLEND_FACTOR_ZERO && st.dstBlend == VK_BLEND_FACTOR_SRC_COLOR );
+}
+
+// rd-vanilla's CollapseMultitexture for a `$lightmap` stage and an image
+// stage, in either order: the first two stages become one, texture *
+// lightmap, when the second multiplies onto the first and they agree in
+// everything but their blend. In fog the picture depends on it: one stage is
+// fogged once, in the fog's colour, where two would each be fogged and the
+// second (toward black) would take the first one's fog away again.
+static bool VK_CollapsesWithLightmap( const std::vector<WorldStagePass> &passes )
+{
+	if ( passes.size() < 2 || passes[0].index != 0 || passes[1].index != 1 || passes[0].exactVertex || passes[1].exactVertex )
+	{
+		return false;
+	}
+	const vkShaderStage_t &a = *passes[0].stage, &b = *passes[1].stage;
+	const bool lightmapFirst = a.mapType == STAGEMAP_LIGHTMAP;
+	if ( lightmapFirst == ( b.mapType == STAGEMAP_LIGHTMAP ) )
+	{
+		return false;
+	}
+	const vkShaderStage_t &lightmap = lightmapFirst ? a : b, &image = lightmapFirst ? b : a;
+	if ( image.mapType != STAGEMAP_IMAGE || !lightmap.texMods.empty() || lightmap.turbAmplitude != 0.0f )
+	{
+		return false;
+	}
+	if ( !passes[1].blend || !VK_IsFilterBlend( b ) || ( passes[0].blend && !VK_IsFilterBlend( a ) ) )
+	{
+		return false;
+	}
+	if ( a.alphaFunc != b.alphaFunc || a.glow != b.glow || a.rgbGen != b.rgbGen || a.alphaGen != b.alphaGen ||
+		a.alphaGenExplicit != b.alphaGenExplicit )
+	{
+		return false;
+	}
+	// Waves would have to be equal too; no shader has a pair of them.
+	return a.rgbGen != STAGECOLOR_WAVE && a.alphaGen != STAGECOLOR_WAVE;
 }
 
 static VkDescriptorSet VK_GetStageDescriptorSet( image_t *diffuse, image_t *lightmap, bool clamp )
@@ -2750,8 +2793,7 @@ static image_t *VK_WorldDlightImage( const std::vector<WorldStagePass> &passes, 
 		bool opaque = !pass.blend;
 		if ( !opaque && k == 1 && !passes[0].blend && passes[0].stage->mapType == STAGEMAP_LIGHTMAP )
 		{
-			opaque = ( st.srcBlend == VK_BLEND_FACTOR_DST_COLOR && st.dstBlend == VK_BLEND_FACTOR_ZERO ) ||
-				( st.srcBlend == VK_BLEND_FACTOR_ZERO && st.dstBlend == VK_BLEND_FACTOR_SRC_COLOR );
+			opaque = VK_IsFilterBlend( st );
 		}
 		if ( opaque )
 		{
@@ -2764,9 +2806,12 @@ static image_t *VK_WorldDlightImage( const std::vector<WorldStagePass> &passes, 
 
 // Appends one WorldSurfaceBatch per pass of a multi-stage surface - see
 // WorldSurfaceBatch's multi-stage fields. lightmap is the surface's own
-// lightmap image (s_whiteLightmap without one).
+// lightmap image (s_whiteLightmap without one). lightStyles: it has more
+// than one light style, so vanilla has a stage for each of them between the
+// lightmap and the image, and collapses nothing.
 static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, const char *shaderName, int groupId,
-	uint32_t firstIndex, uint32_t indexCount, const float mins[3], const float maxs[3], int fogIndex, image_t *lightmap )
+	uint32_t firstIndex, uint32_t indexCount, const float mins[3], const float maxs[3], int fogIndex, image_t *lightmap,
+	bool lightStyles )
 {
 	const bool twoSided = VK_GetShaderTwoSided( shaderName );
 	const bool polygonOffset = VK_GetShaderPolygonOffset( shaderName );
@@ -2777,10 +2822,15 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		( first.stage->srcBlend == VK_BLEND_FACTOR_ONE && first.stage->dstBlend == VK_BLEND_FACTOR_ONE ) ? BLEND_ADDITIVE : BLEND_ALPHA;
 	const bool groupDepthWrite = first.blend && first.stage->depthWrite;
 
-	for ( size_t k = 0; k < passes.size(); k++ )
+	const bool collapse = !lightStyles && VK_CollapsesWithLightmap( passes );
+	for ( size_t k = collapse ? 1 : 0; k < passes.size(); k++ )
 	{
-		const WorldStagePass &pass = passes[k];
-		const vkShaderStage_t &st = *pass.stage;
+		// The collapsed pair (drawn at k == 1) blends and is fogged as its
+		// first stage; everything else comes from its image stage.
+		const bool collapsed = collapse && k == 1;
+		const WorldStagePass &pass = passes[collapsed ? 0 : k];
+		const WorldStagePass &imagePass = collapsed && pass.stage->mapType == STAGEMAP_LIGHTMAP ? passes[1] : pass;
+		const vkShaderStage_t &st = *imagePass.stage;
 		WorldSurfaceBatch b = {};
 		b.firstIndex = firstIndex;
 		b.indexCount = indexCount;
@@ -2807,7 +2857,8 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		b.twoSided = twoSided;
 		// Depth is written by unblended stages, and by blended ones only
 		// with `depthWrite` - rd-vanilla's GLS_DEPTHMASK_TRUE rule.
-		b.pipeline = VK_GetWorldStagePipeline( pass.blend, st.srcBlend, st.dstBlend, !pass.blend || st.depthWrite, !twoSided,
+		b.pipeline = VK_GetWorldStagePipeline( pass.blend, pass.stage->srcBlend, pass.stage->dstBlend,
+			!pass.blend || pass.stage->depthWrite, !twoSided,
 			polygonOffset, false, st.alphaFunc != 0 );
 		b.stage = &st;
 		b.groupId = groupId;
@@ -2851,10 +2902,10 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		}
 
 		const bool nextIsLightmap = k + 1 < passes.size() && passes[k + 1].stage->mapType == STAGEMAP_LIGHTMAP;
-		b.fogOverride = VK_StageFogOverride( pass, (int)k, nextIsLightmap );
+		b.fogOverride = VK_StageFogOverride( pass, collapsed ? 0 : (int)k, !collapsed && nextIsLightmap );
 
-		// The shared world.frag computes texture * lightmap * colour, so an
-		// image stage pairs its image with a white lightmap, a $lightmap
+		// The shared world.frag computes texture * lightmap * colour: a
+		// collapsed pair is just that. Otherwise an image stage pairs its image with a white lightmap, a $lightmap
 		// stage pairs a white image with the surface's lightmap (sampled
 		// with the lightmap UVs), and $whiteimage is white * white.
 		if ( st.mapType == STAGEMAP_LIGHTMAP )
@@ -2870,9 +2921,9 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 			// Image, animMap frames, or a video's scratch image (clamped,
 			// like rd-vanilla's GL_CLAMP scratch images).
 			const bool clamp = st.clamp || st.mapType == STAGEMAP_VIDEO;
-			for ( image_t *frame : pass.frames )
+			for ( image_t *frame : imagePass.frames )
 			{
-				b.animFrames.push_back( VK_GetStageDescriptorSet( frame, s_whiteLightmap, clamp ) );
+				b.animFrames.push_back( VK_GetStageDescriptorSet( frame, collapsed ? lightmap : s_whiteLightmap, clamp ) );
 			}
 			b.descriptorSet = b.animFrames[0];
 			if ( b.animFrames.size() > 1 )
@@ -4058,7 +4109,8 @@ void RE_LoadWorldMap( const char *name )
 		if ( multiStage )
 		{
 			VK_AddWorldStageBatches( stagePasses, shaders[surf.shaderNum].shader, i, firstIndex,
-				(uint32_t)( cpuIndexes.size() - firstIndex ), mins, maxs, fogIndex, lightmap );
+				(uint32_t)( cpuIndexes.size() - firstIndex ), mins, maxs, fogIndex, lightmap,
+				surf.lightmapStyles[1] < LS_UNUSED );
 			if ( !surfaceModel[i] )
 			{
 				VK_BuildWorldSurfaceSprites( *scriptStages, cpuVerts, cpuIndexes, firstIndex, fogIndex );
