@@ -5031,7 +5031,8 @@ spawned C-3PO shows the gold chrome layer close to vanilla's.
 has been added since): stages with `alphaGen lightingSpecular`/`dot`,
 `videoMap`, `surfaceSprites`, `tcGen vector`, and `tcMod rotate/stretch/
 transform`. Extra
-lightmap-style stages vanilla adds for light styles aren't generated.
+lightmap-style stages vanilla adds for light styles weren't generated then
+(see "Light styles on walls").
 `rgbGen lightingDiffuse` on world geometry is still drawn as identity (see
 "`rgbGen lightingDiffuse` investigated and declined").
 
@@ -6432,6 +6433,35 @@ so `capture.py` didn't set `helpusobi`. The load then reset the cheat cvar
 its screenshot later in game time, after the game had removed the corpse.
 That looked like a missing body in rd-vulkan. `capture.py` now sets
 `helpusobi` for `load` scenes too; see tests/render-regression/README.md.
+
+## Light styles on walls
+
+Lights that flicker, pulse or can be switched have a style of their own, and
+the walls they reach carry extra light data per style. rd-vulkan drew style 0
+only. That hits t3_bounty hardest (2883 surfaces, whole rooms too dark),
+then kor2, t1_fatal, t3_stamp and kor1.
+
+- **Lightmapped surfaces** (`VK_AddLightStylePasses`), as in vanilla's
+  `FinishShader`: after the lightmap stage one more per further style, added
+  in the style's current colour, sampled with that lightmap's own
+  coordinates. A light that's off is skipped.
+- **Vertex-lit surfaces** (`VK_FinalVertexColor`), as in vanilla's
+  `ComputeFinalVertexColor`: the sum of every style's baked colour times its
+  current one. Recomputed only when a style changes.
+
+`VK_PlaceStyledSurfaces` puts the vertices of these surfaces together at the
+end of the world's, so one vertex offset reaches each lightmap's copy (or
+the relit one) and draws still merge.
+
+Vertex-lit surfaces also got vanilla's rounding, `c * 255 >> 8`, a step
+darker than before.
+
+**Verified** with the closest frames of short series: eight views on
+t3_bounty, t1_fatal and kor2, mean difference to vanilla 1.3 - 23.0 before
+and 0.02 - 0.25 now. Lights switched by `use <target>` on t3_bounty, t1_fatal
+and t3_stamp match in each state (0.01 - 0.12). No validation messages.
+t3_bounty at 1920x1080 (Intel HD 620, median ms per frame): 2.62 before,
+4.29 now, vanilla 4.19.
 
 ## Lightmap and texture stages drawn as one
 

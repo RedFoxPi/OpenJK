@@ -167,6 +167,24 @@
       "notes": "The DEMP2 alternate fire's shell, bright at its rim and clear in the middle (RF_VOLUMETRIC)."
     },
     {
+      "id": "sp_t3_bounty_lights",
+      "binary": "sp",
+      "map": "t3_bounty",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0, "con_notifytime": 0},
+      "script": ["notarget", "noclip", "cam_disable", "waittime 500", "cam_disable", "waittime 100", "setviewpos 519 1908 462 90", "waittime 600", "use bomb2_Lightson", "waittime 300"],
+      "notes": "Vertex-lit walls with several light styles, after switching one of the lights on: their colours are summed from the styles again."
+    },
+    {
+      "id": "sp_t1_fatal_lights",
+      "binary": "sp",
+      "map": "t1_fatal",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0, "con_notifytime": 0},
+      "script": ["notarget", "noclip", "cam_disable", "waittime 500", "cam_disable", "waittime 100", "setviewpos 204 -2442 4630 180", "waittime 600", "waittime 300"],
+      "notes": "Lightmapped walls with a second light style: its lightmap added on top of the first one's."
+    },
+    {
       "id": "sp_t2_rancor_shadows",
       "binary": "sp",
       "map": "t2_rancor",

@@ -139,7 +139,7 @@ failure in a single scene can still be a capture flake (a view that
 hadn't fully settled once). Re-run `check` before investigating; a real
 regression fails again, in the same place.
 
-**Scenes for newer rd-vulkan features** (31 SP scenes now): a sky portal
+**Scenes for newer rd-vulkan features** (33 SP scenes now): a sky portal
 (`sp_yavin1b_portal`), the force push refraction (`sp_t3_rift_push`),
 stencil shadows (`sp_t2_rancor_shadows`), the character menu's 3D model
 (`sp_charmenu`), save and load in one run (`sp_t3_rift_saveload`), three
@@ -174,6 +174,9 @@ it (mean 1.72/0.50).
 Entity effects (`renderfx` flags), all in first person on t2_rancor: the
 force pull bubble (`sp_t2_rancor_pull`), a character burnt by the disruptor
 (`sp_t2_rancor_disintegrate`) and the DEMP2's shell (`sp_t2_rancor_demp2`).
+
+Walls lit by several light styles: vertex-lit after a light is switched on
+(`sp_t3_bounty_lights`) and lightmapped (`sp_t1_fatal_lights`).
 
 **Scenes don't inherit each other's settings.** The engine saves archived
 cvars (`seta`) to `openjk*.cfg` in the homepath, which all scenes of a run
