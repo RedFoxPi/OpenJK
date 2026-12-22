@@ -42,6 +42,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 #include "tr_local.h"
 #include "../rd-common/mdx_format.h"
+#include <functional>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -109,6 +110,8 @@ struct GhoulSurfaceDraw
 	std::vector<ModelStagePass> stagePasses;
 	// Casts a stencil shadow: vanilla's shader->sort == SS_OPAQUE.
 	bool shadowCaster = false;
+	// Drawn after the solid surfaces (VK_ShaderSortsLate).
+	bool late = false;
 	// Its single pass is a `glow` stage (the dynamic glow pass draws it).
 	bool glow = false;
 	// The shader draws both faces (`cull none`/`twosided`/`disable`,
@@ -504,6 +507,7 @@ struct CustomShaderDraw
 {
 	std::vector<ModelStagePass> passes;
 	const std::vector<vkDeform_t> *deforms = nullptr;
+	bool late = false;	// VK_ShaderSortsLate
 };
 static std::unordered_map<qhandle_t, CustomShaderDraw> s_customShaderDraws;
 
@@ -844,6 +848,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 			m.draw.stagePasses = std::move( stagePasses );
 			m.draw.shadowCaster = VK_GetShaderBlendMode( shaderName->c_str() ) == BLEND_OPAQUE;
 			m.draw.glow = VK_ShaderHasGlow( shaderName->c_str() );
+			m.draw.late = VK_ShaderSortsLate( shaderName->c_str() );
 		}
 		return m;
 	};
@@ -1148,6 +1153,7 @@ int VK_LoadMD3Model( const char *fileName )
 				drawSurfaces.push_back( { descriptorSet, firstIndex, (uint32_t)surf->numTriangles * 3, -1,
 					VK_ShaderUsesEntityLighting( shaders[0].name ), VK_GetShaderAlphaFunc( shaders[0].name ),
 					VK_ShaderUsesEntityColor( shaders[0].name ), std::move( stagePasses ) } );
+				drawSurfaces.back().late = VK_ShaderSortsLate( shaders[0].name );
 			}
 			// No image resolved - skip rather than draw an opaque white quad,
 			// same call as tr_world.cpp's RE_LoadWorldMap and VK_LoadGhoul2Model
@@ -3270,6 +3276,7 @@ static const CustomShaderDraw *VK_GetCustomShaderDraw( qhandle_t hShader )
 		image_t *img = vk.images[hShader];
 		VK_BuildModelStagePasses( img->name.c_str(), draw.passes, 1 );
 		draw.deforms = VK_GetShaderDeforms( img->name.c_str() );
+		draw.late = VK_ShaderSortsLate( img->name.c_str() );
 		if ( draw.passes.empty() && !img->alias )
 		{
 			ModelStagePass pass;
@@ -3879,6 +3886,22 @@ static void VK_DrawGhoul2Gore( VkCommandBuffer cmd, const vkWorldPushConstants_t
 
 static std::vector<refEntity_t> s_distortionEntities;
 
+// Model surfaces that rd-vanilla sorts behind the solid ones, in entity
+// order: recorded by VK_DrawGhoul2Entities, drawn by VK_DrawLateModelDraws.
+static std::vector<std::function<void( VkCommandBuffer, const float *, const refdef_t * )>> s_lateModelDraws;
+
+static bool VK_EntityFades( const refEntity_t &ent )
+{
+	return ( ent.renderfx & ( RF_ALPHA_FADE | RF_FORCE_ENT_ALPHA ) ) != 0;
+}
+
+enum modelPart_t
+{
+	MODEL_ALL,
+	MODEL_SOLID,	// the surfaces that sort with the solid ones; records the rest
+	MODEL_LATE,		// the rest
+};
+
 // A static (.md3) model entity - see VulkanStaticModel's comment (this
 // file) for what this is and the confirmed real-world case it fixes
 // (vjun1's cockpit interior). Reuses the exact same entity-matrix/push-
@@ -3888,7 +3911,7 @@ static std::vector<refEntity_t> s_distortionEntities;
 // stageImageOverride: replaces the custom shader's stage images (the
 // RF_DISTORTION screen copy). False if there was nothing to draw.
 static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, const refdef_t *fd, const refEntity_t &ent,
-	VkDescriptorSet stageImageOverride )
+	VkDescriptorSet stageImageOverride, modelPart_t part = MODEL_ALL )
 {
 	// The entity's shader time, as vanilla's backEnd.refdef.floatTime for
 	// it: the scene's time less the entity's shaderTime (an effect's start).
@@ -3902,6 +3925,28 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	if ( model.surfaces.empty() )
 	{
 		return false;
+	}
+	// customShader: its stages on every surface (deforms aren't
+	// applied - static models share one vertex buffer).
+	const CustomShaderDraw *staticCustom = ent.customShader ? VK_GetCustomShaderDraw( ent.customShader ) : nullptr;
+	auto isLate = [&]( const GhoulSurfaceDraw &surface )
+	{
+		return VK_EntityFades( ent ) || ( staticCustom ? staticCustom->late : surface.late );
+	};
+	if ( part == MODEL_SOLID )
+	{
+		const size_t late = std::count_if( model.surfaces.begin(), model.surfaces.end(), isLate );
+		if ( late )
+		{
+			s_lateModelDraws.push_back( [ent]( VkCommandBuffer lateCmd, const float *lateMvp, const refdef_t *lateFd )
+			{
+				VK_DrawStaticModelEntity( lateCmd, lateMvp, lateFd, ent, VK_NULL_HANDLE, MODEL_LATE );
+			} );
+		}
+		if ( late == model.surfaces.size() )
+		{
+			return true;
+		}
 	}
 
 	float staticModel_[16] = {};
@@ -3947,9 +3992,6 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	VkDeviceSize vertexOffset = 0;
 	vkCmdBindVertexBuffers( cmd, 0, 1, &model.vertexBuffer, &vertexOffset );
 	vkCmdBindIndexBuffer( cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
-	// customShader: its stages on every surface (deforms aren't
-	// applied - static models share one vertex buffer).
-	const CustomShaderDraw *staticCustom = ent.customShader ? VK_GetCustomShaderDraw( ent.customShader ) : nullptr;
 	std::vector<ModelStagePass> overridden;
 	if ( staticCustom && stageImageOverride )
 	{
@@ -3977,6 +4019,10 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	}
 	for ( const GhoulSurfaceDraw &surface : model.surfaces )
 	{
+		if ( part != MODEL_ALL && isLate( surface ) != ( part == MODEL_LATE ) )
+		{
+			continue;
+		}
 		if ( !surface.stagePasses.empty() )
 		{
 			VK_DrawModelStagePasses( cmd, staticPush, staticLight, surface.stagePasses, surface.indexCount, surface.firstIndex,
@@ -4820,8 +4866,22 @@ void VK_DrawBurningEntities( void )
 	s_burnGhoulDraws.clear();
 }
 
+void VK_DrawLateModelDraws( const float *mvp, const refdef_t *fd )
+{
+	if ( vk.frameActive && !s_lateModelDraws.empty() )
+	{
+		for ( const auto &draw : s_lateModelDraws )
+		{
+			draw( vk.activeCommandBuffer, mvp, fd );
+		}
+		VK_ApplyEntityDepthRange( vk.activeCommandBuffer, 0 );
+	}
+	s_lateModelDraws.clear();
+}
+
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 {
+	s_lateModelDraws.clear();
 	s_burnGhoulDraws.clear();
 	// rd-vanilla animates at G2API_GetTime too (RB_SurfaceGhoul's
 	// currentTime), not at the refdef's own time.
@@ -4841,7 +4901,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 	// Fading entities last, as vanilla sorts them (R_AddEntitySurfaces):
 	// they blend with what is drawn behind them.
 	std::stable_partition( s_sceneEntities.begin(), s_sceneEntities.end(),
-		[]( const refEntity_t &ent ) { return !( ent.renderfx & ( RF_ALPHA_FADE | RF_FORCE_ENT_ALPHA ) ); } );
+		[]( const refEntity_t &ent ) { return !VK_EntityFades( ent ); } );
 
 	// The view the vanilla Ghoul2 core culls and picks LODs against.
 	G2Core_SetView( *fd, VK_GetDistanceCull() );
@@ -4896,7 +4956,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				s_distortionEntities.push_back( ent );
 				continue;
 			}
-			if ( VK_DrawStaticModelEntity( cmd, mvp, fd, ent, VK_NULL_HANDLE ) )
+			if ( VK_DrawStaticModelEntity( cmd, mvp, fd, ent, VK_NULL_HANDLE, vk.glowPass ? MODEL_ALL : MODEL_SOLID ) )
 			{
 				drawnStaticModelCount++;
 			}
@@ -5111,6 +5171,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				continue;
 			}
 
+			std::vector<GlowGhoulDraw> lateSurfaces;
 			for ( const GhoulSurfaceDraw &surface : drawLod.surfaces )
 			{
 				// Visibility: VK_GetGhoul2VisibleSurfaces.
@@ -5134,6 +5195,13 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 						entityLight, ent.renderfx, shaderSeconds, &custom->passes, &surface } );
 					continue;
 				}
+				if ( VK_EntityFades( ent ) || ( custom ? custom->late : surface.late ) )
+				{
+					lateSurfaces.push_back( { skinSlot.buffer, skinSlot.offset, drawLod.indexBuffer, entityPush,
+						entityLight, ent.renderfx, shaderSeconds, custom ? &custom->passes
+							: !surface.stagePasses.empty() ? &surface.stagePasses : nullptr, &surface } );
+					continue;
+				}
 				if ( custom )
 				{
 					VK_DrawModelStagePasses( cmd, entityPush, entityLight, custom->passes, surface.indexCount, surface.firstIndex,
@@ -5151,8 +5219,29 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 					0, 1, &surface.descriptorSet, 0, nullptr );
 				vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
 			}
+			if ( !lateSurfaces.empty() )
+			{
+				s_lateModelDraws.push_back( [lateSurfaces]( VkCommandBuffer lateCmd, const float *, const refdef_t * )
+				{
+					VK_DrawRecordedGhoulDraws( lateCmd, lateSurfaces );
+				} );
+			}
 			G2Core_CollectGore( g2Instance, lodIndex, visibleSurfaces, goreDraws );
-			if ( !goreDraws.empty() )
+			if ( !goreDraws.empty() && VK_EntityFades( ent ) )
+			{
+				// On the body, which is drawn late.
+				const Ghoul2DrawLod *lod = &drawLod;
+				const WorldVertex *skinned = skinSlot.verts;
+				const int renderfx = ent.renderfx;
+				s_lateModelDraws.push_back( [entityPush, entityLight, lod, skinned, goreDraws, shaderSeconds, renderfx]
+					( VkCommandBuffer lateCmd, const float *, const refdef_t * )
+				{
+					VK_ApplyEntityDepthRange( lateCmd, renderfx );
+					vkWorldPushConstants_t push = entityPush;
+					VK_DrawGhoul2Gore( lateCmd, push, entityLight, *lod, skinned, goreDraws, shaderSeconds );
+				} );
+			}
+			else if ( !goreDraws.empty() )
 			{
 				VK_DrawGhoul2Gore( cmd, entityPush, entityLight, drawLod, skinSlot.verts, goreDraws, shaderSeconds );
 			}

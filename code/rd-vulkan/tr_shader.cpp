@@ -1960,6 +1960,26 @@ bool VK_ShaderHasFogPass( const char *name )
 	return stages && ( stages->empty() || !( *stages )[0].blend || ( *stages )[0].depthWrite );
 }
 
+// Whether the shader sorts behind rd-vanilla's SS_SEE_THROUGH, by the same
+// rules: such surfaces are drawn once everything solid is down. Unlike
+// VK_ShaderHasFogPass, a name without a script counts as solid.
+bool VK_ShaderSortsLate( const char *name )
+{
+	VK_LoadShaderScripts();
+
+	auto it = s_shaderSortsEarly.find( VK_StripShaderNameExtension( name ) );
+	if ( it != s_shaderSortsEarly.end() )
+	{
+		return !it->second;
+	}
+	if ( VK_GetShaderPolygonOffset( name ) )
+	{
+		return false;
+	}
+	const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( name );
+	return stages && !stages->empty() && ( *stages )[0].blend && !( *stages )[0].depthWrite;
+}
+
 bool VK_GetShaderTwoSided( const char *name )
 {
 	VK_LoadShaderScripts();

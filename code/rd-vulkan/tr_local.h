@@ -677,6 +677,9 @@ void RE_AddPolyToScene( qhandle_t hShader, int numVerts, const polyVert_t *verts
 void RE_AddLightToScene( const vec3_t org, float intensity, float r, float g, float b );
 qboolean RE_GetLighting( const vec3_t origin, vec3_t ambientLight, vec3_t directedLight, vec3_t lightDir );
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd );
+// The blended surfaces and fading entities VK_DrawGhoul2Entities left out:
+// after the world's blended surfaces.
+void VK_DrawLateModelDraws( const float *mvp, const refdef_t *fd );
 // RF_DISTORTION entities, deferred by VK_DrawGhoul2Entities: last in a scene.
 // Disintegrating characters' burning shell, before the distortion entities.
 void VK_DrawBurningEntities( void );
@@ -839,6 +842,8 @@ bool VK_GetShaderPolygonOffset( const char *name );
 // rd-vanilla's shader.fogPass: the shader sorts no later than see-through
 // surfaces, so it's fogged toward the fog colour (later ones only fade).
 bool VK_ShaderHasFogPass( const char *name );
+// The shader sorts behind the solid surfaces (blended, no depth writes).
+bool VK_ShaderSortsLate( const char *name );
 const char *VK_GetShaderSkyBox( const char *name );
 
 // One stage of a shader script, parsed in full (VK_GetShaderStages,

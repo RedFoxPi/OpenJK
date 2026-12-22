@@ -5283,6 +5283,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	{
 		VK_DrawGhoul2Entities( mvp, fd );
 		VK_DrawStencilShadows( mvp );
+		VK_DrawLateModelDraws( mvp, fd );
 		VK_DrawScenePolys( mvp, fd );
 		VK_DrawBurningEntities();
 		VK_DrawDistortionEntities( mvp, fd, viewport, scissor );
@@ -6118,7 +6119,47 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		}
 	}
 
-	bool spritesDrawn = false;
+	// Everything else solid once the opaque world surfaces are down: surface
+	// sprites, inline models, their dynamic lights, then the models and
+	// shadows. The world's blended surfaces come after it, as rd-vanilla's
+	// shader sort has it - they write no depth, so a model drawn later would
+	// cover the foliage, glass or water in front of it.
+	bool solidDone = false;
+	auto finishSolid = [&]()
+	{
+		solidDone = true;
+		drawSkyOverWorld();
+		flushPending();
+		const VkDeviceSize zero = 0;
+		if ( deformBufferBound )
+		{
+			vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
+			deformBufferBound = false;
+		}
+		if ( !vk.glowPass )
+		{
+			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, viewPush, worldPush );
+		}
+		boundSet = VK_NULL_HANDLE;
+		drawBrushEntities( false );
+		if ( vk.glowPass )
+		{
+			return;	// its models: at the end
+		}
+		drawDlights();
+		flushPending();
+		// Models (tr_model.cpp): same mvp and viewport, each entity's own
+		// matrix on top.
+		VK_DrawGhoul2Entities( mvp, fd );
+		VK_DrawStencilShadows( mvp );
+		// Back to the world's state, as after the sky.
+		vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
+		vkCmdBindIndexBuffer( cmd, s_worldIndexBuffer, 0, VK_INDEX_TYPE_UINT32 );
+		deformBufferBound = false;
+		boundSet = VK_NULL_HANDLE;
+		memset( &worldPush, 0xff, sizeof( worldPush ) );
+	};
+
 	int drawnCount = 0;
 	for ( const VisibleBatch &visible : pvsView.batches )
 	{
@@ -6137,51 +6178,16 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		{
 			drawSkyOverWorld();
 		}
-		if ( !spritesDrawn && batch.blendMode != BLEND_OPAQUE )
+		if ( !solidDone && batch.blendMode != BLEND_OPAQUE )
 		{
-			drawSkyOverWorld();
-			flushPending();
-			if ( deformBufferBound )
-			{
-				const VkDeviceSize zero = 0;
-				vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
-				deformBufferBound = false;
-			}
-			if ( !vk.glowPass )
-			{
-				VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, viewPush, worldPush );
-			}
-			boundSet = VK_NULL_HANDLE;
-			drawBrushEntities( false );
-			if ( !vk.glowPass )
-			{
-				drawDlights();
-			}
-			spritesDrawn = true;
+			finishSolid();
 		}
 		drawBatch( batch, viewPush, timeSeconds );
 	}
 
-	if ( !spritesDrawn )
+	if ( !solidDone )
 	{
-		drawSkyOverWorld();
-		flushPending();
-		if ( deformBufferBound )
-		{
-			const VkDeviceSize zero = 0;
-			vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
-			deformBufferBound = false;
-		}
-		if ( !vk.glowPass )
-		{
-			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, viewPush, worldPush );
-		}
-		boundSet = VK_NULL_HANDLE;
-		drawBrushEntities( false );
-		if ( !vk.glowPass )
-		{
-			drawDlights();
-		}
+		finishSolid();
 	}
 	drawBrushEntities( true );
 	flushPending();
@@ -6192,19 +6198,15 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			(int)s_worldSurfaces.size() - drawnCount, (int)s_worldSurfaces.size() );
 	}
 
-	// Ghoul2 entities (tr_model.cpp) - drawn while the scene's 3D viewport/
-	// scissor (set above) is still active, same mvp (entities apply their own
-	// model matrix on top of it, see VK_DrawGhoul2Entities). fd->time drives
-	// each entity's live animation frame (VK_GetGhoul2PoseFrame).
-	VK_DrawGhoul2Entities( mvp, fd );
 	if ( vk.glowPass )
 	{
 		// The glow pass (VK_DrawDynamicGlow): models and effects with glow
 		// stages; no shadows, flares, refraction or weather.
+		VK_DrawGhoul2Entities( mvp, fd );
 		VK_DrawScenePolys( mvp, fd );
 		return;
 	}
-	VK_DrawStencilShadows( mvp );
+	VK_DrawLateModelDraws( mvp, fd );
 
 	// Runtime polys (RE_AddPolyToScene) and sprite/oriented-quad entities -
 	// world-space so they use the same mvp directly (no per-entity model

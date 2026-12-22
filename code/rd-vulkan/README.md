@@ -6643,9 +6643,9 @@ Supporting changes:
 - The Ghoul2 LODs keep their index lists on the CPU for building the
   volumes.
 
-Difference: vanilla darkens before its translucent surfaces;
-rd-vulkan draws translucent world surfaces in the world pass, so these are
-darkened too where a shadow falls on them. (Since then rd-vulkan reports
+Vanilla darkens before its translucent surfaces; so does rd-vulkan since
+"Models before the blended surfaces" below (until then translucent world
+surfaces were darkened too where a shadow fell on them). (Since then rd-vulkan reports
 8 stencil bits, for the cloak refraction - see the next section.)
 
 **Verified** with `cg_shadows 2` on t2_rancor and t3_rift against vanilla
@@ -8013,3 +8013,37 @@ independent of any window-manager size-hint negotiation. Comparing the
 resulting screenshots' own pixel dimensions (not just that a file exists)
 is what actually confirms the swapchain was recreated at the new size
 rather than silently kept at the old one.
+
+## Models before the blended surfaces
+
+At the start of yavin1b's cutscene a boulder stood at the top left that
+vanilla doesn't show. Vanilla has it too, but behind a wall of foliage
+(`textures/yavin/tree1`, `GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA`). rd-vulkan drew
+the whole world first, blended surfaces included, then the models. Blended
+surfaces write no depth, so any model behind foliage, glass or water was drawn
+over it.
+
+The order now follows vanilla's shader sort:
+
+1. opaque world surfaces, sky, surface sprites, inline models, dynamic lights;
+2. the models' solid surfaces, then the shadows (`finishSolid` in
+   `VK_RenderSceneView`);
+3. the world's blended surfaces, then those of inline models;
+4. the models' blended surfaces and fading entities (`VK_DrawLateModelDraws`),
+   then polys, sprites and the rest as before.
+
+Whether a model surface is late is `VK_ShaderSortsLate`: an explicit `sort`
+behind `seeThrough`, or a blended first stage without `depthWrite`. Late
+surfaces are recorded while the solid ones are drawn, so a Ghoul2 model is still
+transformed once. Inside step 3 and step 4 nothing is sorted across the two:
+an additive world surface still comes before an alpha-blended model surface,
+where vanilla has them the other way round.
+
+**Verified** on the GPU with the 33 scenes, before and after, against vanilla
+where there is a vanilla picture: every scene that changed moved closer to it,
+for example the stencil shadows 0.42 -> 0.23, projected shadows 0.47 -> 0.26,
+t2_rancor's start 0.21 -> 0.13 and academy1 0.93 -> 0.74; the rest are the same.
+Speed trail and cloaking are level or closer, debris is the same. No validation
+messages. At 1080p yavin1 went from 7.76 to 7.27 ms (vanilla 7.72), presumably as models
+now hide blended surfaces behind them; t2_rancor (2.70, 2.64) and t3_bounty
+(4.38, 4.40) didn't change.
