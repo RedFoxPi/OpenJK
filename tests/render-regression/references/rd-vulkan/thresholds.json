@@ -15,14 +15,14 @@
   "sp_charmenu": {
     "downsample": 4,
     "limits": {
-      "blob": 65,
-      "frac16": 0.0021666666666666666,
+      "blob": 68,
+      "frac16": 0.00225,
       "mean": 0.5
     },
     "noise": {
-      "blob": 26,
-      "frac16": 0.0008666666666666666,
-      "mean": 0.0262
+      "blob": 27,
+      "frac16": 0.0009,
+      "mean": 0.033133333333333334
     }
   },
   "sp_hoth2_cave": {
@@ -85,12 +85,38 @@
       "mean": 0.5
     },
     "noise": {
-      "blob": 3,
-      "frac16": 0.0006666666666666666,
-      "mean": 0.0764
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.039466666666666664
     }
   },
   "sp_t2_rancor_canyon": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_demp2": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_disintegrate": {
     "downsample": 4,
     "limits": {
       "blob": 12,
@@ -156,6 +182,19 @@
     }
   },
   "sp_t2_rancor_protect": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_pull": {
     "downsample": 4,
     "limits": {
       "blob": 12,
