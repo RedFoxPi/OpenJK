@@ -504,6 +504,7 @@ static VkDeviceMemory s_skyVertexBufferMemory = VK_NULL_HANDLE;
 static VkBuffer s_skyIndexBuffer = VK_NULL_HANDLE;
 static VkDeviceMemory s_skyIndexBufferMemory = VK_NULL_HANDLE;
 static bool s_skyLoaded = false;
+static int s_numSkies = 0;	// s_skyFaces has six per sky shader of the map
 // The map's sky surfaces (SURF_SKY): the sky shows through these only, see
 // VK_ProjectSky.
 static const int SKY_SUBDIVISIONS = 8;	// vanilla's, per box side
@@ -512,6 +513,7 @@ static const uint32_t SKY_FACE_INDEXES = SKY_SUBDIVISIONS * SKY_SUBDIVISIONS * 6
 struct SkySurface
 {
 	int surface;	// BSP surface index, for the PVS
+	int sky;	// its sky shader's box: index * 6 into s_skyFaces
 	bool planar;	// culled by its plane like vanilla's faces
 	vec3_t normal;
 	float dist;
@@ -680,6 +682,7 @@ void VK_ShutdownWorld( void )
 	s_skyFaces.clear();
 	s_skySurfaces.clear();
 	s_skyLoaded = false;
+	s_numSkies = 0;
 	s_worldFlares.clear();
 	s_brushModels.clear();
 	s_dlightSurfaces.clear();
@@ -997,8 +1000,10 @@ static void VK_LoadSky( const char *baseName )
 			g = (int)( s_worldFogs[s_globalFogIndex].color[1] * 255.0f + 0.5f );
 			b = (int)( s_worldFogs[s_globalFogIndex].color[2] * 255.0f + 0.5f );
 		}
-		VK_DestroyWorldImage( s_skyFallbackImage );
-		s_skyFallbackImage = VK_CreateSolidImage( "*skyFallback", r, g, b, 255 );
+		if ( !s_skyFallbackImage )
+		{
+			s_skyFallbackImage = VK_CreateSolidImage( "*skyFallback", r, g, b, 255 );
+		}
 		for ( int i = 0; i < 6; i++ )
 		{
 			faces[i] = s_skyFallbackImage;
@@ -1066,11 +1071,15 @@ static void VK_LoadSky( const char *baseName )
 		s_skyFaces.push_back( { descriptorSet, firstIndex, SKY_FACE_INDEXES, { 0, 0, 0 }, { 0, 0, 0 }, false, -1, 0.0f, 0.0f, BLEND_OPAQUE } );
 	}
 
-	VK_UploadDeviceLocalBuffer( cpuVerts.data(), cpuVerts.size() * sizeof( WorldVertex ),
-		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &s_skyVertexBuffer, &s_skyVertexBufferMemory );
-	VK_UploadDeviceLocalBuffer( cpuIndexes.data(), cpuIndexes.size() * sizeof( uint32_t ),
-		VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &s_skyIndexBuffer, &s_skyIndexBufferMemory );
+	if ( !s_skyVertexBuffer )	// the same box for every sky shader
+	{
+		VK_UploadDeviceLocalBuffer( cpuVerts.data(), cpuVerts.size() * sizeof( WorldVertex ),
+			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &s_skyVertexBuffer, &s_skyVertexBufferMemory );
+		VK_UploadDeviceLocalBuffer( cpuIndexes.data(), cpuIndexes.size() * sizeof( uint32_t ),
+			VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &s_skyIndexBuffer, &s_skyIndexBufferMemory );
+	}
 
+	s_numSkies++;
 	s_skyLoaded = true;
 	// "-" is a sky without a box by design (hoth2, vjun1), not missing files:
 	// say so, so the line isn't mistaken for an error (laptop_check.sh's
@@ -3666,7 +3675,7 @@ static bool VK_SurfaceInPVS( int surface )
 // to its grid of cells. Where the map has a gap but no sky surface, nothing
 // is drawn, and the cleared background stays.
 // ---------------------------------------------------------------------------
-static void VK_AddSkySurface( int index, const dsurface_t &surf, const drawVert_t *verts, int numVerts,
+static void VK_AddSkySurface( int index, int skyIndex, const dsurface_t &surf, const drawVert_t *verts, int numVerts,
 	const int *drawIndexes, int numDrawIndexes )
 {
 	if ( surf.firstVert < 0 || surf.numVerts <= 0 || surf.firstVert + surf.numVerts > numVerts )
@@ -3676,6 +3685,7 @@ static void VK_AddSkySurface( int index, const dsurface_t &surf, const drawVert_
 	const drawVert_t *v = verts + surf.firstVert;
 	SkySurface sky;
 	sky.surface = index;
+	sky.sky = skyIndex;
 	sky.planar = surf.surfaceType == MST_PLANAR;
 	VectorCopy( surf.lightmapVecs[2], sky.normal );
 	sky.dist = DotProduct( v[0].xyz, sky.normal );
@@ -3829,9 +3839,9 @@ static void VK_ClipSkyPolygon( int numPoints, const vec3_t *points, int stage, S
 	VK_ClipSkyPolygon( count[1], clipped[1], stage + 1, bounds );
 }
 
-// The cells to draw of each side: columns and rows [first, last). False if
-// the scene shows no sky.
-static bool VK_ProjectSky( const float eye[3], const float planes[6][4], int first[6][2], int last[6][2] )
+// The cells to draw of each side of one sky shader's box: columns and rows
+// [first, last). False if the scene shows nothing of it.
+static bool VK_ProjectSky( int skyIndex, const float eye[3], const float planes[6][4], int first[6][2], int last[6][2] )
 {
 	SkyBounds bounds;
 	for ( int axis = 0; axis < 6; axis++ )
@@ -3845,7 +3855,7 @@ static bool VK_ProjectSky( const float eye[3], const float planes[6][4], int fir
 	for ( const SkySurface &sky : s_skySurfaces )
 	{
 		// R_CullSurface's plane test, with its slack.
-		if ( !VK_SurfaceInPVS( sky.surface ) || ( sky.planar && DotProduct( eye, sky.normal ) < sky.dist - 8 ) ||
+		if ( sky.sky != skyIndex || !VK_SurfaceInPVS( sky.surface ) || ( sky.planar && DotProduct( eye, sky.normal ) < sky.dist - 8 ) ||
 			VK_AABBOutsideFrustum( sky.mins, sky.maxs, planes ) )
 		{
 			continue;
@@ -3879,6 +3889,18 @@ static char s_worldBaseName[MAX_QPATH];
 const char *VK_GetWorldBaseName( void )
 {
 	return s_worldBaseName;
+}
+
+// The loaded map as the weather sees it: its bounds, and whether its brushes
+// mark the outside (CONTENTS_OUTSIDE) rather than the inside.
+static vec3_t s_weatherWorldMins, s_weatherWorldMaxs;
+static bool s_worldMarksOutside = false;
+
+bool VK_GetWeatherWorld( vec3_t mins, vec3_t maxs )
+{
+	VectorCopy( s_weatherWorldMins, mins );
+	VectorCopy( s_weatherWorldMaxs, maxs );
+	return s_worldMarksOutside;
 }
 
 void RE_LoadWorldMap( const char *name )
@@ -3940,14 +3962,16 @@ void RE_LoadWorldMap( const char *name )
 	// shader's own name when it has no skyParms line. A farbox of "-" means
 	// no box (hoth, taspir1): VK_LoadSky then finds no faces and fills with
 	// the fog colour, like the cleared background rd-vanilla shows there.
-	// First sky shader found wins; a BSP normally has one.
+	// Most maps have one sky shader, yavin2 and kor2 two: one for the level,
+	// one for the scenery of their sky portal.
+	std::vector<int> skyOfShader( (size_t)numShaders, 0 );
 	for ( int i = 0; i < numShaders; i++ )
 	{
 		if ( shaders[i].surfaceFlags & SURF_SKY )
 		{
 			const char *box = VK_GetShaderSkyBox( shaders[i].shader );
+			skyOfShader[i] = s_numSkies;
 			VK_LoadSky( box && box[0] ? box : shaders[i].shader );
-			break;
 		}
 	}
 
@@ -3997,6 +4021,26 @@ void RE_LoadWorldMap( const char *name )
 	{
 		const dmodel_t *bmodels = (const dmodel_t *)lumpData( LUMP_MODELS );
 		const int numBModels = lumpCount( LUMP_MODELS, sizeof( dmodel_t ) );
+		// For the weather (VK_GetWeatherWorld).
+		if ( numBModels > 0 )
+		{
+			for ( int i = 0; i < 3; i++ )
+			{
+				s_weatherWorldMins[i] = LittleFloat( bmodels[0].mins[i] );
+				s_weatherWorldMaxs[i] = LittleFloat( bmodels[0].maxs[i] );
+			}
+		}
+		s_worldMarksOutside = false;
+		const dbrush_t *weatherBrushes = (const dbrush_t *)lumpData( LUMP_BRUSHES );
+		for ( int i = 0; i < lumpCount( LUMP_BRUSHES, sizeof( dbrush_t ) ); i++ )
+		{
+			const int shaderNum = LittleLong( weatherBrushes[i].shaderNum );
+			if ( shaderNum >= 0 && shaderNum < numShaders && ( LittleLong( shaders[shaderNum].contentFlags ) & CONTENTS_OUTSIDE ) )
+			{
+				s_worldMarksOutside = true;
+				break;
+			}
+		}
 		s_brushModels.assign( (size_t)std::max( numBModels, 1 ), BrushSubmodel() );
 		for ( int m = 1; m < numBModels; m++ )
 		{
@@ -4161,7 +4205,7 @@ void RE_LoadWorldMap( const char *name )
 		// shader's (usually unrelated or missing) base image as a wall.
 		if ( ( shaders[surf.shaderNum].surfaceFlags & SURF_SKY ) && surfaceModel[i] == 0 )
 		{
-			VK_AddSkySurface( i, surf, verts, numVerts, indexes, numIndexes );
+			VK_AddSkySurface( i, skyOfShader[surf.shaderNum], surf, verts, numVerts, indexes, numIndexes );
 		}
 		if ( shaders[surf.shaderNum].surfaceFlags & ( SURF_NODRAW | SURF_SKY ) )
 		{
@@ -6179,9 +6223,13 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	{
 		skyDrawn = true;
 		int skyFirst[6][2], skyLast[6][2];
-		if ( s_skyLoaded && !( s_skyboxPortal && !( fd->rdflags & RDF_SKYBOXPORTAL ) ) && !vk.glowPass &&
-			VK_ProjectSky( fd->vieworg, frustumPlanes, skyFirst, skyLast ) )
+		const bool showsSky = s_skyLoaded && !( s_skyboxPortal && !( fd->rdflags & RDF_SKYBOXPORTAL ) ) && !vk.glowPass;
+		for ( int skyIndex = 0; showsSky && skyIndex < s_numSkies; skyIndex++ )
 		{
+			if ( !VK_ProjectSky( skyIndex, fd->vieworg, frustumPlanes, skyFirst, skyLast ) )
+			{
+				continue;
+			}
 			refdef_t skyFd = *fd;
 			VectorClear( skyFd.vieworg );
 			float skyView[16], skyMvp[16];
@@ -6235,9 +6283,9 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			vkCmdBindVertexBuffers( cmd, 0, 1, &s_skyVertexBuffer, &skyVertexOffset );
 			vkCmdBindIndexBuffer( cmd, s_skyIndexBuffer, 0, VK_INDEX_TYPE_UINT32 );
 
-			for ( size_t axis = 0; axis < s_skyFaces.size(); axis++ )
+			for ( size_t axis = 0; axis < 6; axis++ )
 			{
-				const WorldSurfaceBatch &face = s_skyFaces[axis];
+				const WorldSurfaceBatch &face = s_skyFaces[skyIndex * 6 + axis];
 				const int columns = skyLast[axis][0] - skyFirst[axis][0], rows = skyLast[axis][1] - skyFirst[axis][1];
 				if ( columns <= 0 || rows <= 0 )
 				{

@@ -152,6 +152,8 @@ struct image_t
 	VkDeviceMemory memory = VK_NULL_HANDLE;
 	VkImageView view = VK_NULL_HANDLE;
 	VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+	// Without mipmaps, linear and nearest - see VK_GetPlainDescriptorSet.
+	VkDescriptorSet plainDescriptorSets[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 	vkBlendMode_t blendMode = BLEND_ALPHA;
 	// A handle for a script-only shader (no image of its own, e.g. the
 	// force-protect shell gfx/misc/forceprotect): shares another image's
@@ -363,6 +365,8 @@ typedef struct
 	// uiSampler with trilinear+anisotropic filtering, for mipmapped images
 	// (effects drawn through an image's own descriptor set).
 	VkSampler uiSamplerMip = VK_NULL_HANDLE;
+	// Largest level only, linear and nearest (weather).
+	VkSampler plainSamplers[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 	// samplerAnisotropy enabled on the device: the max level used (rd-vanilla's
 	// r_ext_texture_filter_anisotropic 16, capped by the device), else 0.
 	float maxAnisotropy = 0.0f;
@@ -1129,6 +1133,9 @@ void VK_WorldEffectCommand( const char *command );
 // grid) are a no-op once every "is this point outside" query is answered
 // live instead.
 void VK_AddWeatherZone( vec3_t mins, vec3_t maxs );
+// The world's bounds; returns whether the map marks its outside instead of its
+// inside (tr_world.cpp).
+bool VK_GetWeatherWorld( vec3_t mins, vec3_t maxs );
 // Called once per rendered scene from RE_RenderScene (tr_world.cpp), same
 // call site as rd-vanilla's real RE_RenderWorldEffects (tr_scene.cpp) -
 // updates every active particle cloud/wind zone by real elapsed time since
@@ -1148,6 +1155,9 @@ bool VK_SetTempGlobalFogColor( vec3_t color );
 
 // tr_image.cpp
 image_t *VK_FindImage( const char *name, bool allowMipmap = true, bool allowCompress = true );
+// The image sampled at its largest level whether it has mipmaps or not, as
+// rd-vanilla's weather does; made at the first call.
+VkDescriptorSet VK_GetPlainDescriptorSet( image_t *img, bool nearest );
 // A `nomipmaps` shader uses this image (tr_shader.cpp).
 bool VK_IsNoMipImage( const char *name );
 bool VK_IsNoPicMipImage( const char *name );

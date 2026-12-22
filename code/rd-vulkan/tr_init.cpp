@@ -1093,6 +1093,12 @@ static void VK_CreateUiPipeline( void )
 	samplerMipInfo.anisotropyEnable = vk.maxAnisotropy > 1.0f ? VK_TRUE : VK_FALSE;
 	samplerMipInfo.maxAnisotropy = vk.maxAnisotropy > 1.0f ? vk.maxAnisotropy : 1.0f;
 	VK_Check( vkCreateSampler( vk.device, &samplerMipInfo, nullptr, &vk.uiSamplerMip ), "vkCreateSampler (ui mip)" );
+	samplerInfo.maxLod = 0.0f;
+	for ( int nearest = 0; nearest < 2; nearest++ )
+	{
+		samplerInfo.magFilter = samplerInfo.minFilter = nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+		VK_Check( vkCreateSampler( vk.device, &samplerInfo, nullptr, &vk.plainSamplers[nearest] ), "vkCreateSampler (plain)" );
+	}
 
 	VK_CreateStreamBuffers( vk.uiStream, sizeof( UiVertex ) * UI_VERTEX_BUFFER_CAPACITY * 6 );
 	VK_SelectFrameStreamBuffers( vk.currentFrame );
@@ -2262,6 +2268,10 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	VK_SelectFrameStreamBuffers( 0 );
 	if ( vk.uiSampler ) vkDestroySampler( vk.device, vk.uiSampler, nullptr );
 	if ( vk.uiSamplerMip ) vkDestroySampler( vk.device, vk.uiSamplerMip, nullptr );
+	for ( VkSampler sampler : vk.plainSamplers )
+	{
+		if ( sampler ) vkDestroySampler( vk.device, sampler, nullptr );
+	}
 	if ( vk.uiPipeline ) vkDestroyPipeline( vk.device, vk.uiPipeline, nullptr );
 	for ( auto &entry : s_uiStagePipelines )
 	{

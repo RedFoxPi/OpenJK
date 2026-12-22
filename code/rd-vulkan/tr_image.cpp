@@ -322,6 +322,34 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bo
 	img->height = height;
 }
 
+VkDescriptorSet VK_GetPlainDescriptorSet( image_t *img, bool nearest )
+{
+	VkDescriptorSet &set = img->plainDescriptorSets[nearest ? 1 : 0];
+	if ( !set )
+	{
+		VkDescriptorSetAllocateInfo dsAlloc = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+		dsAlloc.descriptorPool = vk.uiDescriptorPool;
+		dsAlloc.descriptorSetCount = 1;
+		dsAlloc.pSetLayouts = &vk.uiDescriptorSetLayout;
+		if ( vkAllocateDescriptorSets( vk.device, &dsAlloc, &set ) != VK_SUCCESS )
+		{
+			set = VK_NULL_HANDLE;
+			return img->descriptorSet;
+		}
+		VkDescriptorImageInfo info = {};
+		info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		info.imageView = img->view;
+		info.sampler = vk.plainSamplers[nearest ? 1 : 0];
+		VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+		write.dstSet = set;
+		write.descriptorCount = 1;
+		write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		write.pImageInfo = &info;
+		vkUpdateDescriptorSets( vk.device, 1, &write, 0, nullptr );
+	}
+	return set;
+}
+
 image_t *VK_CreateSolidImage( const char *name, byte r, byte g, byte b, byte a )
 {
 	image_t *img = new image_t();

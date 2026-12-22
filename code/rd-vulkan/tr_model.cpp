@@ -1523,11 +1523,23 @@ static std::vector<std::string> s_replayStaticModels;
 static float s_polyTimeSeconds = 0.0f;
 static std::unordered_map<const vkShaderStage_t *, std::vector<image_t *>> s_polyStageImages;
 
+// What drawing effects needs to know about a shader, by its handle (cleared
+// with the above): looked up once, not for every quad.
+struct PolyShaderInfo
+{
+	float sort;		// VK_ShaderSort
+	bool glow;		// has a `glow` stage
+	bool timeless;	// looks the same at any shader time
+	bool mergeable;	// surfaces may share a draw, see VK_DrawSortedPolys
+};
+static std::unordered_map<int, PolyShaderInfo> s_polyShaderInfo;
+
 static void VK_ShutdownGoreStream( void );	// with the gore drawing, below
 
 void VK_ShutdownGhoul2Models( bool restarting )
 {
 	s_polyStageImages.clear();
+	s_polyShaderInfo.clear();
 	s_replayStaticModels.clear();
 	if ( restarting )
 	{
@@ -1694,7 +1706,7 @@ struct SortedPoly
 	float shaderTime;
 	bool fogged;
 	vkPolyFog_t fog;
-	bool alphaFade;
+	bool alphaFade, mergeable;
 	float sort;
 	int shader, entity;
 };
@@ -2004,34 +2016,83 @@ static void VK_DrawPolyNow( VkCommandBuffer cmd, image_t *img, uint32_t firstVer
 	}
 }
 
+static const PolyShaderInfo &VK_GetPolyShaderInfo( int shader )
+{
+	auto it = s_polyShaderInfo.find( shader );
+	if ( it != s_polyShaderInfo.end() )
+	{
+		return it->second;
+	}
+	const image_t *img = VK_GetImageByHandle( shader );
+	PolyShaderInfo info;
+	info.sort = VK_ShaderSort( img->name.c_str(), img->blendMode );
+	info.glow = false;
+	info.timeless = true;
+	bool additive = true;
+	const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( img->name.c_str() );
+	if ( stages )
+	{
+		for ( const vkShaderStage_t &st : *stages )
+		{
+			info.glow = info.glow || st.glow;
+			additive = additive && st.blend && st.srcBlend == VK_BLEND_FACTOR_ONE && st.dstBlend == VK_BLEND_FACTOR_ONE;
+			if ( st.images.size() > 1 || st.rgbGen == STAGECOLOR_WAVE || st.alphaGen == STAGECOLOR_WAVE || !st.texMods.empty() )
+			{
+				info.timeless = false;
+			}
+		}
+	}
+	info.mergeable = !stages || stages->size() <= 1 || additive;
+	return s_polyShaderInfo.emplace( shader, info ).first->second;
+}
+
+// This scene's effect vertices as they are emitted, at the same positions as
+// their space in vk.polyVertexBuffer; VK_DrawSortedPolys copies them there in
+// drawing order.
+static std::vector<PolyVertex> s_polyScratch;
+
 static void VK_DrawPolyRange( image_t *img, uint32_t firstVertex, uint32_t vertexCount,
 	VkPipeline forcedPipeline = VK_NULL_HANDLE, float shaderTime = 0.0f )
 {
+	const PolyShaderInfo &info = VK_GetPolyShaderInfo( s_polyShader );
+	if ( vk.glowPass && ( forcedPipeline || !info.glow ) )
+	{
+		return;	// the glow pass draws `glow` stages only
+	}
 	SortedPoly p;
 	p.img = img;
 	p.firstVertex = firstVertex;
 	p.vertexCount = vertexCount;
 	p.forcedPipeline = forcedPipeline;
-	p.shaderTime = shaderTime;
+	p.shaderTime = info.timeless ? 0.0f : shaderTime;
 	p.fogged = s_polyFogged;
 	p.fog = s_polyFog;
 	p.alphaFade = s_polyAlphaFade;
+	p.mergeable = info.mergeable;
 	p.shader = s_polyShader;
 	p.entity = s_polyEntity;
-	// Consecutive quads of one entity share the lookup.
-	if ( !s_sortedPolys.empty() && s_sortedPolys.back().shader == p.shader )
-	{
-		p.sort = s_sortedPolys.back().sort;
-	}
-	else
-	{
-		const image_t *shaderImage = VK_GetImageByHandle( p.shader );
-		p.sort = VK_ShaderSort( shaderImage->name.c_str(), shaderImage->blendMode );
-	}
+	p.sort = info.sort;
 	s_sortedPolys.push_back( p );
 }
 
-static void VK_DrawSortedPolys( VkCommandBuffer cmd )
+// Whether b, drawn right after a, can be part of a's draw.
+static bool VK_CanMergePolys( const SortedPoly &a, const SortedPoly &b )
+{
+	return a.mergeable && a.shader == b.shader && a.img == b.img && a.forcedPipeline == b.forcedPipeline &&
+		a.shaderTime == b.shaderTime && a.fogged == b.fogged &&
+		( !a.fogged || ( a.fog.color[0] == b.fog.color[0] && a.fog.color[1] == b.fog.color[1] && a.fog.color[2] == b.fog.color[2] &&
+			a.fog.opaque == b.fog.opaque && a.fog.distance == b.fog.distance && a.fog.start == b.fog.start &&
+			a.fog.goggles == b.fog.goggles ) );
+}
+
+// Sorts the collected effects, writes their vertices to the vertex buffer
+// from firstVertex on, and draws neighbours of the same state together: a
+// lightning bolt is hundreds of quads of one shader. The picture is the same
+// as with a draw each, since a draw blends its triangles in order. With
+// several stages that would swap one surface's later stage with the next
+// one's first, so only purely additive shaders do it then (a sum doesn't
+// depend on the order).
+static void VK_DrawSortedPolys( VkCommandBuffer cmd, uint32_t firstVertex )
 {
 	std::stable_sort( s_sortedPolys.begin(), s_sortedPolys.end(), []( const SortedPoly &a, const SortedPoly &b )
 	{
@@ -2049,18 +2110,28 @@ static void VK_DrawSortedPolys( VkCommandBuffer cmd )
 		}
 		return a.entity < b.entity;
 	} );
-	for ( const SortedPoly &p : s_sortedPolys )
+	PolyVertex *out = (PolyVertex *)vk.polyVertexBufferMapped;
+	for ( size_t i = 0; i < s_sortedPolys.size(); )
 	{
+		const SortedPoly &p = s_sortedPolys[i];
+		const uint32_t first = firstVertex;
+		do
+		{
+			const SortedPoly &q = s_sortedPolys[i];
+			memcpy( out + firstVertex, &s_polyScratch[q.firstVertex], q.vertexCount * sizeof( PolyVertex ) );
+			firstVertex += q.vertexCount;
+			i++;
+		} while ( i < s_sortedPolys.size() && VK_CanMergePolys( p, s_sortedPolys[i] ) );
 		s_polyFogged = p.fogged;
 		s_polyFog = p.fog;
-		VK_DrawPolyNow( cmd, p.img, p.firstVertex, p.vertexCount, p.forcedPipeline, p.shaderTime );
+		VK_DrawPolyNow( cmd, p.img, first, firstVertex - first, p.forcedPipeline, p.shaderTime );
 	}
 	s_sortedPolys.clear();
 	s_polyFogged = false;
 }
 
 // Writes one screen-facing/oriented quad (RT_SPRITE, RT_ORIENTED_QUAD) into
-// vk.polyVertexBufferMapped at *cursor as 6 non-indexed vertices, advancing
+// s_polyScratch at *cursor as 6 non-indexed vertices, advancing
 // *cursor by 6. Corner positions and winding match rd-vanilla's real
 // RB_AddQuadStampExt (tr_surface.cpp) exactly: corners at
 // origin +-left +-up with triangles (0,1,3) and (3,1,2) - re-expressed here
@@ -2081,7 +2152,7 @@ static void VK_EmitQuadStamp( const float origin[3], const float left[3], const 
 	static const float cornerUv[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
 	static const int winding[6] = { 0, 1, 3, 3, 1, 2 };
 
-	PolyVertex *out = (PolyVertex *)vk.polyVertexBufferMapped + *cursor;
+	PolyVertex *out = &s_polyScratch[*cursor];
 	for ( int i = 0; i < 6; i++ )
 	{
 		int c = winding[i];
@@ -2141,7 +2212,7 @@ static void VK_EmitElectricityQuad( VkCommandBuffer cmd, image_t *img,
 		{ 0, tcEnd }, { 1, tcStart }, { 1, tcEnd },
 	};
 
-	PolyVertex *out = (PolyVertex *)vk.polyVertexBufferMapped + *cursor;
+	PolyVertex *out = &s_polyScratch[*cursor];
 	for ( int i = 0; i < 6; i++ )
 	{
 		out[i].pos[0] = corners[i][0];
@@ -2354,6 +2425,8 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		s_polyCursor = 0;
 	}
 	uint32_t &cursor = s_polyCursor;
+	const uint32_t sceneFirstVertex = cursor;
+	s_polyScratch.resize( POLY_VERTEX_BUFFER_CAPACITY );	// allocates once
 
 	for ( const VulkanScenePoly &poly : s_scenePolys )
 	{
@@ -2379,7 +2452,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			continue;
 		}
 
-		PolyVertex *out = (PolyVertex *)vk.polyVertexBufferMapped + cursor;
+		PolyVertex *out = &s_polyScratch[cursor];
 		int outIdx = 0;
 		for ( int i = 0; i < numTris; i++ )
 		{
@@ -2695,7 +2768,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		}
 		color[3] = 255;
 
-		PolyVertex *out = (PolyVertex *)vk.polyVertexBufferMapped + cursor;
+		PolyVertex *out = &s_polyScratch[cursor];
 		int outIdx = 0;
 		for ( int k = 0; k + 2 < numStripVerts; k++ )
 		{
@@ -2782,7 +2855,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		const float *corners[6] = { p0, p1, p2, p2, p1, p3 };
 		const float cornerUv[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 0, 1 }, { 1, 0 }, { 1, 1 } };
 
-		PolyVertex *out = (PolyVertex *)vk.polyVertexBufferMapped + cursor;
+		PolyVertex *out = &s_polyScratch[cursor];
 		for ( int i = 0; i < 6; i++ )
 		{
 			out[i].pos[0] = corners[i][0];
@@ -2870,7 +2943,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			break;
 		}
 
-		PolyVertex *out = (PolyVertex *)vk.polyVertexBufferMapped + cursor;
+		PolyVertex *out = &s_polyScratch[cursor];
 		int outIdx = 0;
 
 		if ( isCone )
@@ -3173,7 +3246,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 				const int order[6] = { 0, 1, 3, 3, 2, 0 };
 
 				uint32_t firstVertex = cursor;
-				PolyVertex *out = (PolyVertex *)vk.polyVertexBufferMapped + cursor;
+				PolyVertex *out = &s_polyScratch[cursor];
 				for ( int v = 0; v < 6; v++ )
 				{
 					int c4 = order[v];
@@ -3311,7 +3384,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 				const int order[6] = { 0, 1, 3, 3, 2, 0 };
 
 				uint32_t firstVertex = cursor;
-				PolyVertex *out = (PolyVertex *)vk.polyVertexBufferMapped + cursor;
+				PolyVertex *out = &s_polyScratch[cursor];
 				for ( int v = 0; v < 6; v++ )
 				{
 					int c4 = order[v];
@@ -3341,7 +3414,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		s_debugCloudsLogsRemaining--;
 		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: RT_CLOUDS entities drawn: %d\n", drawnCloudsCount );
 	}
-	VK_DrawSortedPolys( cmd );
+	VK_DrawSortedPolys( cmd, sceneFirstVertex );
 }
 
 // Re-pushes a model draw's push constants for the next surface's own state

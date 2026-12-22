@@ -168,53 +168,120 @@ static bool VK_WParseVector( const char **text, float v[3] )
 // Outside/inside testing
 ////////////////////////////////////////////////////////////////////////////
 
-// rd-vanilla's real COutside builds a per-map 32-unit-cell inside/outside
-// grid (tr_WorldEffects.cpp's COutside::Cache/PointOutside), cached to disk,
-// so a whole scene's worth of particles can be tested every frame without
-// re-touching the collision system - a pure performance optimization over
-// what's actually being tested underneath, not a different question. This
-// renderer skips the grid/cache entirely and asks the collision system
-// directly per particle per frame instead (ri.CM_PointContents) - always
-// exactly as correct, just without the caching. At the particle counts real
-// presets actually use (hundreds to low thousands, see
-// MAX_WEATHER_PARTICLES_PER_CLOUD's comment) this hasn't been a measured
-// performance problem for this renderer's existing test scenes; if it ever
-// became one for a much larger scene, the cache would be the thing to add
-// back, not a reason to skip the query entirely and guess instead.
+// rd-vanilla's COutside (tr_WorldEffects.cpp): whether a point is outside is
+// answered per cell of 32 units, by the contents at the cell's centre, in the
+// map's weather zones (misc_weather_zone, else the whole world). A map marks
+// either its inside (CONTENTS_INSIDE, all of the game's maps with weather) or
+// its outside; solid and water don't matter to the cells. The game asks the
+// same question (gusts pushing the player, sabers fizzing in the rain), so
+// the answer has to be vanilla's, coarse cells included.
 //
-// What IS worth replicating carefully is *which* contents bit means
-// "outside" - real COutside::Cache doesn't just test CONTENTS_OUTSIDE, it
-// first scans the whole map to see whether this particular map marks its
-// (smaller) outdoor pockets as CONTENTS_OUTSIDE against a mostly-indoor
-// default, or marks its (smaller) indoor pockets as CONTENTS_INSIDE against
-// a mostly-outdoor default (`SWeatherZone::mMarkedOutside`, tr_WorldEffects.cpp) -
-// whichever one it finds evidence of first is assumed to be the whole map's
-// convention (and it errors if it ever finds evidence of both). Checked
-// this directly against real BSP data rather than assuming: parsed the
-// LUMP_BRUSHES/LUMP_SHADERS content flags of every map this renderer is
-// tested against - academy1 (0 CONTENTS_OUTSIDE, 0 CONTENTS_INSIDE
-// brushes), yavin1 (0, 0), hoth2 (0, 16), vjun1 (0, 90). CONTENTS_OUTSIDE
-// literally never appears in any of them; CONTENTS_INSIDE, when used at
-// all, marks a small number of indoor volumes against an implicit
-// "otherwise outdoors" default - exactly the second convention above, with
-// no real counterexample in this checkout's map data to weigh against it.
-// So: outside means "not solid/underwater, and not inside an explicitly
-// CONTENTS_INSIDE-flagged volume" - not "has CONTENTS_OUTSIDE set", which
-// would (and, before this was checked against real data, did) read as
-// permanently false for hoth2's wide-open, entirely unflagged blizzard
-// terrain.
-static bool VK_WContentsOutside( int contents )
+// Vanilla scans every cell once, or reads maps/<name>.weather. Here a cell is
+// looked up the first time it is asked for and remembered: no scan, no file.
+#define WEATHER_CELL_SIZE 32
+#define MAX_WEATHER_ZONES 50
+
+struct VulkanWeatherZone
 {
-	if ( ( contents & CONTENTS_WATER ) || ( contents & CONTENTS_SOLID ) )
+	float mins[3], maxs[3];
+	int sizeMins[3];
+	int width, height, depth;	// depth in words of 32 cells
+	// Per word of 32 cells in z: which are known, which are marked.
+	std::vector<uint32_t> known, marked;
+};
+static std::vector<VulkanWeatherZone> s_weatherZones;
+// Vanilla's mCacheInit: set when weather is first drawn. Until then (always,
+// on a map without particle clouds) only CONTENTS_OUTSIDE counts as outside.
+static bool s_outsideCached = false;
+static bool s_markedOutside = false;
+
+// SnapFloatToGrid
+static float VK_WSnapToGrid( float f )
+{
+	int v = (int)f;
+	const bool negative = v < 0;
+	if ( negative )
 	{
-		return false;
+		v = -v;
 	}
-	return ( contents & CONTENTS_INSIDE ) == 0;
+	int offset = v % WEATHER_CELL_SIZE;
+	if ( offset > WEATHER_CELL_SIZE / 2 )
+	{
+		offset -= WEATHER_CELL_SIZE;
+	}
+	v -= offset;
+	return (float)( negative ? -v : v );
 }
 
-static bool VK_WPointOutside( const float pos[3] )
+static bool VK_WCellOutside( VulkanWeatherZone &wz, int x, int y, int z, int bit )
 {
-	return VK_WContentsOutside( ri.CM_PointContents( pos, 0 ) );
+	if ( x < 0 || x >= wz.width || y < 0 || y >= wz.height || z < 0 || z >= wz.depth || bit < 0 || bit >= 32 )
+	{
+		return !s_markedOutside;
+	}
+	if ( wz.known.empty() )
+	{
+		wz.known.resize( (size_t)wz.width * wz.height * wz.depth );
+		wz.marked.resize( wz.known.size() );
+	}
+	const size_t word = ( (size_t)z * wz.height + y ) * wz.width + x;
+	const uint32_t mask = 1u << bit;
+	if ( !( wz.known[word] & mask ) )
+	{
+		const vec3_t center = {
+			wz.mins[0] + x * WEATHER_CELL_SIZE + WEATHER_CELL_SIZE / 2,
+			wz.mins[1] + y * WEATHER_CELL_SIZE + WEATHER_CELL_SIZE / 2,
+			wz.mins[2] + ( z * 32 + bit ) * WEATHER_CELL_SIZE + WEATHER_CELL_SIZE / 2 };
+		if ( ri.CM_PointContents( center, 0 ) & ( CONTENTS_INSIDE | CONTENTS_OUTSIDE ) )
+		{
+			wz.marked[word] |= mask;
+		}
+		wz.known[word] |= mask;
+	}
+	return s_markedOutside == ( ( wz.marked[word] & mask ) != 0 );
+}
+
+// COutside::PointOutside; with a width and height, everything a particle of
+// that size covers has to be outside (as there, only within the cell's word
+// of 32 in z).
+static bool VK_WPointOutside( const float pos[3], float width = 0.0f, float height = 0.0f )
+{
+	if ( !s_outsideCached )
+	{
+		const int contents = ri.CM_PointContents( pos, 0 );
+		return !( contents & ( CONTENTS_WATER | CONTENTS_SOLID ) ) && ( contents & CONTENTS_OUTSIDE );
+	}
+	for ( VulkanWeatherZone &wz : s_weatherZones )
+	{
+		if ( !VK_WInRange3( pos, wz.mins, wz.maxs ) )
+		{
+			continue;
+		}
+		const int x = (int)( pos[0] / WEATHER_CELL_SIZE - wz.sizeMins[0] );
+		const int y = (int)( pos[1] / WEATHER_CELL_SIZE - wz.sizeMins[1] );
+		const int zCell = (int)( pos[2] / WEATHER_CELL_SIZE - wz.sizeMins[2] );
+		const int z = zCell >> 5, bit = zCell & 31;
+		if ( width < WEATHER_CELL_SIZE || height < WEATHER_CELL_SIZE )
+		{
+			return VK_WCellOutside( wz, x, y, z, bit );
+		}
+		const int wCells = (int)width / WEATHER_CELL_SIZE, hCells = (int)height / WEATHER_CELL_SIZE;
+		for ( int cx = x - wCells; cx <= x + wCells; cx++ )
+		{
+			for ( int cy = y - wCells; cy <= y + wCells; cy++ )
+			{
+				for ( int cb = bit - hCells; cb <= bit + hCells; cb++ )
+				{
+					if ( !VK_WCellOutside( wz, cx, cy, z, cb ) )
+					{
+						return false;
+					}
+				}
+			}
+		}
+		return true;
+	}
+	return !s_markedOutside;
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -334,6 +401,7 @@ struct VulkanParticleCloud
 	float width = 1.0f;
 	float height = 1.0f;
 
+	bool triangles = false; // rain: vanilla's mVertexCount 3 and mFilterMode 1 (nearest)
 	int blendMode = 0; // 0 = alpha, 1 = additive (src+src, all channels scaled by alpha)
 
 	float fade = 10.0f;
@@ -465,7 +533,7 @@ static void VK_UpdateParticleCloud( VulkanParticleCloud &cloud, float dtMs, floa
 		part.pos[2] += part.velocity[2] * dtSeconds;
 
 		float toCamera[3] = { part.pos[0] - cameraPos[0], part.pos[1] - cameraPos[1], part.pos[2] - cameraPos[2] };
-		bool outside = VK_WPointOutside( part.pos );
+		bool outside = VK_WPointOutside( part.pos, cloud.width, cloud.height );
 		bool inRange = VK_WInRange3( part.pos, range_mins, range_maxs );
 		float towardCam = toCamera[0] * cameraForward[0] + toCamera[1] * cameraForward[1] + toCamera[2] * cameraForward[2];
 		bool inView = outside && inRange && ( towardCam > 0.0f );
@@ -600,6 +668,40 @@ static uint32_t VK_EmitParticleCloud( VulkanParticleCloud &cloud, float dtSecond
 			break;
 		}
 
+		if ( cloud.triangles )
+		{
+			// Half of the quad below, from the particle's position.
+			float down[3] = { camUp[0], camUp[1], camUp[2] };
+			if ( cloud.orientWithVelocity )
+			{
+				float dir[3] = { part.velocity[0], part.velocity[1], part.velocity[2] };
+				VK_WVectorNormalize( dir );
+				for ( int i = 0; i < 3; i++ )
+				{
+					down[i] = dir[i] * -cloud.height;
+				}
+			}
+			PolyVertex *out = (PolyVertex *)vk.weatherVertexBufferMapped + *cursor;
+			static const float triUv[3][2] = { { 1, 0 }, { 0, 1 }, { 0, 0 } };
+			for ( int i = 0; i < 3; i++ )
+			{
+				for ( int j = 0; j < 3; j++ )
+				{
+					out[i].pos[j] = part.pos[j] + ( i > 0 ? camLeft[j] : 0.0f ) + ( i > 1 ? down[j] : 0.0f );
+				}
+				out[i].uv[0] = triUv[i][0];
+				out[i].uv[1] = triUv[i][1];
+				for ( int j = 0; j < 4; j++ )
+				{
+					out[i].color[j] = cloud.blendMode == 0 && j < 3 ? cloud.color[j] :
+						cloud.blendMode == 0 ? part.alpha : cloud.color[j] * part.alpha;
+				}
+			}
+			*cursor += 3;
+			written++;
+			continue;
+		}
+
 		const float *useLeftPlusUp = leftPlusUp;
 		const float *useLeftMinusUp = leftMinusUp;
 		float orientedLeftPlusUp[3], orientedLeftMinusUp[3];
@@ -670,6 +772,9 @@ void VK_InitWorldEffects( void )
 	s_particleClouds.clear();
 	s_windZones.clear();
 	s_localWindZoneIndices.clear();
+	s_weatherZones.clear();
+	s_outsideCached = false;
+	s_markedOutside = false;
 	s_frozen = false;
 	s_outsideShake = false;
 	s_outsidePain = 0.0f;
@@ -687,14 +792,40 @@ void VK_ShutdownWorldEffects( void )
 
 void VK_AddWeatherZone( vec3_t mins, vec3_t maxs )
 {
-	// No-op - see this function's own declaration comment (tr_local.h).
-	(void)mins; (void)maxs;
+	if ( s_outsideCached || s_weatherZones.size() >= MAX_WEATHER_ZONES )
+	{
+		return;
+	}
+	VulkanWeatherZone wz;
+	for ( int i = 0; i < 3; i++ )
+	{
+		wz.mins[i] = VK_WSnapToGrid( mins[i] );
+		wz.maxs[i] = VK_WSnapToGrid( maxs[i] );
+		wz.sizeMins[i] = (int)wz.mins[i] / WEATHER_CELL_SIZE;
+	}
+	wz.width = (int)( wz.maxs[0] - wz.mins[0] ) / WEATHER_CELL_SIZE;
+	wz.height = (int)( wz.maxs[1] - wz.mins[1] ) / WEATHER_CELL_SIZE;
+	wz.depth = ( (int)( wz.maxs[2] - wz.mins[2] ) / WEATHER_CELL_SIZE + 31 ) >> 5;
+	s_weatherZones.push_back( std::move( wz ) );
 }
 
 void VK_DrawWeatherEffects( const float *mvp, const refdef_t *fd )
 {
-	if ( s_particleClouds.empty() || !vk.frameActive )
+	if ( s_particleClouds.empty() || !vk.frameActive || ri.CL_IsRunningInGameCinematic() )
 	{
+		return;
+	}
+	if ( !s_outsideCached )
+	{
+		// Vanilla's first frame of weather only sets up the cells.
+		vec3_t mins, maxs;
+		const bool marksOutside = VK_GetWeatherWorld( mins, maxs );
+		if ( s_weatherZones.empty() )
+		{
+			VK_AddWeatherZone( mins, maxs );
+		}
+		s_markedOutside = marksOutside;
+		s_outsideCached = true;
 		return;
 	}
 
@@ -741,6 +872,7 @@ void VK_DrawWeatherEffects( const float *mvp, const refdef_t *fd )
 	}
 	uint32_t &cursor = s_weatherCursor;
 	int lastBlendMode = -1;
+	bool lastNearest = false;
 	image_t *lastImage = nullptr;
 	uint32_t drawStart = cursor;
 
@@ -761,8 +893,9 @@ void VK_DrawWeatherEffects( const float *mvp, const refdef_t *fd )
 			VK_PolyPushIdentity( polyPush, mvp );
 			vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( polyPush ), &polyPush );
 		}
+		const VkDescriptorSet set = VK_GetPlainDescriptorSet( lastImage, lastNearest );
 		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineLayout,
-			0, 1, &lastImage->descriptorSet, 0, nullptr );
+			0, 1, &set, 0, nullptr );
 		VkDeviceSize offset = (VkDeviceSize)drawStart * sizeof( PolyVertex );
 		vkCmdBindVertexBuffers( cmd, 0, 1, &vk.weatherVertexBuffer, &offset );
 		vkCmdDraw( cmd, drawEnd - drawStart, 1, 0, 0 );
@@ -772,12 +905,13 @@ void VK_DrawWeatherEffects( const float *mvp, const refdef_t *fd )
 	{
 		VK_UpdateParticleCloud( cloud, dtMs, dtSeconds, fd->vieworg, fd->viewaxis[0] );
 
-		if ( cloud.image != lastImage || cloud.blendMode != lastBlendMode )
+		if ( cloud.image != lastImage || cloud.blendMode != lastBlendMode || cloud.triangles != lastNearest )
 		{
 			flushDraw( cursor );
 			drawStart = cursor;
 			lastImage = cloud.image;
 			lastBlendMode = cloud.blendMode;
+			lastNearest = cloud.triangles;
 		}
 
 		VK_EmitParticleCloud( cloud, dtSeconds, fd->viewaxis[1], fd->viewaxis[2], &cursor );
@@ -882,6 +1016,7 @@ void VK_WorldEffectCommand( const char *command )
 		{
 			VulkanParticleCloud c;
 			c.Initialize( 500, "gfx/world/rain.jpg" );
+			c.triangles = true;
 			c.height = 80.0f; c.width = 1.2f; c.gravity = 2000.0f;
 			c.blendMode = 1; c.fade = 100.0f;
 			c.color[0] = c.color[1] = c.color[2] = c.color[3] = 0.5f;
@@ -895,6 +1030,7 @@ void VK_WorldEffectCommand( const char *command )
 		{
 			VulkanParticleCloud c;
 			c.Initialize( 1000, "gfx/world/rain.jpg" );
+			c.triangles = true;
 			c.height = 80.0f; c.width = 1.2f; c.gravity = 2000.0f;
 			c.blendMode = 1; c.fade = 100.0f;
 			c.color[0] = c.color[1] = c.color[2] = c.color[3] = 0.5f;
@@ -908,6 +1044,7 @@ void VK_WorldEffectCommand( const char *command )
 		{
 			VulkanParticleCloud c;
 			c.Initialize( 1000, "gfx/world/rain.jpg" );
+			c.triangles = true;
 			c.height = 80.0f; c.width = 2.0f; c.gravity = 2000.0f;
 			c.blendMode = 1; c.fade = 100.0f;
 			c.color[0] = 0.34f; c.color[1] = 0.70f; c.color[2] = 0.34f; c.color[3] = 0.70f;
@@ -922,6 +1059,7 @@ void VK_WorldEffectCommand( const char *command )
 		{
 			VulkanParticleCloud c;
 			c.Initialize( 1000, "gfx/world/rain.jpg" );
+			c.triangles = true;
 			c.height = 80.0f; c.width = 1.2f; c.gravity = 2800.0f;
 			c.blendMode = 1; c.fade = 15.0f;
 			c.color[0] = c.color[1] = c.color[2] = c.color[3] = 0.5f;

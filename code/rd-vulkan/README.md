@@ -2548,16 +2548,12 @@ rain, exactly following `CParticleCloud::Render`'s real vertex math.
 
 **Three deliberate simplifications**, each with a real reason, not
 laziness:
-- **No cached inside/outside grid.** Real `COutside` builds a per-map
-  32-unit-cell grid, cached to disk, so a frame's worth of particles can be
-  outside-tested without touching the collision system live. This port
-  just calls `ri.CM_PointContents` directly per particle per frame -
-  always exactly correct, just without the caching optimization. At the
-  particle counts the real presets actually use (hundreds to low
-  thousands - see `MAX_WEATHER_PARTICLES_PER_CLOUD`'s comment,
-  `tr_local.h`) this hasn't been a measured cost on any test scene; the
-  cache is the thing to add back if that ever changes, not a reason to
-  guess instead of query.
+- **Inside/outside cells filled on demand.** Real `COutside` works out a
+  per-map grid of 32-unit cells at load and keeps it on disk
+  (`maps/*.weather`). This port first asked the collision system for every
+  particle in every frame instead; it now has vanilla's cells, each filled
+  the first time a particle is in it ("Effects in one draw, weather cells"
+  below).
 - **`CONTENTS_INSIDE` vs `CONTENTS_OUTSIDE` convention, found and fixed by
   checking real map data, not by assumption.** Real `COutside::Cache`
   doesn't just test one fixed content bit - it scans the whole map first
@@ -2619,12 +2615,7 @@ regression case actually holds.
 verified against a real map that actually uses them (none of the four test
 maps carry those entities) - only that the presets parse and would behave
 correctly per the ported physics, same trust level as any other
-code-reading-based port in this project. `VK_AddWeatherZone` (the
-`"zone (mins)(maxs)"` command) is a documented no-op: in real rd-vanilla
-its only job is priming `COutside`'s cached disk grid for a given region
-ahead of time, and this port has no such cache to prime - every "is this
-point outside" query already goes straight to the live collision system
-regardless, so there's nothing left for the command to do.
+code-reading-based port in this project.
 
 ## Local fog volumes and ranged fog
 
@@ -7153,8 +7144,7 @@ API was checked against vanilla. Fixed:
 
 Left as they are: `RE_Scissor` (its only caller, cgame's `CG_Scissor`, is
 never called), `RE_SetWorldVisData`, `RE_RegisterImages_LevelLoadEnd` and
-`RE_EndRegistration` (nothing to do here), and `VK_AddWeatherZone` (see
-its comment).
+`RE_EndRegistration` (nothing to do here).
 
 ## Window resize: the view scales
 
@@ -8139,3 +8129,36 @@ The others already matched; what differs is random (bolts) or a few frames of
 timing. Of the 33 reference scenes `sp_t2_rancor_disintegrate` changed visibly,
 2.27 to 2.16 from vanilla. No validation messages; t3_rift at 1080p 2.47 to
 2.49 ms (vanilla 10.25).
+
+## Effects in one draw, weather cells
+
+- **Neighbouring effects with the same state are one draw.** After sorting,
+  `VK_DrawSortedPolys` copies the vertices in drawing order and draws a run of
+  effects with the same shader, image, pipeline, fog and shader time at once.
+  Only shaders with one stage or only additive ones: elsewhere, the stages of
+  one effect would no longer all come before the next effect's. The shader's
+  sort, glow and time dependence are kept per shader (`PolyShaderInfo`). 66
+  force power pictures are pixel-identical to before; the lightning scene went
+  from 5.1 to 4.4 ms.
+- **Weather asks a grid whether a point is outside,** as vanilla's `COutside`:
+  32-unit cells, filled when a particle first comes to one
+  (`VK_WCellOutside`), over the map's weather zones or the whole world. Asking
+  the collision system for every particle in every frame was 37% of hoth2's
+  CPU time; hoth2 went from 3.8 to 3.35 ms. It also gives vanilla's answer: a
+  cell counts as its centre does. Compared with the `maps/*.weather` files the
+  game ships: hoth2 (2,414,240 cells) and yavin2 (213,184) all equal, t1_rail
+  70 of 352,544 and vjun1 390 of 2,569,920 different.
+
+## A sky per sky shader, thin rain
+
+- yavin2 and kor2 have two sky shaders: one for the level, one for the
+  scenery of their sky portal. rd-vulkan loaded the first for both, so
+  yavin2's sky was plain grey instead of blue and orange clouds. Each sky
+  surface now uses its own shader's box (`SkySurface::sky`).
+- Rain was drawn as quads with mipmaps. Vanilla's is triangles, half of that
+  (`mVertexCount` 3), with the nearest texel (`mFilterMode` 1), so ours was
+  denser and brighter. `VK_GetPlainDescriptorSet` gives an image without its
+  mipmaps.
+
+Looking up on yavin2, the mean difference to vanilla went from 18.4 to 13.7;
+what's left is a camera a few frames off.
