@@ -7356,6 +7356,25 @@ difference to vanilla before and after: push 3.14 to 0.55 and pull 4.21 to
 person. Vanilla's screenshots run four behind in these runs, with either
 build; the sequences were lined up by that. No validation messages.
 
+## Disintegration and the DEMP2 shell (`RF_DISINTEGRATE1/2`, `RF_VOLUMETRIC`)
+
+Two more ignored `renderfx` flags, both `ComputeColors` cases in vanilla:
+- **Disintegration** (killed by the disruptor's sniper shot): cgame draws
+  the character twice, as a body that blackens and disappears outwards from
+  the point of impact, and as a burning shell around the edge
+  (`gfx/effects/burn`). rd-vulkan drew the whole body, unchanged.
+  `VK_DisintegrateVertices` now writes vanilla's per-vertex colours and
+  offsets into the entity's skinned vertices. The shell is drawn at the end
+  of the scene (`VK_DrawBurningEntities`): it is additive, and vanilla
+  sorts it behind the body and the smoke, which otherwise cover it.
+- **The DEMP2's shell** (alternate fire) is brightest where it is seen
+  edge-on and clear in the middle; rd-vulkan drew it evenly bright.
+  Computed in `world.vert`.
+
+**Checked** side by side with vanilla on t2_rancor, 30 screenshots 48 ms
+apart for each: same shapes and colours at matching moments. No validation
+messages. Only Ghoul2 models disintegrate, as nothing else gets the flags.
+
 ## Sky only through sky surfaces
 
 rd-vulkan drew the whole sky box behind the world, so any gap in a map

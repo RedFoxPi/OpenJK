@@ -677,6 +677,8 @@ void RE_AddLightToScene( const vec3_t org, float intensity, float r, float g, fl
 qboolean RE_GetLighting( const vec3_t origin, vec3_t ambientLight, vec3_t directedLight, vec3_t lightDir );
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd );
 // RF_DISTORTION entities, deferred by VK_DrawGhoul2Entities: last in a scene.
+// Disintegrating characters' burning shell, before the distortion entities.
+void VK_DrawBurningEntities( void );
 void VK_DrawDistortionEntities( const float *mvp, const refdef_t *fd, const VkViewport &viewport, const VkRect2D &scissor );
 // Stencil shadows (cg_shadows 2) collected by VK_DrawGhoul2Entities.
 void VK_DrawStencilShadows( const float *mvp );

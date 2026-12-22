@@ -4885,6 +4885,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		VK_DrawGhoul2Entities( mvp, fd );
 		VK_DrawStencilShadows( mvp );
 		VK_DrawScenePolys( mvp, fd );
+		VK_DrawBurningEntities();
 		VK_DrawDistortionEntities( mvp, fd, viewport, scissor );
 		VK_DrawDistortionFill( fd, viewport, scissor );
 		VK_RestoreFullViewport( vk.activeCommandBuffer );
@@ -5810,6 +5811,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	// called once per rendered scene, right after everything else), so a
 	// portal/mirror's separate scene render gets its own weather draw too,
 	// matching real behavior.
+	VK_DrawBurningEntities();
 	VK_DrawDistortionEntities( mvp, fd, viewport, scissor );
 	VK_DrawDistortionFill( fd, viewport, scissor );
 

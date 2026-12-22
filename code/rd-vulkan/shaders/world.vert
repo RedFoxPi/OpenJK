@@ -152,6 +152,26 @@ void main() {
         // in directedPacked's otherwise unused alpha byte.
         fragColor = vec4( lit, unpackUnorm4x8( pc.directedPacked ).a );
     }
+    else if ( ( pc.ambientPacked & 0xffffffu ) != 0u )
+    {
+        // Not lit: a tint for the vertex colour (VK_DisintegrateTint).
+        fragColor.rgb *= ambient.rgb;
+    }
+    if ( pc.uvScale.w > 4.5 )
+    {
+        // RF_VOLUMETRIC (ComputeColors, tr_shade.cpp): the entity's red
+        // scaled by 1 - (normal . view axis)^4, in all four channels.
+        // camPos.xyz is the view axis here; the normal stays in model space,
+        // as in vanilla.
+        float facing = dot( inNormal, pc.camPos.xyz );
+        facing *= facing;
+        facing *= facing;
+        if ( facing < 0.2 )
+        {
+            facing = 0.0;
+        }
+        fragColor = vec4( floor( float( pc.directedPacked & 255u ) * ( 1.0 - facing ) ) / 255.0 );
+    }
     // Eye-plane depth, as rd-vanilla measures fog: GL hardware fog's
     // default distance mode (|z_eye|) for the global fog, and the view-axis
     // dot product of RB_CalcFogTexCoords for fog volumes. Clip w is -z_eye

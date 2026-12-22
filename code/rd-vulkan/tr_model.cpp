@@ -3302,6 +3302,15 @@ struct ModelLight
 	// - rgbTint (RF_RGB_TINT): every stage takes the entity's colour in place
 	//   of its rgbGen (no lighting).
 	bool alphaFade, rgbTint;
+	// - disintegrate (RF_DISINTEGRATE1/2): the vertex colours, already
+	//   written into the skin slot (VK_DisintegrateVertices), in place of
+	//   every colour source; for RF_DISINTEGRATE1 also blended and tested
+	//   against alpha 0.75, so the burnt part disappears;
+	// - volumetric (RF_VOLUMETRIC): brightest where the surface is seen
+	//   edge-on (world.vert).
+	int disintegrate;	// 0, 1 or 2
+	bool volumetric;
+	float viewAxis[3];
 };
 
 static VkPipeline VK_ModelFadePipeline( bool culled, bool polygonOffset )
@@ -3310,12 +3319,84 @@ static VkPipeline VK_ModelFadePipeline( bool culled, bool polygonOffset )
 		polygonOffset, false, false );
 }
 
+// RF_DISINTEGRATE1: blended, but writing depth, with alphaFunc GE192.
+static const int DISINTEGRATE_ALPHA_FUNC = 4;
+static VkPipeline VK_ModelDisintegratePipeline( bool culled, bool polygonOffset )
+{
+	return VK_GetWorldStagePipeline( true, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, true, culled,
+		polygonOffset, false, true );
+}
+
+// uvScale[3] beyond the alphaFuncs: world.vert's RF_VOLUMETRIC colour.
+static const float VOLUMETRIC_CODE = 5.0f;
+
+// Disintegrating models take their colours from the vertices. An
+// ambientPacked with alpha 0 means "no lighting"; its rgb, if any, scales the
+// vertex colour (world.vert), for rgbGen lightingDiffuseEntity.
+static uint32_t VK_DisintegrateTint( const ModelLight &light, bool entityColor )
+{
+	if ( !entityColor || light.disintegrate != 1 )
+	{
+		return 0;
+	}
+	return std::max( 1u, (uint32_t)light.rgba[0] | ( (uint32_t)light.rgba[1] << 8 ) | ( (uint32_t)light.rgba[2] << 16 ) );
+}
+
+// RB_CalcDisintegrateColors and RB_CalcDisintegrateVertDeform: the burn
+// spreads from the point of impact (oldorigin, in model space), 45 units a
+// second since endTime. RF_DISINTEGRATE1 blackens the model at its edge and
+// removes what is inside; RF_DISINTEGRATE2 is the glowing shell outside it.
+static void VK_DisintegrateVertices( const refEntity_t &ent, int time, WorldVertex *verts, int count )
+{
+	const float threshold = ( time - ent.endTime ) * 0.045f;
+	const float burnt = threshold * threshold;
+	const bool body = ( ent.renderfx & RF_DISINTEGRATE1 ) != 0;
+	for ( int i = 0; i < count; i++ )
+	{
+		WorldVertex &v = verts[i];
+		vec3_t delta;
+		VectorSubtract( ent.oldorigin, v.pos, delta );
+		const float dis = VectorLengthSquared( delta );
+		float grey = 1.0f, alpha = 1.0f;
+		if ( dis < burnt )
+		{
+			grey = body ? 1.0f : 0.0f;
+			alpha = 0.0f;
+		}
+		else if ( body && dis < burnt + 60 )
+		{
+			grey = 0.0f;
+		}
+		else if ( body && dis < burnt + 150 )
+		{
+			grey = 0x6f / 255.0f;
+		}
+		else if ( body && dis < burnt + 180 )
+		{
+			grey = 0xaf / 255.0f;
+		}
+		v.color[0] = v.color[1] = v.color[2] = grey;
+		v.color[3] = alpha;
+		if ( !body && dis < burnt )
+		{
+			v.pos[0] += v.normal[0] * 2.0f;
+			v.pos[1] += v.normal[1] * 2.0f;
+			v.pos[2] += v.normal[2] * 0.5f;
+		}
+		else if ( !body && dis < burnt + 50 )
+		{
+			v.pos[0] += v.normal[0];
+			v.pos[1] += v.normal[1];
+		}
+	}
+}
+
 // rd-vanilla's RB_CalcDiffuseEntityColor scales the lit colour by the
 // entity's shaderRGBA and takes its alpha. Here ambient and directed light
 // are scaled before world.vert adds and clamps them - the same result except
 // where the lighting saturates - and the entity alpha rides in directed's
 // alpha byte, which world.vert uses as the lit alpha.
-static ModelLight VK_MakeModelLight( const vkWorldPushConstants_t &push, const refEntity_t &ent )
+static ModelLight VK_MakeModelLight( const vkWorldPushConstants_t &push, const refEntity_t &ent, const refdef_t *fd )
 {
 	ModelLight light;
 	light.ambient = push.ambientPacked;
@@ -3339,6 +3420,9 @@ static ModelLight VK_MakeModelLight( const vkWorldPushConstants_t &push, const r
 	light.texCoord[1] = ent.shaderTexCoord[1];
 	light.alphaFade = ( ( ent.renderfx & RF_ALPHA_FADE ) && ent.shaderRGBA[3] < 255 ) || ( ent.renderfx & RF_FORCE_ENT_ALPHA );
 	light.rgbTint = ( ent.renderfx & RF_RGB_TINT ) != 0;
+	light.disintegrate = !ent.ghoul2 ? 0 : ( ent.renderfx & RF_DISINTEGRATE1 ) ? 1 : ( ent.renderfx & RF_DISINTEGRATE2 ) ? 2 : 0;
+	light.volumetric = ( ent.renderfx & RF_VOLUMETRIC ) != 0;
+	VectorCopy( fd->viewaxis[0], light.viewAxis );
 	return light;
 }
 
@@ -3357,8 +3441,10 @@ static bool s_modelPushStale = false;
 static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t &push, const ModelLight &light,
 	const GhoulSurfaceDraw &surface )
 {
-	const int surfaceAlphaFunc = light.alphaFade ? 0 : surface.alphaFunc;
+	const bool burning = light.disintegrate == 1 && !light.alphaFade;
+	const int surfaceAlphaFunc = light.alphaFade ? 0 : burning ? DISINTEGRATE_ALPHA_FUNC : surface.alphaFunc;
 	VkPipeline pipeline = light.alphaFade ? VK_ModelFadePipeline( !surface.twoSided, false )
+		: burning ? VK_ModelDisintegratePipeline( !surface.twoSided, false )
 		: VK_WorldPipelineFor( surface.twoSided ? vk.worldPipeline : vk.worldPipelineCulled, surfaceAlphaFunc );
 	if ( pipeline != vk.lastBoundPipeline )
 	{
@@ -3366,17 +3452,21 @@ static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t
 		vk.lastBoundPipeline = pipeline;
 		VK_CountModelState();
 	}
-	const bool lit = surface.entityLit && !light.rgbTint;
-	const uint32_t ambient = lit ? ( surface.entityColor ? light.tintAmbient : light.ambient ) : 0;
+	const bool lit = surface.entityLit && !light.rgbTint && !light.disintegrate;
+	const uint32_t ambient = light.disintegrate ? VK_DisintegrateTint( light, surface.entityColor ) : lit ? ( surface.entityColor ? light.tintAmbient : light.ambient ) : 0;
 	uint32_t directed = surface.entityColor ? light.tintDirected : light.directed;
 	// Stage colour bits (world.vert): rgb, alpha from directedPacked.
 	uint32_t colorFlags = 0;
-	if ( light.rgbTint )
+	if ( light.disintegrate )
+	{
+		// the vertex colours
+	}
+	else if ( light.rgbTint )
 	{
 		directed = (uint32_t)light.rgba[0] | ( (uint32_t)light.rgba[1] << 8 ) | ( (uint32_t)light.rgba[2] << 16 ) | 0xff000000u;
 		colorFlags = 1u | 2u;
 	}
-	if ( light.alphaFade )
+	if ( light.alphaFade && !light.disintegrate )
 	{
 		directed = ( directed & 0x00ffffffu ) | ( (uint32_t)light.rgba[3] << 24 );
 		colorFlags |= lit ? 0u : 2u;
@@ -3425,7 +3515,9 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 		p.uvScale[2] = m[3];
 		p.uvScale[1] = m[4];
 		p.fogStart[2] = m[5];
-		p.uvScale[3] = light.alphaFade ? 0.0f : (float)pass.alphaFunc;
+		const bool burning = light.disintegrate == 1 && !light.alphaFade;
+		p.uvScale[3] = light.volumetric ? VOLUMETRIC_CODE : light.alphaFade ? 0.0f
+			: burning ? (float)DISINTEGRATE_ALPHA_FUNC : (float)pass.alphaFunc;
 		p.turb[0] = pass.turbAmplitude;
 		p.turb[1] = pass.turbPhase + pass.turbFrequency * timeSeconds;
 		uint32_t extraFlags = 0;
@@ -3433,13 +3525,24 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 		{
 			extraFlags |= 4u;
 		}
-		if ( st.alphaGen == STAGECOLOR_SPECULAR && !light.alphaFade )
+		const bool ownColors = light.disintegrate || light.volumetric;
+		if ( st.alphaGen == STAGECOLOR_SPECULAR && !light.alphaFade && !ownColors )
 		{
 			// Specular from the entity's light direction, which the low
 			// bytes of lightDirPacked already carry (bit 5).
 			extraFlags |= 16u | 32u;
 		}
-		if ( pass.entityLit && !light.rgbTint )
+		if ( ownColors )
+		{
+			p.ambientPacked = light.disintegrate ? VK_DisintegrateTint( light, pass.entityColor ) : 0;
+			p.directedPacked = light.rgba[0];
+			p.lightDirPacked = ( push.lightDirPacked & 0x00ffffffu ) | ( extraFlags << 24 );
+			if ( light.volumetric )
+			{
+				VectorCopy( light.viewAxis, p.camPos );
+			}
+		}
+		else if ( pass.entityLit && !light.rgbTint )
 		{
 			p.ambientPacked = pass.entityColor ? light.tintAmbient : light.ambient;
 			p.directedPacked = pass.entityColor ? light.tintDirected : light.directed;
@@ -3505,7 +3608,8 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 			p.fogColor[0] = p.fogColor[1] = p.fogColor[2] = v;
 		}
 
-		const VkPipeline pipeline = light.alphaFade ? VK_ModelFadePipeline( pass.culled, pass.polygonOffset ) : pass.pipeline;
+		const VkPipeline pipeline = light.alphaFade ? VK_ModelFadePipeline( pass.culled, pass.polygonOffset )
+			: burning ? VK_ModelDisintegratePipeline( pass.culled, pass.polygonOffset ) : pass.pipeline;
 		if ( pipeline != vk.lastBoundPipeline )
 		{
 			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
@@ -3827,7 +3931,7 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	}
 	VK_SetEntityFogPush( fd, ent, fogCenter, fogRadius, staticPush );
 	VK_SetEntityLightingPush( fd, ent, staticPush );
-	const ModelLight staticLight = VK_MakeModelLight( staticPush, ent );
+	const ModelLight staticLight = VK_MakeModelLight( staticPush, ent, fd );
 	// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's
 	// own comment (tr_local.h). tcMod scale isn't wired up for
 	// static (.md3) models, same scope as tcMod scroll.
@@ -4665,11 +4769,11 @@ static bool VK_PassesGlow( const std::vector<ModelStagePass> &passes )
 	return false;
 }
 
-static void VK_DrawGlowGhoulDraws( VkCommandBuffer cmd )
+static void VK_DrawRecordedGhoulDraws( VkCommandBuffer cmd, const std::vector<GlowGhoulDraw> &draws )
 {
 	VkBuffer boundVb = VK_NULL_HANDLE, boundIb = VK_NULL_HANDLE;
 	VkDeviceSize boundOffset = 0;
-	for ( const GlowGhoulDraw &d : s_glowGhoulDraws )
+	for ( const GlowGhoulDraw &d : draws )
 	{
 		VK_ApplyEntityDepthRange( cmd, d.renderfx );
 		if ( d.vertexBuffer != boundVb || d.vertexOffset != boundOffset )
@@ -4701,8 +4805,24 @@ static void VK_DrawGlowGhoulDraws( VkCommandBuffer cmd )
 	VK_ApplyEntityDepthRange( cmd, 0 );
 }
 
+// The burning shell of disintegrating characters (RF_DISINTEGRATE2),
+// recorded by VK_DrawGhoul2Entities: added over the finished scene. Vanilla
+// sorts its additive shader behind the body and the smoke; drawn in entity
+// order, both would cover it.
+static std::vector<GlowGhoulDraw> s_burnGhoulDraws;
+
+void VK_DrawBurningEntities( void )
+{
+	if ( !s_burnGhoulDraws.empty() && vk.frameActive && !vk.glowPass )
+	{
+		VK_DrawRecordedGhoulDraws( vk.activeCommandBuffer, s_burnGhoulDraws );
+	}
+	s_burnGhoulDraws.clear();
+}
+
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 {
+	s_burnGhoulDraws.clear();
 	// rd-vanilla animates at G2API_GetTime too (RB_SurfaceGhoul's
 	// currentTime), not at the refdef's own time.
 	const int currentTime = G2API_GetTime( fd->time );
@@ -4921,6 +5041,17 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 					}
 				}
 			}
+			if ( ent.renderfx & ( RF_DISINTEGRATE1 | RF_DISINTEGRATE2 ) )
+			{
+				*skinSlot.ready = 0;	// writes the colours
+				for ( const GhoulSurfaceDraw &surface : drawLod.surfaces )
+				{
+					if ( surface.surfIndex >= 0 && (size_t)surface.surfIndex < visibleSurfaces.size() && visibleSurfaces[surface.surfIndex] )
+					{
+						VK_DisintegrateVertices( ent, fd->time, skinSlot.verts + surface.firstVertex, (int)surface.vertexCount );
+					}
+				}
+			}
 			// Full push constant struct (mvp + camPos + fogColor), both
 			// stages - matching vk.worldPipelineLayout's actual range (see
 			// tr_init.cpp) exactly, not just the mvp-sized/vertex-only push
@@ -4942,7 +5073,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			entityPush.camPos[3] = 0.0f; // texture matrix m1 (see world.vert)
 			VK_SetEntityFogPush( fd, ent, ent.origin, ent.radius, entityPush );
 			VK_SetEntityLightingPush( fd, ent, entityPush );
-			const ModelLight entityLight = VK_MakeModelLight( entityPush, ent );
+			const ModelLight entityLight = VK_MakeModelLight( entityPush, ent, fd );
 			// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's
 			// own comment (tr_local.h). tcMod scale isn't wired up for
 			// Ghoul2 models, same scope as tcMod scroll.
@@ -4997,6 +5128,12 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 							entityLight, ent.renderfx, shaderSeconds, passes, &surface } );
 					}
 				}
+				if ( custom && entityLight.disintegrate == 2 )
+				{
+					s_burnGhoulDraws.push_back( { skinSlot.buffer, skinSlot.offset, drawLod.indexBuffer, entityPush,
+						entityLight, ent.renderfx, shaderSeconds, &custom->passes, &surface } );
+					continue;
+				}
 				if ( custom )
 				{
 					VK_DrawModelStagePasses( cmd, entityPush, entityLight, custom->passes, surface.indexCount, surface.firstIndex,
@@ -5031,7 +5168,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 	VK_ApplyEntityDepthRange( cmd, 0 );
 	if ( vk.glowPass )
 	{
-		VK_DrawGlowGhoulDraws( cmd );
+		VK_DrawRecordedGhoulDraws( cmd, s_glowGhoulDraws );
 		return;
 	}
 	if ( s_debugEntityLogsRemaining > 0 )
