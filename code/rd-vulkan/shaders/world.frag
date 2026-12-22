@@ -27,6 +27,11 @@ layout(push_constant) uniform PushConstants {
     vec4 uvScale;
 } pc;
 
+// False in the pipelines for draws without an alphaFunc (tr_init.cpp). A
+// shader that contains a discard keeps the GPU from settling depth before
+// shading, whether or not it is reached: hidden pixels get shaded too.
+layout(constant_id = 0) const bool ALPHA_TEST = true;
+
 void main() {
     // texture * lightmap * colour - rd-vanilla with its default cvars
     // draws a plain texture * lightmap (no "overbright bits" doubling; any
@@ -49,11 +54,13 @@ void main() {
     // GLS_ATEST_* cases (tr_shader.cpp's alphaFunc parsing comment has the
     // full story) - 0 (the common case, no test) never enters any branch
     // below.
-    int alphaFuncMode = int(pc.uvScale.w + 0.5);
-    if ( alphaFuncMode == 1 && diffuse.a <= 0.0 ) discard;
-    else if ( alphaFuncMode == 2 && diffuse.a >= 0.5 ) discard;
-    else if ( alphaFuncMode == 3 && diffuse.a < 0.5 ) discard;
-    else if ( alphaFuncMode == 4 && diffuse.a < 0.75 ) discard;
+    if ( ALPHA_TEST ) {
+        int alphaFuncMode = int(pc.uvScale.w + 0.5);
+        if ( alphaFuncMode == 1 && diffuse.a <= 0.0 ) discard;
+        else if ( alphaFuncMode == 2 && diffuse.a >= 0.5 ) discard;
+        else if ( alphaFuncMode == 3 && diffuse.a < 0.5 ) discard;
+        else if ( alphaFuncMode == 4 && diffuse.a < 0.75 ) discard;
+    }
 
     vec4 lightmap = texture(lightmapTex, fragLightmapUV);
     if ((fragFlags & 64u) != 0u) {

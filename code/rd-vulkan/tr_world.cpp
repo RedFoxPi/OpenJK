@@ -236,12 +236,53 @@ struct WorldSurfaceBatch
 	// fog-only surfaces (RB_FogPass with FP_LE). What lies behind it is
 	// fogged through it.
 	bool fogOnly = false;
+	// This pass blends with what is behind its surface, not only with an
+	// opaque earlier pass of its own: the sky must be drawn before it
+	// (VK_FindBackdropBatches).
+	bool needsBackdrop = false;
+	// Its depth can go down before anything is shaded (the depth pre-pass):
+	// the first pass of a solid surface without alpha test, deform or
+	// polygon offset.
+	bool depthPrepass = false;
 	// animMap frames (descriptorSet is frame 0); empty for a single image.
 	std::vector<VkDescriptorSet> animFrames;
 	float animFreq = 0.0f;
 };
 
 static std::vector<WorldSurfaceBatch> s_worldSurfaces;
+// What one PVS cluster (and set of closed doors) sees: its surfaces, and
+// their batches (not the inline models') in s_worldSurfaces' order with
+// their bounds - the draw loop walks these instead of every batch of the
+// map. A few are kept, because a map with a sky portal draws two scenes from
+// different clusters every frame.
+struct VisibleBatch
+{
+	float mins[3], maxs[3];
+	uint32_t index;
+	bool depthPrepass;
+};
+struct PvsView
+{
+	int cluster = -2;	// -2: not computed
+	byte areamask[MAX_MAP_AREA_BYTES] = {};
+	std::vector<char> surfaces;	// per BSP surface; empty: no visibility data
+	std::vector<VisibleBatch> batches;
+	bool batchesDirty = true;
+};
+static const int NUM_PVS_VIEWS = 4;
+static PvsView s_pvsViews[NUM_PVS_VIEWS];
+static int s_pvsView = 0;	// the scene's
+static int s_pvsNextView = 0;	// replaced next
+
+static void VK_ResetPvsViews( int numSurfaces )
+{
+	for ( PvsView &view : s_pvsViews )
+	{
+		view = PvsView();
+		view.surfaces.assign( numSurfaces, 1 );
+	}
+	s_pvsView = s_pvsNextView = 0;
+}
 
 // One per LUMP_MODELS entry ([0] = the world, left empty): its bounds in
 // its own (compile-time) coordinates and its batches, as indices into the
@@ -419,6 +460,21 @@ static VkDeviceMemory s_skyVertexBufferMemory = VK_NULL_HANDLE;
 static VkBuffer s_skyIndexBuffer = VK_NULL_HANDLE;
 static VkDeviceMemory s_skyIndexBufferMemory = VK_NULL_HANDLE;
 static bool s_skyLoaded = false;
+// The map's sky surfaces (SURF_SKY): the sky shows through these only, see
+// VK_ProjectSky.
+static const int SKY_SUBDIVISIONS = 8;	// vanilla's, per box side
+static const int HALF_SKY_SUBDIVISIONS = SKY_SUBDIVISIONS / 2;
+static const uint32_t SKY_FACE_INDEXES = SKY_SUBDIVISIONS * SKY_SUBDIVISIONS * 6;
+struct SkySurface
+{
+	int surface;	// BSP surface index, for the PVS
+	bool planar;	// culled by its plane like vanilla's faces
+	vec3_t normal;
+	float dist;
+	vec3_t mins, maxs;
+	std::vector<float> triangles;	// 9 floats each
+};
+static std::vector<SkySurface> s_skySurfaces;
 
 // World fog (see VK_LoadWorldFog) - one entry per BSP LUMP_FOGS record,
 // indexed directly by dsurface_t.fogNum (WorldSurfaceBatch::fogIndex),
@@ -483,6 +539,8 @@ struct WorldFlare
 	// default view-angle-fade colour below - see VK_DrawWorldFlares's own
 	// comment for why most, but not all, real flare shaders need one.
 	std::string shaderName;
+	int fogIndex;	// dsurface_t.fogNum
+	bool fogFades;	// additive: fades out with the fog (adjustColorsForFog)
 };
 static std::vector<WorldFlare> s_worldFlares;
 
@@ -580,6 +638,7 @@ void VK_ShutdownWorld( void )
 	if ( s_skyIndexBuffer ) { vkDestroyBuffer( vk.device, s_skyIndexBuffer, nullptr ); s_skyIndexBuffer = VK_NULL_HANDLE; }
 	if ( s_skyIndexBufferMemory ) { vkFreeMemory( vk.device, s_skyIndexBufferMemory, nullptr ); s_skyIndexBufferMemory = VK_NULL_HANDLE; }
 	s_skyFaces.clear();
+	s_skySurfaces.clear();
 	s_skyLoaded = false;
 	s_worldFlares.clear();
 	s_brushModels.clear();
@@ -638,6 +697,7 @@ void VK_ShutdownWorld( void )
 	}
 	s_worldVideos.clear();
 	s_worldSurfaces.clear();
+	VK_ResetPvsViews( 0 );
 	s_worldLoaded = false;
 	s_skyboxPortal = false;
 	VK_ClearVis();
@@ -905,20 +965,24 @@ static void VK_LoadSky( const char *baseName )
 	// its actual size is otherwise irrelevant since it's always camera-
 	// centered, so a fixed constant well clear of both planes is fine.
 	const float boxSize = 2048.0f;
-	static const float corners[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
 
+	// Each side is vanilla's grid of cells (tr_sky.cpp), rows along t, so
+	// that a scene can draw only the cells its sky surfaces open up
+	// (VK_ProjectSky).
 	std::vector<WorldVertex> cpuVerts;
 	std::vector<uint32_t> cpuIndexes;
-	cpuVerts.reserve( 24 );
-	cpuIndexes.reserve( 36 );
+	cpuVerts.reserve( 6 * ( SKY_SUBDIVISIONS + 1 ) * ( SKY_SUBDIVISIONS + 1 ) );
+	cpuIndexes.reserve( 6 * SKY_FACE_INDEXES );
 
 	for ( int axis = 0; axis < 6; axis++ )
 	{
-		uint32_t vertBase = (uint32_t)cpuVerts.size();
-		for ( int c = 0; c < 4; c++ )
+		const uint32_t vertBase = (uint32_t)cpuVerts.size();
+		for ( int row = 0; row <= SKY_SUBDIVISIONS; row++ )
+		for ( int column = 0; column <= SKY_SUBDIVISIONS; column++ )
 		{
-			float s = corners[c][0], t = corners[c][1];
-			float b[3] = { s * boxSize, t * boxSize, boxSize };
+			const float s = ( column - HALF_SKY_SUBDIVISIONS ) / (float)HALF_SKY_SUBDIVISIONS;
+			const float t = ( row - HALF_SKY_SUBDIVISIONS ) / (float)HALF_SKY_SUBDIVISIONS;
+			const float b[3] = { s * boxSize, t * boxSize, boxSize };
 
 			WorldVertex v = {};
 			for ( int j = 0; j < 3; j++ )
@@ -926,35 +990,35 @@ static void VK_LoadSky( const char *baseName )
 				int k = st_to_vec[axis][j];
 				v.pos[j] = ( k < 0 ) ? -b[-k - 1] : b[k - 1];
 			}
-			// Bug found and fixed (see README.md): this used to stop at
-			// (s+1)*0.5/(t+1)*0.5, dropping rd-vanilla's real MakeSkyVec's
-			// (tr_sky.cpp) final `t = 1.0 - t` step - a real, separate V-flip
-			// on top of the (t+1)*0.5 remap, not just a naming coincidence.
-			// Without it the sky rendered upside down (tree-line texture
-			// detail appearing near the top of each face instead of the
-			// bottom).
+			// MakeSkyVec's mapping, with its V flip (t = 1.0 - t).
 			v.uv[0] = ( s + 1.0f ) * 0.5f;
 			v.uv[1] = 1.0f - ( t + 1.0f ) * 0.5f;
-			v.lightmapUV[0] = 0.0f;
-			v.lightmapUV[1] = 0.0f;
-			// `WorldVertex v = {}` above zero-inits colour to black, not
-			// white - see WorldVertex::color's own comment for why every
-			// non-vertex-lit vertex (sky faces included) needs this set
-			// explicitly rather than relying on a default.
+			// White: a zeroed colour would draw the sky black (see
+			// WorldVertex::color).
 			v.color[0] = v.color[1] = v.color[2] = v.color[3] = 1.0f;
 			cpuVerts.push_back( v );
 		}
 
-		uint32_t firstIndex = (uint32_t)cpuIndexes.size();
-		cpuIndexes.push_back( vertBase + 0 ); cpuIndexes.push_back( vertBase + 1 ); cpuIndexes.push_back( vertBase + 2 );
-		cpuIndexes.push_back( vertBase + 0 ); cpuIndexes.push_back( vertBase + 2 ); cpuIndexes.push_back( vertBase + 3 );
+		const uint32_t firstIndex = (uint32_t)cpuIndexes.size();
+		for ( uint32_t row = 0; row < SKY_SUBDIVISIONS; row++ )
+		{
+			for ( uint32_t column = 0; column < SKY_SUBDIVISIONS; column++ )
+			{
+				const uint32_t c0 = vertBase + row * ( SKY_SUBDIVISIONS + 1 ) + column, c1 = c0 + 1;
+				const uint32_t c3 = c0 + SKY_SUBDIVISIONS + 1, c2 = c3 + 1;
+				for ( uint32_t index : { c0, c1, c2, c0, c2, c3 } )
+				{
+					cpuIndexes.push_back( index );
+				}
+			}
+		}
 
 		VkDescriptorSet descriptorSet = VK_BuildWorldDescriptorSet( vk.worldDescriptorPool, faces[axis], s_whiteLightmap );
 		// vertexLit/fogIndex/scroll/blendMode are meaningless here - the sky
 		// draw loop uses its own dedicated push constants (camPos.w=1.0,
 		// fogColor.a=0, no scroll) and always vk.skyPipeline, never
 		// s_worldSurfaces' per-batch values.
-		s_skyFaces.push_back( { descriptorSet, firstIndex, 6u, { 0, 0, 0 }, { 0, 0, 0 }, false, -1, 0.0f, 0.0f, BLEND_OPAQUE } );
+		s_skyFaces.push_back( { descriptorSet, firstIndex, SKY_FACE_INDEXES, { 0, 0, 0 }, { 0, 0, 0 }, false, -1, 0.0f, 0.0f, BLEND_OPAQUE } );
 	}
 
 	VK_UploadDeviceLocalBuffer( cpuVerts.data(), cpuVerts.size() * sizeof( WorldVertex ),
@@ -2118,7 +2182,7 @@ static float VK_DistanceToAABB( const float p[3], const float mins[3], const flo
 	return sqrtf( d2 );
 }
 
-static bool VK_AABBOutsideFrustum( const float mins[3], const float maxs[3], const float planes[6][4] );
+static bool VK_AABBOutsideFrustum( const float mins[3], const float maxs[3], const float planes[6][4], int *outsidePlane = nullptr );
 
 // Draws every visible sprite group (see VK_BuildWorldSurfaceSprites) with
 // rd-vanilla's per-frame math: RB_DrawVerticalSurfaceSprites' distance fade
@@ -2130,7 +2194,7 @@ static bool VK_AABBOutsideFrustum( const float mins[3], const float maxs[3], con
 // aren't modelled. worldPush is the world loop's last-pushed state; it's
 // updated to what this pushes. Leaves the world vertex buffer bound again.
 static void VK_DrawWorldSurfaceSprites( VkCommandBuffer cmd, const refdef_t *fd, const float planes[6][4],
-	vkWorldPushConstants_t &worldPush )
+	const vkWorldPushConstants_t &viewPush, vkWorldPushConstants_t &worldPush )
 {
 	if ( s_spriteGroups.empty() || !vk.spriteVertexBufferMapped )
 	{
@@ -2320,7 +2384,7 @@ static void VK_DrawWorldSurfaceSprites( VkCommandBuffer cmd, const refdef_t *fd,
 			continue;
 		}
 
-		vkWorldPushConstants_t push = worldPush;
+		vkWorldPushConstants_t push = viewPush;
 		push.uvScale[0] = 1.0f;
 		push.uvScale[1] = 1.0f;
 		push.uvScale[2] = 0.0f;
@@ -2730,6 +2794,8 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		b.scrollS = st.scrollS;
 		b.scrollT = st.scrollT;
 		b.blendMode = groupBlend;
+		b.needsBackdrop = pass.blend;	// VK_FindBackdropBatches refines both
+		b.depthPrepass = !polygonOffset;
 		b.scaleS = st.scaleS;
 		b.scaleT = st.scaleT;
 		b.envMap = st.tcGenEnvironment;
@@ -2742,7 +2808,7 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		// Depth is written by unblended stages, and by blended ones only
 		// with `depthWrite` - rd-vanilla's GLS_DEPTHMASK_TRUE rule.
 		b.pipeline = VK_GetWorldStagePipeline( pass.blend, st.srcBlend, st.dstBlend, !pass.blend || st.depthWrite, !twoSided,
-			polygonOffset );
+			polygonOffset, false, st.alphaFunc != 0 );
 		b.stage = &st;
 		b.groupId = groupId;
 		b.stageIndex = (int)k;
@@ -2819,6 +2885,29 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 			}
 		}
 		s_worldSurfaces.push_back( b );
+	}
+}
+
+// Sets WorldSurfaceBatch::needsBackdrop. A surface's batches are consecutive
+// and in stage order here.
+static void VK_FindBackdropBatches( void )
+{
+	int groupId = -1;
+	bool covered = false;	// an earlier pass of this surface wrote every pixel
+	for ( WorldSurfaceBatch &b : s_worldSurfaces )
+	{
+		if ( b.groupId != groupId )
+		{
+			groupId = b.groupId;
+			covered = false;
+		}
+		const bool blends = b.stage ? b.needsBackdrop : b.blendMode != BLEND_OPAQUE;
+		b.needsBackdrop = blends && !covered;
+		// A single-pass batch only has a pipeline of its own for a polygon
+		// offset or as a fog volume's surface.
+		const bool plain = b.stage ? b.depthPrepass : b.pipeline == VK_NULL_HANDLE;
+		b.depthPrepass = plain && !blends && !covered && b.alphaFunc == 0 && b.deformGroup < 0 && !b.forceSight;
+		covered = covered || ( !blends && b.alphaFunc == 0 );
 	}
 }
 
@@ -2969,9 +3058,6 @@ static std::vector<int> s_visLeafSurfaces;
 static std::vector<byte> s_visData;	// numClusters rows of clusterBytes
 static int s_visNumClusters = 0;
 static int s_visClusterBytes = 0;
-static std::vector<char> s_surfaceInPVS;	// per BSP surface
-static int s_pvsCluster = -2;			// -2: not computed
-static byte s_pvsAreamask[MAX_MAP_AREA_BYTES];
 
 static void VK_LoadVis( const byte *base, const dheader_t *header, int numSurfaces )
 {
@@ -3011,8 +3097,7 @@ static void VK_LoadVis( const byte *base, const dheader_t *header, int numSurfac
 			s_visNumClusters = s_visClusterBytes = 0;
 		}
 	}
-	s_surfaceInPVS.assign( numSurfaces, 1 );
-	s_pvsCluster = -2;
+	VK_ResetPvsViews( numSurfaces );
 }
 
 static void VK_ClearVis( void )
@@ -3022,9 +3107,8 @@ static void VK_ClearVis( void )
 	s_visLeafs.clear();
 	s_visLeafSurfaces.clear();
 	s_visData.clear();
-	s_surfaceInPVS.clear();
+	VK_ResetPvsViews( 0 );
 	s_visNumClusters = s_visClusterBytes = 0;
-	s_pvsCluster = -2;
 }
 
 // R_PointInLeaf: the leaf, or -1 without nodes.
@@ -3072,24 +3156,32 @@ qboolean R_inPVS( vec3_t p1, vec3_t p2 )
 
 static void VK_MarkVisibleSurfaces( const refdef_t *fd )
 {
-	if ( s_surfaceInPVS.empty() )
+	if ( s_pvsViews[s_pvsView].surfaces.empty() )
 	{
 		return;
 	}
 	const int leaf = VK_PointInLeaf( fd->vieworg );
 	const int cluster = ( leaf >= 0 && leaf < (int)s_visLeafs.size() ) ? s_visLeafs[leaf].cluster : -1;
-	if ( cluster == s_pvsCluster && !memcmp( s_pvsAreamask, fd->areamask, sizeof( s_pvsAreamask ) ) )
+	for ( int i = 0; i < NUM_PVS_VIEWS; i++ )
 	{
-		return;
+		if ( s_pvsViews[i].cluster == cluster && !memcmp( s_pvsViews[i].areamask, fd->areamask, sizeof( fd->areamask ) ) )
+		{
+			s_pvsView = i;
+			return;
+		}
 	}
-	s_pvsCluster = cluster;
-	memcpy( s_pvsAreamask, fd->areamask, sizeof( s_pvsAreamask ) );
+	s_pvsView = s_pvsNextView;
+	s_pvsNextView = ( s_pvsNextView + 1 ) % NUM_PVS_VIEWS;
+	PvsView &view = s_pvsViews[s_pvsView];
+	view.cluster = cluster;
+	view.batchesDirty = true;
+	memcpy( view.areamask, fd->areamask, sizeof( view.areamask ) );
 	if ( cluster < 0 || cluster >= s_visNumClusters || s_visData.empty() )
 	{
-		std::fill( s_surfaceInPVS.begin(), s_surfaceInPVS.end(), 1 );
+		std::fill( view.surfaces.begin(), view.surfaces.end(), 1 );
 		return;
 	}
-	std::fill( s_surfaceInPVS.begin(), s_surfaceInPVS.end(), 0 );
+	std::fill( view.surfaces.begin(), view.surfaces.end(), 0 );
 	const byte *row = &s_visData[(size_t)cluster * s_visClusterBytes];
 	for ( const VisLeaf &l : s_visLeafs )
 	{
@@ -3107,9 +3199,9 @@ static void VK_MarkVisibleSurfaces( const refdef_t *fd )
 			if ( index >= 0 && index < (int)s_visLeafSurfaces.size() )
 			{
 				const int surf = s_visLeafSurfaces[index];
-				if ( surf >= 0 && surf < (int)s_surfaceInPVS.size() )
+				if ( surf >= 0 && surf < (int)view.surfaces.size() )
 				{
-					s_surfaceInPVS[surf] = 1;
+					view.surfaces[surf] = 1;
 				}
 			}
 		}
@@ -3118,7 +3210,223 @@ static void VK_MarkVisibleSurfaces( const refdef_t *fd )
 
 static bool VK_SurfaceInPVS( int surface )
 {
-	return surface < 0 || surface >= (int)s_surfaceInPVS.size() || s_surfaceInPVS[surface];
+	const std::vector<char> &visible = s_pvsViews[s_pvsView].surfaces;
+	return surface < 0 || surface >= (int)visible.size() || visible[surface];
+}
+
+// ---------------------------------------------------------------------------
+// Which part of the sky box a scene shows, as rd-vanilla's tr_sky.cpp: the
+// visible sky surfaces are clipped to the box's sides as seen from the eye,
+// and each side is drawn within the bounds of what falls on it, rounded out
+// to its grid of cells. Where the map has a gap but no sky surface, nothing
+// is drawn, and the cleared background stays.
+// ---------------------------------------------------------------------------
+static void VK_AddSkySurface( int index, const dsurface_t &surf, const drawVert_t *verts, int numVerts,
+	const int *drawIndexes, int numDrawIndexes )
+{
+	if ( surf.firstVert < 0 || surf.numVerts <= 0 || surf.firstVert + surf.numVerts > numVerts )
+	{
+		return;
+	}
+	const drawVert_t *v = verts + surf.firstVert;
+	SkySurface sky;
+	sky.surface = index;
+	sky.planar = surf.surfaceType == MST_PLANAR;
+	VectorCopy( surf.lightmapVecs[2], sky.normal );
+	sky.dist = DotProduct( v[0].xyz, sky.normal );
+	ClearBounds( sky.mins, sky.maxs );
+	auto addPoint = [&]( const float *p )
+	{
+		sky.triangles.insert( sky.triangles.end(), p, p + 3 );
+		AddPointToBounds( p, sky.mins, sky.maxs );
+	};
+	if ( surf.surfaceType == MST_PATCH )
+	{
+		std::vector<float> xyz, normals;
+		int width, height;
+		if ( !VK_SubdividePatchPositions( surf.patchWidth, surf.patchHeight, v, xyz, normals, width, height ) )
+		{
+			return;
+		}
+		for ( int row = 0; row + 1 < height; row++ )
+		{
+			for ( int column = 0; column + 1 < width; column++ )
+			{
+				const int c0 = row * width + column;
+				for ( int corner : { c0, c0 + width, c0 + 1, c0 + 1, c0 + width, c0 + width + 1 } )
+				{
+					addPoint( &xyz[(size_t)corner * 3] );
+				}
+			}
+		}
+	}
+	else
+	{
+		if ( surf.firstIndex < 0 || surf.firstIndex + surf.numIndexes > numDrawIndexes )
+		{
+			return;
+		}
+		for ( int k = 0; k + 2 < surf.numIndexes; k += 3 )
+		{
+			const int *tri = drawIndexes + surf.firstIndex + k;
+			if ( tri[0] < 0 || tri[0] >= surf.numVerts || tri[1] < 0 || tri[1] >= surf.numVerts || tri[2] < 0 || tri[2] >= surf.numVerts )
+			{
+				continue;
+			}
+			for ( int c = 0; c < 3; c++ )
+			{
+				addPoint( v[tri[c]].xyz );
+			}
+		}
+	}
+	if ( !sky.triangles.empty() )
+	{
+		s_skySurfaces.push_back( std::move( sky ) );
+	}
+}
+
+struct SkyBounds
+{
+	float mins[2][6], maxs[2][6];
+};
+
+// AddSkyPolygon
+static void VK_AddSkyPolygon( int numPoints, const vec3_t *points, SkyBounds &bounds )
+{
+	static const int vec_to_st[6][3] = {
+		{ -2, 3, 1 }, { 2, 3, -1 }, { 1, 3, 2 }, { -1, 3, -2 }, { -2, -1, 3 }, { -2, 1, -3 },
+	};
+	vec3_t sum = { 0, 0, 0 };
+	for ( int i = 0; i < numPoints; i++ )
+	{
+		VectorAdd( points[i], sum, sum );
+	}
+	const float ax = fabsf( sum[0] ), ay = fabsf( sum[1] ), az = fabsf( sum[2] );
+	const int axis = ( ax > ay && ax > az ) ? ( sum[0] < 0 ? 1 : 0 )
+		: ( ay > az && ay > ax ) ? ( sum[1] < 0 ? 3 : 2 ) : ( sum[2] < 0 ? 5 : 4 );
+	auto component = [&]( const float *p, int k ) { return k > 0 ? p[k - 1] : -p[-k - 1]; };
+	for ( int i = 0; i < numPoints; i++ )
+	{
+		const float dv = component( points[i], vec_to_st[axis][2] );
+		if ( dv < 0.001f )
+		{
+			continue;	// don't divide by zero
+		}
+		for ( int k = 0; k < 2; k++ )
+		{
+			const float st = component( points[i], vec_to_st[axis][k] ) / dv;
+			bounds.mins[k][axis] = std::min( bounds.mins[k][axis], st );
+			bounds.maxs[k][axis] = std::max( bounds.maxs[k][axis], st );
+		}
+	}
+}
+
+// ClipSkyPolygon: a triangle gains at most one point per plane.
+static void VK_ClipSkyPolygon( int numPoints, const vec3_t *points, int stage, SkyBounds &bounds )
+{
+	static const vec3_t planes[6] = { { 1, 1, 0 }, { 1, -1, 0 }, { 0, -1, 1 }, { 0, 1, 1 }, { 1, 0, 1 }, { -1, 0, 1 } };
+	const float epsilon = 0.1f;
+	const int MAX_POINTS = 16;
+	float dists[MAX_POINTS];
+	bool front = false, back = false;
+	if ( numPoints > MAX_POINTS - 2 )
+	{
+		return;
+	}
+	for ( ; stage < 6; stage++ )
+	{
+		front = back = false;
+		for ( int i = 0; i < numPoints; i++ )
+		{
+			dists[i] = DotProduct( points[i], planes[stage] );
+			front = front || dists[i] > epsilon;
+			back = back || dists[i] < -epsilon;
+		}
+		if ( front && back )
+		{
+			break;
+		}
+	}
+	if ( stage == 6 )
+	{
+		VK_AddSkyPolygon( numPoints, points, bounds );
+		return;
+	}
+	vec3_t clipped[2][MAX_POINTS];
+	int count[2] = { 0, 0 };
+	auto side = [&]( int i ) { return dists[i] > epsilon ? 0 : dists[i] < -epsilon ? 1 : 2; };	// 2: on the plane
+	for ( int i = 0; i < numPoints; i++ )
+	{
+		const int next = ( i + 1 ) % numPoints;
+		for ( int k = 0; k < 2; k++ )
+		{
+			if ( side( i ) == k || side( i ) == 2 )
+			{
+				VectorCopy( points[i], clipped[k][count[k]] );
+				count[k]++;
+			}
+		}
+		if ( side( i ) == 2 || side( next ) == 2 || side( next ) == side( i ) )
+		{
+			continue;
+		}
+		const float d = dists[i] / ( dists[i] - dists[next] );
+		for ( int k = 0; k < 2; k++ )
+		{
+			for ( int c = 0; c < 3; c++ )
+			{
+				clipped[k][count[k]][c] = points[i][c] + d * ( points[next][c] - points[i][c] );
+			}
+			count[k]++;
+		}
+	}
+	VK_ClipSkyPolygon( count[0], clipped[0], stage + 1, bounds );
+	VK_ClipSkyPolygon( count[1], clipped[1], stage + 1, bounds );
+}
+
+// The cells to draw of each side: columns and rows [first, last). False if
+// the scene shows no sky.
+static bool VK_ProjectSky( const float eye[3], const float planes[6][4], int first[6][2], int last[6][2] )
+{
+	SkyBounds bounds;
+	for ( int axis = 0; axis < 6; axis++ )
+	{
+		for ( int k = 0; k < 2; k++ )
+		{
+			bounds.mins[k][axis] = MAX_WORLD_COORD;
+			bounds.maxs[k][axis] = MIN_WORLD_COORD;
+		}
+	}
+	for ( const SkySurface &sky : s_skySurfaces )
+	{
+		// R_CullSurface's plane test, with its slack.
+		if ( !VK_SurfaceInPVS( sky.surface ) || ( sky.planar && DotProduct( eye, sky.normal ) < sky.dist - 8 ) ||
+			VK_AABBOutsideFrustum( sky.mins, sky.maxs, planes ) )
+		{
+			continue;
+		}
+		for ( size_t v = 0; v < sky.triangles.size(); v += 9 )
+		{
+			vec3_t points[3];
+			for ( int c = 0; c < 3; c++ )
+			{
+				VectorSubtract( &sky.triangles[v + c * 3], eye, points[c] );
+			}
+			VK_ClipSkyPolygon( 3, points, 0, bounds );
+		}
+	}
+	bool any = false;
+	for ( int axis = 0; axis < 6; axis++ )
+	{
+		for ( int k = 0; k < 2; k++ )
+		{
+			const float lo = Com_Clamp( -1.0f, 1.0f, bounds.mins[k][axis] ), hi = Com_Clamp( -1.0f, 1.0f, bounds.maxs[k][axis] );
+			first[axis][k] = (int)floorf( lo * HALF_SKY_SUBDIVISIONS ) + HALF_SKY_SUBDIVISIONS;
+			last[axis][k] = (int)ceilf( hi * HALF_SKY_SUBDIVISIONS ) + HALF_SKY_SUBDIVISIONS;
+		}
+		any = any || ( first[axis][0] < last[axis][0] && first[axis][1] < last[axis][1] );
+	}
+	return any;
 }
 
 void RE_LoadWorldMap( const char *name )
@@ -3324,6 +3632,10 @@ void RE_LoadWorldMap( const char *name )
 					flare.normal[1] = surf.lightmapVecs[2][1];
 					flare.normal[2] = surf.lightmapVecs[2][2];
 					flare.image = flareImg;
+					flare.fogIndex = surf.fogNum >= 0 && surf.fogNum < (int)s_worldFogs.size() ? surf.fogNum : -1;
+					const std::vector<vkShaderStage_t> *flareStages = VK_GetShaderStages( shaders[surf.shaderNum].shader );
+					flare.fogFades = flareStages && !flareStages->empty() && ( *flareStages )[0].blend &&
+						( *flareStages )[0].srcBlend == VK_BLEND_FACTOR_ONE && ( *flareStages )[0].dstBlend == VK_BLEND_FACTOR_ONE;
 					// Always additive, regardless of what VK_GetShaderBlendMode
 					// would classify this shader's own blendFunc as - not just
 					// a default for the "no blendFunc keyword" case (unlike
@@ -3393,6 +3705,10 @@ void RE_LoadWorldMap( const char *name )
 		// sky - it's supposed to be a portal/skybox, not a surface with its
 		// own diffuse map, so skip it here too rather than draw the sky
 		// shader's (usually unrelated or missing) base image as a wall.
+		if ( ( shaders[surf.shaderNum].surfaceFlags & SURF_SKY ) && surfaceModel[i] == 0 )
+		{
+			VK_AddSkySurface( i, surf, verts, numVerts, indexes, numIndexes );
+		}
 		if ( shaders[surf.shaderNum].surfaceFlags & ( SURF_NODRAW | SURF_SKY ) )
 		{
 			continue;
@@ -3772,7 +4088,7 @@ void RE_LoadWorldMap( const char *name )
 				b.pipeline = VK_GetWorldStagePipeline( blend,
 					b.blendMode == BLEND_ADDITIVE ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA,
 					b.blendMode == BLEND_ADDITIVE ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-					!blend || b.depthWrite, !b.twoSided, true );
+					!blend || b.depthWrite, !b.twoSided, true, false, b.alphaFunc != 0 );
 			}
 		}
 		if ( fogOnly && s_worldSurfaces.size() > batchesBefore )
@@ -3784,7 +4100,8 @@ void RE_LoadWorldMap( const char *name )
 			b.blendMode = BLEND_ALPHA;
 			b.stageFlags = 128u;	// world.frag: output the fog colour, alpha = density
 			b.pipeline = VK_GetWorldStagePipeline( true, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-				false, !b.twoSided, false );
+				false, !b.twoSided, false, false, false );
+			b.alphaFunc = 0;
 		}
 		for ( size_t b = batchesBefore; b < s_worldSurfaces.size(); b++ )
 		{
@@ -3837,6 +4154,7 @@ void RE_LoadWorldMap( const char *name )
 	// safe: each batch's firstIndex/indexCount are offsets into the shared
 	// vertex/index buffers uploaded below, independent of this vector's own
 	// order.
+	VK_FindBackdropBatches();
 	VK_GroupWorldSurfacesByState( cpuIndexes );
 	VK_BuildPatchLodLevels( cpuIndexes );
 
@@ -3892,7 +4210,7 @@ void RE_LoadWorldMap( const char *name )
 
 	// Dynamic-light surfaces, now that every surface's indexes are where
 	// they stay: one per candidate surface, from its first batch.
-	s_dlightImage = VK_FindImage( "gfx/2d/dlight" );
+	s_dlightImage = VK_FindImage( "gfx/2d/dlight", true, false );
 	if ( !s_dlightImage )
 	{
 		ri.Printf( PRINT_WARNING, "rd-vulkan: gfx/2d/dlight not found, dynamic lights won't light the world\n" );
@@ -4210,7 +4528,8 @@ static void VK_ExtractFrustumPlanes( const float *mvp, float planes[6][4] )
 // visibility test, which is exactly what culling needs: false negatives
 // here would incorrectly hide visible geometry, false positives just mean
 // an off-screen box gets submitted anyway, harmless).
-static bool VK_AABBOutsideFrustum( const float mins[3], const float maxs[3], const float planes[6][4] )
+// outsidePlane, if given, gets the plane that rejected it.
+static bool VK_AABBOutsideFrustum( const float mins[3], const float maxs[3], const float planes[6][4], int *outsidePlane )
 {
 	for ( int i = 0; i < 6; i++ )
 	{
@@ -4222,6 +4541,10 @@ static bool VK_AABBOutsideFrustum( const float mins[3], const float maxs[3], con
 		float z = ( p[2] >= 0 ) ? maxs[2] : mins[2];
 		if ( p[0] * x + p[1] * y + p[2] * z + p[3] < 0 )
 		{
+			if ( outsidePlane )
+			{
+				*outsidePlane = i;
+			}
 			return true;
 		}
 	}
@@ -4363,6 +4686,20 @@ void VK_DrawWorldFlares( const float *mvp, const refdef_t *fd )
 			if ( glow < 0.0f ) glow = 0.0f;
 			if ( glow > 1.0f ) glow = 1.0f;
 			colorR = colorG = colorB = glow;
+		}
+		// rd-vanilla's adjustColorsForFog for an additive stage (poly.vert's
+		// flag 8). The quad faces the camera, so all of it is at one depth.
+		if ( flare.fogFades && ( s_laGoggles || flare.fogIndex >= 0 ) )
+		{
+			const float opaque = s_laGoggles ? s_laGogglesFog.opaqueDist : s_worldFogs[flare.fogIndex].opaqueDist;
+			const float depth = DotProduct( origin, fd->viewaxis[0] ) - DotProduct( fd->vieworg, fd->viewaxis[0] );
+			if ( opaque > 0.0f && depth > 0.0f )
+			{
+				const float keep = 1.0f - sqrtf( std::min( depth / opaque, 1.0f ) );
+				colorR *= keep;
+				colorG *= keep;
+				colorB *= keep;
+			}
 		}
 
 		float radius = flare.radius;
@@ -4554,70 +4891,6 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		return;
 	}
 
-	// Sky, drawn first with depth test/write both off (vk.skyPipeline) so it
-	// never occludes or is occluded by anything - normal depth-tested world
-	// geometry drawn afterward naturally overdraws it wherever real geometry
-	// exists. Uses a translation-stripped view matrix (origin forced to 0,
-	// same rotation) so the box is always camera-centered regardless of
-	// player position, i.e. reads as infinitely distant.
-	if ( s_skyLoaded && !( s_skyboxPortal && !( fd->rdflags & RDF_SKYBOXPORTAL ) ) && !vk.glowPass )
-	{
-		refdef_t skyFd = *fd;
-		VectorClear( skyFd.vieworg );
-		float skyView[16], skyMvp[16];
-		VK_BuildViewMatrix( &skyFd, skyView );
-		VK_MultiplyMatrix( skyView, projMatrix, skyMvp );
-
-		if ( vk.skyPipeline != vk.lastBoundPipeline )
-		{
-			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.skyPipeline );
-			vk.lastBoundPipeline = vk.skyPipeline;
-		}
-
-		// Sky never gets fogged (fogColor.a = 0 disables the mix in
-		// world.frag) - it's meant to read as infinitely distant, and this
-		// renderer's flat-colour fog fallback for farbox-less skies (see
-		// VK_LoadSky) already approximates the same "hazy backdrop" look
-		// fog would otherwise add here. camPos.xyz is irrelevant with fog
-		// off, left zeroed - but camPos.w (the overbright factor, see
-		// world.frag's comment) is NOT irrelevant, and is deliberately 1.0
-		// here, NOT the 2.0 real BSP-lightmapped world geometry needs:
-		// rd-vanilla's own real sky draw (DrawSkyBox, tr_sky.cpp) sets a flat
-		// `tr.identityLight` vertex colour specifically to cancel overbright
-		// for sky faces, so a farbox texture shows at its own natural
-		// brightness rather than doubled - sky is paired with a white
-		// "lightmap" purely so it can reuse this same descriptor-set/shader
-		// plumbing (VK_LoadSky), not because it should be shaded like a real
-		// baked-and-overbright-compensated lightmapped surface. Getting this
-		// backwards silently clipped any map's real sky texture toward solid
-		// white - a user-reported "Vulkan looks much brighter than
-		// rd-vanilla" symptom, not a subtle one. Push the whole struct, not
-		// just mvp - an undersized push leaves camPos/fogColor holding
-		// whatever a previous draw call in this command buffer wrote there
-		// (Vulkan push constants persist across draws until overwritten),
-		// not zero.
-		vkWorldPushConstants_t skyPush = {};
-		memcpy( skyPush.mvp, skyMvp, sizeof( skyMvp ) );
-		skyPush.camPos[3] = 0.0f; // texture matrix m1 (see world.vert)
-		// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's own
-		// comment (tr_local.h). Sky doesn't support tcMod scale (not a real
-		// .shader-driven surface the same way BSP geometry is).
-		skyPush.uvScale[0] = 1.0f;
-		skyPush.uvScale[1] = 1.0f;
-		vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-			0, sizeof( skyPush ), &skyPush );
-
-		VkDeviceSize skyVertexOffset = 0;
-		vkCmdBindVertexBuffers( cmd, 0, 1, &s_skyVertexBuffer, &skyVertexOffset );
-		vkCmdBindIndexBuffer( cmd, s_skyIndexBuffer, 0, VK_INDEX_TYPE_UINT32 );
-
-		for ( const WorldSurfaceBatch &face : s_skyFaces )
-		{
-			vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
-				0, 1, &face.descriptorSet, 0, nullptr );
-			vkCmdDrawIndexed( cmd, face.indexCount, 1, face.firstIndex, 0, 0 );
-		}
-	}
 
 	if ( vk.worldPipeline != vk.lastBoundPipeline )
 	{
@@ -4714,7 +4987,6 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	}
 
 	static int s_debugCullLogsRemaining = 3;
-	int culledCount = 0;
 	VK_MarkVisibleSurfaces( fd );
 
 	float timeSeconds = (float)fd->time / 1000.0f;
@@ -4745,7 +5017,26 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	{
 		uint32_t firstIndex = 0, count = 0;
 		int32_t vertexOffset = 0;
+		// Indices of surfaces outside the view right after the range: a
+		// batch that follows them extends the draw across them
+		// (skipOutsideBatch).
+		uint32_t bridge = 0;
+		// The state group and stage it was built for (-1: don't compare).
+		int stateGroup = -1, stageIndex = 0;
 	} pending;
+	// A surface left out because it is outside one of the view's side
+	// planes has no pixels, so drawing it changes nothing but costs its
+	// vertices - far less than splitting the draw around it, up to a point.
+	// Not for the far plane (vanilla's distance cull, nearer than the
+	// projection's) or the PVS: those surfaces could show.
+	const uint32_t MAX_BRIDGE_INDEXES = 3000;
+	auto skipOutsideBatch = [&]( const WorldSurfaceBatch &batch )
+	{
+		if ( pending.count && batch.firstIndex == pending.firstIndex + pending.count + pending.bridge )
+		{
+			pending.bridge += batch.indexCount;
+		}
+	};
 	VkDescriptorSet boundSet = VK_NULL_HANDLE;
 	auto flushPending = [&]()
 	{
@@ -4754,6 +5045,8 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			vkCmdDrawIndexed( cmd, pending.count, 1, pending.firstIndex, pending.vertexOffset, 0 );
 			vk.statsWorldDraws++;
 			pending.count = 0;
+			pending.bridge = 0;
+			pending.stateGroup = -1;
 		}
 	};
 
@@ -4776,6 +5069,40 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			// Vanilla fogs nothing on a fog volume's surface seen from
 			// outside (RB_CalcFogTexCoords: a point on the fog plane is at
 			// depth 0); from inside it fogs by distance.
+			return;
+		}
+		uint32_t firstIndex = batch.firstIndex, indexCount = batch.indexCount;
+		if ( batch.patchLod >= 0 )
+		{
+			VK_PatchLodRange( batch.patchLod, lodCam, lodForward, firstIndex, indexCount );
+		}
+		auto extendPending = [&]()
+		{
+			if ( firstIndex != pending.firstIndex + pending.count &&
+				( firstIndex != pending.firstIndex + pending.count + pending.bridge || pending.bridge > MAX_BRIDGE_INDEXES ) )
+			{
+				return false;
+			}
+			pending.count = firstIndex + indexCount - pending.firstIndex;
+			pending.bridge = 0;
+			return true;
+		};
+		// Batches of one state group and stage have the same state by
+		// definition (VK_GroupWorldSurfacesByState), and what's pending has
+		// it bound and pushed already.
+		if ( pending.count && batch.stateGroup == pending.stateGroup && batch.stageIndex == pending.stageIndex )
+		{
+			vk.statsWorldBatches++;
+			if ( !extendPending() )
+			{
+				const int32_t vertexOffset = pending.vertexOffset;
+				flushPending();
+				pending.firstIndex = firstIndex;
+				pending.count = indexCount;
+				pending.vertexOffset = vertexOffset;
+				pending.stateGroup = batch.stateGroup;
+				pending.stageIndex = batch.stageIndex;
+			}
 			return;
 		}
 		// s_worldSurfaces is sorted by blend mode (RE_LoadWorldMap), so this
@@ -4804,6 +5131,10 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			pipeline = ( batch.blendMode == BLEND_ALPHA )
 				? ( batch.depthWrite ? vk.worldPipelineAlphaDepthWriteCulled : vk.worldPipelineAlphaCulled )
 				: ( batch.blendMode == BLEND_ADDITIVE ) ? vk.worldPipelineAdditiveCulled : vk.worldPipelineCulled;
+		}
+		if ( !batch.pipeline )
+		{
+			pipeline = VK_WorldPipelineFor( pipeline, batch.alphaFunc );
 		}
 		// This batch's push constants, rebuilt every time and only sent when
 		// they differ from the last push - consecutive batches usually match.
@@ -4924,16 +5255,11 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		// rd-vanilla's batching of consecutive same-shader surfaces into one
 		// tess buffer; driver cost is per draw call, and t2_rancor issued
 		// ~12000 of them per frame.
-		uint32_t firstIndex = batch.firstIndex, indexCount = batch.indexCount;
-		if ( batch.patchLod >= 0 )
-		{
-			VK_PatchLodRange( batch.patchLod, lodCam, lodForward, firstIndex, indexCount );
-		}
 		if ( pending.count && pipeline == vk.lastBoundPipeline && set == boundSet && deformed == deformBufferBound &&
-			vertexOffset == pending.vertexOffset && firstIndex == pending.firstIndex + pending.count &&
-			memcmp( &next, &worldPush, sizeof( next ) ) == 0 )
+			vertexOffset == pending.vertexOffset && memcmp( &next, &worldPush, sizeof( next ) ) == 0 && extendPending() )
 		{
-			pending.count += indexCount;
+			pending.stateGroup = batch.stateGroup;
+			pending.stageIndex = batch.stageIndex;
 			return;
 		}
 		flushPending();
@@ -4963,6 +5289,8 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		pending.firstIndex = firstIndex;
 		pending.count = indexCount;
 		pending.vertexOffset = vertexOffset;
+		pending.stateGroup = batch.stateGroup;
+		pending.stageIndex = batch.stageIndex;
 	};
 
 	// Inline BSP models (doors, movers, fans, func_static, breakables),
@@ -5023,6 +5351,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			}
 			lodCam = base.camPos;
 			lodForward = forwardLocal;
+			pending.stateGroup = -1;	// another transform and time
 			for ( uint32_t index : bm.batches )
 			{
 				const WorldSurfaceBatch &batch = s_worldSurfaces[index];
@@ -5034,6 +5363,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			lodCam = fd->vieworg;
 			lodForward = fd->viewaxis[0];
 		}
+		pending.stateGroup = -1;
 	};
 
 	// Dynamic lights on the opaque world and inline models, rd-vanilla's
@@ -5190,11 +5520,210 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		memset( &worldPush, 0xff, sizeof( worldPush ) );
 	};
 
-	bool spritesDrawn = false;
-	for ( const WorldSurfaceBatch &batch : s_worldSurfaces )
+	PvsView &pvsView = s_pvsViews[s_pvsView];
+	if ( pvsView.batchesDirty )
 	{
+		pvsView.batchesDirty = false;
+		pvsView.batches.clear();
+		for ( size_t i = 0; i < s_worldSurfaces.size(); i++ )
+		{
+			const WorldSurfaceBatch &batch = s_worldSurfaces[i];
+			if ( !batch.bmodel && VK_SurfaceInPVS( batch.groupId ) )
+			{
+				VisibleBatch visible;
+				VectorCopy( batch.mins, visible.mins );
+				VectorCopy( batch.maxs, visible.maxs );
+				visible.index = (uint32_t)i;
+				visible.depthPrepass = batch.depthPrepass;
+				pvsView.batches.push_back( visible );
+			}
+		}
+	}
+
+	// Sky, drawn once the surfaces that cover their pixels are down, at the
+	// farthest depth (the viewport's depth range is 1 to 1): it appears
+	// exactly where nothing was drawn yet, the same picture as drawing it
+	// first, without shading the part that ends up hidden. Must come before
+	// anything that blends with what is behind it (see
+	// WorldSurfaceBatch::needsBackdrop). Uses a translation-stripped view
+	// matrix (origin forced to 0, same rotation) so the box is always
+	// camera-centered regardless of player position, i.e. reads as
+	// infinitely distant.
+	bool skyDrawn = false;
+	auto drawSky = [&]()
+	{
+		skyDrawn = true;
+		int skyFirst[6][2], skyLast[6][2];
+		if ( s_skyLoaded && !( s_skyboxPortal && !( fd->rdflags & RDF_SKYBOXPORTAL ) ) && !vk.glowPass &&
+			VK_ProjectSky( fd->vieworg, frustumPlanes, skyFirst, skyLast ) )
+		{
+			refdef_t skyFd = *fd;
+			VectorClear( skyFd.vieworg );
+			float skyView[16], skyMvp[16];
+			VK_BuildViewMatrix( &skyFd, skyView );
+			VK_MultiplyMatrix( skyView, projMatrix, skyMvp );
+
+			if ( vk.skyPipeline != vk.lastBoundPipeline )
+			{
+				vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.skyPipeline );
+				vk.lastBoundPipeline = vk.skyPipeline;
+			}
+
+			// Sky never gets fogged (fogColor.a = 0 disables the mix in
+			// world.frag) - it's meant to read as infinitely distant, and this
+			// renderer's flat-colour fog fallback for farbox-less skies (see
+			// VK_LoadSky) already approximates the same "hazy backdrop" look
+			// fog would otherwise add here. camPos.xyz is irrelevant with fog
+			// off, left zeroed - but camPos.w (the overbright factor, see
+			// world.frag's comment) is NOT irrelevant, and is deliberately 1.0
+			// here, NOT the 2.0 real BSP-lightmapped world geometry needs:
+			// rd-vanilla's own real sky draw (DrawSkyBox, tr_sky.cpp) sets a flat
+			// `tr.identityLight` vertex colour specifically to cancel overbright
+			// for sky faces, so a farbox texture shows at its own natural
+			// brightness rather than doubled - sky is paired with a white
+			// "lightmap" purely so it can reuse this same descriptor-set/shader
+			// plumbing (VK_LoadSky), not because it should be shaded like a real
+			// baked-and-overbright-compensated lightmapped surface. Getting this
+			// backwards silently clipped any map's real sky texture toward solid
+			// white - a user-reported "Vulkan looks much brighter than
+			// rd-vanilla" symptom, not a subtle one. Push the whole struct, not
+			// just mvp - an undersized push leaves camPos/fogColor holding
+			// whatever a previous draw call in this command buffer wrote there
+			// (Vulkan push constants persist across draws until overwritten),
+			// not zero.
+			vkWorldPushConstants_t skyPush = {};
+			memcpy( skyPush.mvp, skyMvp, sizeof( skyMvp ) );
+			skyPush.camPos[3] = 0.0f; // texture matrix m1 (see world.vert)
+			// Identity, not zero-init's 0,0 - see vkWorldPushConstants_t's own
+			// comment (tr_local.h). Sky doesn't support tcMod scale (not a real
+			// .shader-driven surface the same way BSP geometry is).
+			skyPush.uvScale[0] = 1.0f;
+			skyPush.uvScale[1] = 1.0f;
+			vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+				0, sizeof( skyPush ), &skyPush );
+
+			VkViewport skyViewport = viewport;
+			skyViewport.minDepth = skyViewport.maxDepth = 1.0f;
+			vkCmdSetViewport( cmd, 0, 1, &skyViewport );
+
+			VkDeviceSize skyVertexOffset = 0;
+			vkCmdBindVertexBuffers( cmd, 0, 1, &s_skyVertexBuffer, &skyVertexOffset );
+			vkCmdBindIndexBuffer( cmd, s_skyIndexBuffer, 0, VK_INDEX_TYPE_UINT32 );
+
+			for ( size_t axis = 0; axis < s_skyFaces.size(); axis++ )
+			{
+				const WorldSurfaceBatch &face = s_skyFaces[axis];
+				const int columns = skyLast[axis][0] - skyFirst[axis][0], rows = skyLast[axis][1] - skyFirst[axis][1];
+				if ( columns <= 0 || rows <= 0 )
+				{
+					continue;
+				}
+				vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
+					0, 1, &face.descriptorSet, 0, nullptr );
+				// Whole rows are one range.
+				const int numDraws = columns == SKY_SUBDIVISIONS ? 1 : rows;
+				for ( int row = 0; row < numDraws; row++ )
+				{
+					vkCmdDrawIndexed( cmd, (uint32_t)( columns * ( numDraws == 1 ? rows : 1 ) * 6 ), 1,
+						face.firstIndex + ( ( skyFirst[axis][1] + row ) * SKY_SUBDIVISIONS + skyFirst[axis][0] ) * 6, 0, 0 );
+				}
+			}
+			vkCmdSetViewport( cmd, 0, 1, &viewport );
+		}
+	};
+	auto drawSkyOverWorld = [&]()
+	{
+		if ( skyDrawn )
+		{
+			return;
+		}
+		flushPending();
+		drawSky();
+		// Back to the world's buffers; its push constants and descriptor set
+		// were replaced (no real push is all 0xff bytes).
+		const VkDeviceSize zero = 0;
+		vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
+		vkCmdBindIndexBuffer( cmd, s_worldIndexBuffer, 0, VK_INDEX_TYPE_UINT32 );
+		deformBufferBound = false;
+		boundSet = VK_NULL_HANDLE;
+		memset( &worldPush, 0xff, sizeof( worldPush ) );
+	};
+
+	// Depth pre-pass: the solid surfaces' depth first, without shading, so
+	// that afterwards only the nearest surface of each pixel is shaded. The
+	// picture is the same: the passes test LESS_OR_EQUAL against the depth
+	// the same vertex shader wrote, so of several surfaces at one depth the
+	// last one drawn still wins.
+	static cvar_t *r_depthPrepass = ri.Cvar_Get( "r_depthPrepass", "1", CVAR_ARCHIVE );
+	if ( r_depthPrepass->integer && !vk.glowPass )
+	{
+		for ( int culled = 0; culled < 2; culled++ )
+		{
+			uint32_t first = 0, count = 0;
+			auto flushDepth = [&]()
+			{
+				if ( count )
+				{
+					if ( vk.lastBoundPipeline != vk.worldPipelineDepth[culled] )
+					{
+						vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineDepth[culled] );
+						vk.lastBoundPipeline = vk.worldPipelineDepth[culled];
+					}
+					vkCmdDrawIndexed( cmd, count, 1, first, 0, 0 );
+					count = 0;
+				}
+			};
+			for ( const VisibleBatch &visible : pvsView.batches )
+			{
+				if ( !visible.depthPrepass || VK_AABBOutsideFrustum( visible.mins, visible.maxs, frustumPlanes ) )
+				{
+					continue;
+				}
+				const WorldSurfaceBatch &batch = s_worldSurfaces[visible.index];
+				if ( batch.twoSided == ( culled != 0 ) )
+				{
+					continue;
+				}
+				uint32_t firstIndex = batch.firstIndex, indexCount = batch.indexCount;
+				if ( batch.patchLod >= 0 )
+				{
+					VK_PatchLodRange( batch.patchLod, lodCam, lodForward, firstIndex, indexCount );
+				}
+				if ( count && firstIndex == first + count )
+				{
+					count += indexCount;
+					continue;
+				}
+				flushDepth();
+				first = firstIndex;
+				count = indexCount;
+			}
+			flushDepth();
+		}
+	}
+
+	bool spritesDrawn = false;
+	int drawnCount = 0;
+	for ( const VisibleBatch &visible : pvsView.batches )
+	{
+		int outsidePlane = 0;
+		if ( VK_AABBOutsideFrustum( visible.mins, visible.maxs, frustumPlanes, &outsidePlane ) )
+		{
+			if ( outsidePlane < 5 )
+			{
+				skipOutsideBatch( s_worldSurfaces[visible.index] );
+			}
+			continue;
+		}
+		const WorldSurfaceBatch &batch = s_worldSurfaces[visible.index];
+		drawnCount++;
+		if ( !skyDrawn && batch.needsBackdrop )
+		{
+			drawSkyOverWorld();
+		}
 		if ( !spritesDrawn && batch.blendMode != BLEND_OPAQUE )
 		{
+			drawSkyOverWorld();
 			flushPending();
 			if ( deformBufferBound )
 			{
@@ -5204,7 +5733,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			}
 			if ( !vk.glowPass )
 			{
-				VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
+				VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, viewPush, worldPush );
 			}
 			boundSet = VK_NULL_HANDLE;
 			drawBrushEntities( false );
@@ -5214,20 +5743,12 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			}
 			spritesDrawn = true;
 		}
-		if ( batch.bmodel )
-		{
-			continue;
-		}
-		if ( !VK_SurfaceInPVS( batch.groupId ) || VK_AABBOutsideFrustum( batch.mins, batch.maxs, frustumPlanes ) )
-		{
-			culledCount++;
-			continue;
-		}
 		drawBatch( batch, viewPush, timeSeconds );
 	}
 
 	if ( !spritesDrawn )
 	{
+		drawSkyOverWorld();
 		flushPending();
 		if ( deformBufferBound )
 		{
@@ -5237,7 +5758,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		}
 		if ( !vk.glowPass )
 		{
-			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, worldPush );
+			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, viewPush, worldPush );
 		}
 		boundSet = VK_NULL_HANDLE;
 		drawBrushEntities( false );
@@ -5252,7 +5773,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	{
 		s_debugCullLogsRemaining--;
 		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: frustum culling: %d/%d world batches culled\n",
-			culledCount, (int)s_worldSurfaces.size() );
+			(int)s_worldSurfaces.size() - drawnCount, (int)s_worldSurfaces.size() );
 	}
 
 	// Ghoul2 entities (tr_model.cpp) - drawn while the scene's 3D viewport/
@@ -5350,21 +5871,21 @@ static void VK_SetViewFogIndex( const refdef_t *fd )
 // two box corners) that is the eye's fog or matches its colour; else the
 // first one it overlaps at all. The global fog's bounds are the world, so
 // it's taken unless a volume before it in the BSP holds the entity.
-static int VK_EntityFogIndex( const float c[3], float r )
+static int VK_FogIndexForBounds( const float lo[3], const float hi[3] )
 {
 	int partialFog = -1;
 	for ( int i = 0; i < (int)s_worldFogs.size(); i++ )
 	{
 		const float (*b)[3] = s_worldFogs[i].bounds;
-		if ( c[0] - r >= b[0][0] && c[0] + r <= b[1][0] && c[1] - r >= b[0][1] && c[1] + r <= b[1][1]
-			&& c[2] - r >= b[0][2] && c[2] + r <= b[1][2] )
+		if ( lo[0] >= b[0][0] && hi[0] <= b[1][0] && lo[1] >= b[0][1] && hi[1] <= b[1][1]
+			&& lo[2] >= b[0][2] && hi[2] <= b[1][2] )
 		{
 			return i;
 		}
-		const bool lowIn = c[0] - r >= b[0][0] && c[1] - r >= b[0][1] && c[2] - r >= b[0][2]
-			&& c[0] - r <= b[1][0] && c[1] - r <= b[1][1] && c[2] - r <= b[1][2];
-		const bool highIn = c[0] + r >= b[0][0] && c[1] + r >= b[0][1] && c[2] + r >= b[0][2]
-			&& c[0] + r <= b[1][0] && c[1] + r <= b[1][1] && c[2] + r <= b[1][2];
+		const bool lowIn = lo[0] >= b[0][0] && lo[1] >= b[0][1] && lo[2] >= b[0][2]
+			&& lo[0] <= b[1][0] && lo[1] <= b[1][1] && lo[2] <= b[1][2];
+		const bool highIn = hi[0] >= b[0][0] && hi[1] >= b[0][1] && hi[2] >= b[0][2]
+			&& hi[0] <= b[1][0] && hi[1] <= b[1][1] && hi[2] <= b[1][2];
 		if ( lowIn || highIn )
 		{
 			// Vanilla's tr.refdef.fogIndex is 0 (its unused slot) when the
@@ -5383,6 +5904,28 @@ static int VK_EntityFogIndex( const float c[3], float r )
 		}
 	}
 	return partialFog;
+}
+
+static int VK_EntityFogIndex( const float c[3], float r )
+{
+	const float lo[3] = { c[0] - r, c[1] - r, c[2] - r }, hi[3] = { c[0] + r, c[1] + r, c[2] + r };
+	return VK_FogIndexForBounds( lo, hi );
+}
+
+bool VK_GetPolyFog( const refdef_t *fd, const float mins[3], const float maxs[3], vkPolyFog_t &fog )
+{
+	if ( ( fd->rdflags & RDF_NOWORLDMODEL ) || !s_worldLoaded )
+	{
+		return false;
+	}
+	fog.goggles = s_laGoggles;
+	const int fogIndex = s_laGoggles ? -1 : VK_FogIndexForBounds( mins, maxs );
+	if ( !s_laGoggles && ( fogIndex < 0 || s_worldFogs[fogIndex].opaqueDist <= 0.0f ) )
+	{
+		return false;
+	}
+	fog.opaque = s_laGoggles ? s_laGogglesFog.opaqueDist : s_worldFogs[fogIndex].opaqueDist;
+	return VK_SurfaceFogPush( fogIndex, fog.color, fog.distance, fog.start );
 }
 
 // Fog for one RT_MODEL entity draw (Ghoul2 or static .md3), which shares

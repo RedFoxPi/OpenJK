@@ -354,7 +354,7 @@ struct VulkanParticleCloud
 
 	void Initialize( int count, const char *texturePath )
 	{
-		image = VK_FindImage( texturePath );
+		image = VK_FindImage( texturePath, true, false );
 		if ( !image )
 		{
 			ri.Printf( PRINT_WARNING, "rd-vulkan: weather: could not find texture %s\n", texturePath );

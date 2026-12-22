@@ -362,6 +362,11 @@ static void VK_CreateLogicalDevice( void )
 		vk.maxAnisotropy = props.limits.maxSamplerAnisotropy < 16.0f ? props.limits.maxSamplerAnisotropy : 16.0f;
 	}
 
+	// Compressed textures, by rd-vanilla's cvar and default.
+	const cvar_t *compress = ri.Cvar_Get( "r_ext_compress_textures", "1", CVAR_ARCHIVE_ND | CVAR_LATCH );
+	vk.textureCompression = supported.textureCompressionBC && compress->integer;
+	features.textureCompressionBC = vk.textureCompression ? VK_TRUE : VK_FALSE;
+
 	VkDeviceCreateInfo ci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 	ci.queueCreateInfoCount = 1;
 	ci.pQueueCreateInfos = &queueInfo;
@@ -1244,10 +1249,9 @@ static void VK_CreateWorldPipeline( void )
 	// the depth its first pass wrote.
 	depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 
-	// Sky variant: test/write both off (see vk.skyPipeline's comment in
+	// Sky variant: no depth write (see vk.skyPipeline's comment in
 	// tr_local.h) - otherwise identical, same layout/shaders/vertex format.
 	VkPipelineDepthStencilStateCreateInfo skyDepthStencil = depthStencil;
-	skyDepthStencil.depthTestEnable = VK_FALSE;
 	skyDepthStencil.depthWriteEnable = VK_FALSE;
 
 	VkPipelineColorBlendAttachmentState blendAttachment = {};
@@ -1362,11 +1366,55 @@ static void VK_CreateWorldPipeline( void )
 	vk.worldPipelineAdditiveCulled = pipelines[7];
 	vk.worldPipelineAlphaDepthWriteCulled = pipelines[8];
 
+	// The same without alpha test (the sky never has one).
+	VkPipeline untested[9] = {};
+	const VkBool32 alphaTest = VK_FALSE;
+	const VkSpecializationMapEntry alphaTestEntry = { 0, 0, sizeof( alphaTest ) };
+	const VkSpecializationInfo noAlphaTest = { 1, &alphaTestEntry, sizeof( alphaTest ), &alphaTest };
+	stages[1].pSpecializationInfo = &noAlphaTest;
+	const int untestedSource[8] = { 0, 2, 3, 4, 5, 6, 7, 8 };
+	VkGraphicsPipelineCreateInfo untestedInfos[9];
+	untestedInfos[8] = pipeInfos[1];
+	for ( int i = 0; i < 8; i++ )
+	{
+		untestedInfos[i] = pipeInfos[untestedSource[i]];
+		vk.worldPipelinesTested[i] = pipelines[untestedSource[i]];
+	}
+	VK_Check( vkCreateGraphicsPipelines( vk.device, VK_NULL_HANDLE, 9, untestedInfos, nullptr, untested ), "vkCreateGraphicsPipelines (world, no alpha test)" );
+	std::copy( untested, untested + 8, vk.worldPipelinesUntested );
+	vkDestroyPipeline( vk.device, vk.skyPipeline, nullptr );
+	vk.skyPipeline = untested[8];
+
+	// The depth pre-pass: worldPipeline and worldPipelineCulled without the
+	// fragment stage.
+	VkPipelineColorBlendAttachmentState noColor = {};
+	VkPipelineColorBlendStateCreateInfo noColorBlend = colorBlend;
+	noColorBlend.pAttachments = &noColor;
+	VkGraphicsPipelineCreateInfo depthInfos[2] = { pipeInfos[0], pipeInfos[5] };
+	for ( VkGraphicsPipelineCreateInfo &depthInfo : depthInfos )
+	{
+		depthInfo.stageCount = 1;
+		depthInfo.pColorBlendState = &noColorBlend;
+	}
+	VK_Check( vkCreateGraphicsPipelines( vk.device, VK_NULL_HANDLE, 2, depthInfos, nullptr, vk.worldPipelineDepth ), "vkCreateGraphicsPipelines (world depth)" );
+
 	// Kept for VK_GetWorldStagePipeline; destroyed in the shutdown path.
 	vk.worldVertModule = vertModule;
 	vk.worldFragModule = fragModule;
 	vk.dlightVertModule = VK_CreateShaderModule( dlight_vert_spv, sizeof( dlight_vert_spv ) );
 	vk.dlightFragModule = VK_CreateShaderModule( dlight_frag_spv, sizeof( dlight_frag_spv ) );
+}
+
+VkPipeline VK_WorldPipelineFor( VkPipeline pipeline, int alphaFunc )
+{
+	for ( int i = 0; alphaFunc == 0 && i < 8; i++ )
+	{
+		if ( vk.worldPipelinesTested[i] == pipeline )
+		{
+			return vk.worldPipelinesUntested[i];
+		}
+	}
+	return pipeline;
 }
 
 // Per-stage world pipelines (multi-stage shaders, RE_LoadWorldMap), keyed by
@@ -1377,7 +1425,7 @@ static void VK_CreateWorldPipeline( void )
 static std::unordered_map<uint32_t, VkPipeline> s_worldStagePipelines;
 
 static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
-	bool polygonOffset, bool dlight, bool stencilMark );
+	bool polygonOffset, bool dlight, bool stencilMark, bool alphaTest );
 
 // The cloak's distortion marker surfaces (customShader 2, vanilla's
 // tr.distortionShader with stencil): no colour, depth tested but not
@@ -1391,33 +1439,33 @@ VkPipeline VK_GetStencilMarkPipeline( void )
 	{
 		return it->second;
 	}
-	VkPipeline pipeline = VK_BuildWorldStagePipeline( false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, false, false, false, false, true );
+	VkPipeline pipeline = VK_BuildWorldStagePipeline( false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, false, false, false, false, true, true );
 	s_worldStagePipelines[key] = pipeline;
 	return pipeline;
 }
 
 VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
-	bool polygonOffset, bool dlight )
+	bool polygonOffset, bool dlight, bool alphaTest )
 {
 	if ( !blend )
 	{
 		src = VK_BLEND_FACTOR_ONE;
 		dst = VK_BLEND_FACTOR_ZERO;
 	}
-	const uint32_t key = ( blend ? 1u : 0u ) | ( depthWrite ? 2u : 0u ) | ( culled ? 4u : 0u ) | ( polygonOffset ? 8u : 0u ) | ( dlight ? 16u : 0u ) |
+	const uint32_t key = ( blend ? 1u : 0u ) | ( depthWrite ? 2u : 0u ) | ( culled ? 4u : 0u ) | ( polygonOffset ? 8u : 0u ) | ( dlight ? 16u : 0u ) | ( alphaTest ? 32u : 0u ) |
 		( (uint32_t)src << 8 ) | ( (uint32_t)dst << 16 );
 	auto it = s_worldStagePipelines.find( key );
 	if ( it != s_worldStagePipelines.end() )
 	{
 		return it->second;
 	}
-	VkPipeline pipeline = VK_BuildWorldStagePipeline( blend, src, dst, depthWrite, culled, polygonOffset, dlight, false );
+	VkPipeline pipeline = VK_BuildWorldStagePipeline( blend, src, dst, depthWrite, culled, polygonOffset, dlight, false, alphaTest );
 	s_worldStagePipelines[key] = pipeline;
 	return pipeline;
 }
 
 static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
-	bool polygonOffset, bool dlight, bool stencilMark )
+	bool polygonOffset, bool dlight, bool stencilMark, bool alphaTest )
 {
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
@@ -1428,6 +1476,13 @@ static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkB
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
 	stages[1].module = dlight ? vk.dlightFragModule : vk.worldFragModule;
 	stages[1].pName = "main";
+	const VkBool32 alphaTestValue = VK_FALSE;
+	const VkSpecializationMapEntry alphaTestEntry = { 0, 0, sizeof( alphaTestValue ) };
+	const VkSpecializationInfo noAlphaTest = { 1, &alphaTestEntry, sizeof( alphaTestValue ), &alphaTestValue };
+	if ( !alphaTest && !dlight )
+	{
+		stages[1].pSpecializationInfo = &noAlphaTest;
+	}
 
 	VkVertexInputBindingDescription binding = { 0, sizeof( WorldVertex ), VK_VERTEX_INPUT_RATE_VERTEX };
 	VkVertexInputAttributeDescription attrs[5] = {
@@ -1832,14 +1887,16 @@ VkPipeline VK_GetShadowFinishPipeline( void )
 // A poly pipeline for one shader stage's blend factors (glBlendFunc's apply
 // to colour and alpha alike), created on first use and cached - for
 // entity surfaces drawn stage by stage (VK_DrawPolyRange, tr_model.cpp).
-VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst )
+// polygonOffset: the shader's keyword (marks), as VK_GetWorldStagePipeline's -
+// without it a mark z-fights with the surface it lies on.
+VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool polygonOffset )
 {
 	if ( !blend )
 	{
 		src = VK_BLEND_FACTOR_ONE;
 		dst = VK_BLEND_FACTOR_ZERO;
 	}
-	const uint32_t key = ( blend ? 1u : 0u ) | ( (uint32_t)src << 8 ) | ( (uint32_t)dst << 16 );
+	const uint32_t key = ( blend ? 1u : 0u ) | ( polygonOffset ? 2u : 0u ) | ( (uint32_t)src << 8 ) | ( (uint32_t)dst << 16 );
 	auto it = s_polyStagePipelines.find( key );
 	if ( it != s_polyStagePipelines.end() )
 	{
@@ -1855,7 +1912,13 @@ VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor
 	blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
 	blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
 		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-	VkPipeline pipeline = VK_BuildPolyPipeline( blendAttachment );
+	VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+	ds.depthTestEnable = VK_TRUE;
+	ds.depthWriteEnable = VK_FALSE;
+	ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	VkPipeline pipeline = polygonOffset
+		? VK_BuildPolyPipeline( blendAttachment, &ds, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, true )
+		: VK_BuildPolyPipeline( blendAttachment );
 	s_polyStagePipelines[key] = pipeline;
 	return pipeline;
 }
@@ -2109,6 +2172,14 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	if ( vk.worldPipelineAlphaCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAlphaCulled, nullptr );
 	if ( vk.worldPipelineAdditiveCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAdditiveCulled, nullptr );
 	if ( vk.worldPipelineAlphaDepthWriteCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAlphaDepthWriteCulled, nullptr );
+	for ( VkPipeline pipeline : vk.worldPipelineDepth )
+	{
+		if ( pipeline ) vkDestroyPipeline( vk.device, pipeline, nullptr );
+	}
+	for ( VkPipeline pipeline : vk.worldPipelinesUntested )
+	{
+		if ( pipeline ) vkDestroyPipeline( vk.device, pipeline, nullptr );
+	}
 	if ( vk.worldPipelineLayout ) vkDestroyPipelineLayout( vk.device, vk.worldPipelineLayout, nullptr );
 	if ( vk.worldSampler ) vkDestroySampler( vk.device, vk.worldSampler, nullptr );
 	if ( vk.worldSamplerClamp ) vkDestroySampler( vk.device, vk.worldSamplerClamp, nullptr );

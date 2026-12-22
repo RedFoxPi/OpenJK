@@ -75,6 +75,9 @@ if(BuildSPRdVulkan)
 	set(SPRDVulkanFiles ${SPRDVulkanFiles} ${SPRDVulkanG2CoreFiles})
 
 	list(APPEND SPRDVulkanRendererIncludeDirectories ${JPEG_INCLUDE_DIR})
+	# tr_image.cpp compresses textures on several threads
+	find_package(Threads REQUIRED)
+	list(APPEND SPRDVulkanRendererLibraries          Threads::Threads)
 	list(APPEND SPRDVulkanRendererLibraries          ${JPEG_LIBRARIES})
 	list(APPEND SPRDVulkanRendererIncludeDirectories ${PNG_INCLUDE_DIRS})
 	list(APPEND SPRDVulkanRendererLibraries          ${PNG_LIBRARIES})
@@ -122,6 +125,7 @@ if(BuildSPRdVulkan)
 	set(SPRDVulkanMainFiles
 		"${SPDir}/rd-vulkan/tr_local.h"
 		"${SPDir}/rd-vulkan/tr_init.cpp"
+		"${SPDir}/rd-vulkan/s3tc_encode.h"
 		"${SPDir}/rd-vulkan/tr_image.cpp"
 		"${SPDir}/rd-vulkan/tr_cmds.cpp"
 		"${SPDir}/rd-vulkan/tr_shader.cpp"

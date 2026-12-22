@@ -64,6 +64,7 @@ struct MarkSurface
 	std::vector<float> xyz;			// 3 per vertex
 	std::vector<float> normals;		// MARK_GRID: 3 per vertex
 	std::vector<int> indexes;		// MARK_FACE, MARK_TRIANGLES
+	vec3_t mins = {}, maxs = {};	// of xyz, for R_MarkBoundsOutside
 };
 
 struct MarkNode
@@ -202,6 +203,11 @@ void VK_LoadMarkSurfaces( const byte *base, const dheader_t *header )
 				VectorCopy( v[k].xyz, &out.xyz[k * 3] );
 			}
 			out.indexes.assign( indexes + in.firstIndex, indexes + in.firstIndex + in.numIndexes );
+		}
+		ClearBounds( out.mins, out.maxs );
+		for ( size_t k = 0; k + 2 < out.xyz.size(); k += 3 )
+		{
+			AddPointToBounds( &out.xyz[k], out.mins, out.maxs );
 		}
 	}
 }
@@ -425,6 +431,44 @@ static void R_AddMarkFragments(int numClipPoints, vec3_t clipPoints[2][MAX_VERTS
 	(*returnedFragments)++;
 }
 
+// Not in vanilla: quick rejection of what the clipping below would cut away
+// completely. R_ChopPolyBehindPlane returns nothing for a polygon without a
+// point in front of the plane by more than its epsilon (0.5), and clipping
+// by the other planes only shrinks a polygon - so one that lies behind any
+// plane by more than that yields no fragment, whatever the other planes do.
+// MARK_REJECT_DIST has some room on top, for the rounding of clipped points.
+// Terrain surfaces have thousands of triangles and a blob shadow touches a
+// few: this was a fifth of yavin1's frame.
+#define MARK_REJECT_DIST	( 0.6f + MARKER_OFFSET )
+
+static inline bool R_MarkTriangleOutside( const float *a, const float *b, const float *c,
+	int numPlanes, const vec3_t *normals, const float *dists ) {
+	for ( int i = 0 ; i < numPlanes ; i++ ) {
+		const float *n = normals[i];
+		const float d = dists[i] - MARK_REJECT_DIST;
+		if ( a[0] * n[0] + a[1] * n[1] + a[2] * n[2] < d
+			&& b[0] * n[0] + b[1] * n[1] + b[2] * n[2] < d
+			&& c[0] * n[0] + c[1] * n[1] + c[2] * n[2] < d ) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool R_MarkBoundsOutside( const vec3_t mins, const vec3_t maxs,
+	int numPlanes, const vec3_t *normals, const float *dists ) {
+	for ( int i = 0 ; i < numPlanes ; i++ ) {
+		const float *n = normals[i];
+		// the corner farthest in front of the plane
+		const float d = ( n[0] >= 0 ? maxs[0] : mins[0] ) * n[0] + ( n[1] >= 0 ? maxs[1] : mins[1] ) * n[1]
+			+ ( n[2] >= 0 ? maxs[2] : mins[2] ) * n[2];
+		if ( d < dists[i] - MARK_REJECT_DIST ) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /*
 =================
 R_MarkFragments
@@ -497,6 +541,10 @@ int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projectio
 	for ( i = 0 ; i < numsurfaces ; i++ ) {
 		const MarkSurface &surf = s_surfaces[surfaces[i]];
 
+		if ( R_MarkBoundsOutside( surf.mins, surf.maxs, numPlanes, normals, dists ) ) {
+			continue;
+		}
+
 		if (surf.type == MARK_GRID) {
 			for ( m = 0 ; m < surf.height - 1 ; m++ ) {
 				for ( n = 0 ; n < surf.width - 1 ; n++ ) {
@@ -519,6 +567,11 @@ int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projectio
 					const float * const nW = &surf.normals[( base + surf.width ) * 3];
 					const float * const n1 = &surf.normals[( base + 1 ) * 3];
 					const float * const nW1 = &surf.normals[( base + surf.width + 1 ) * 3];
+
+					if ( R_MarkTriangleOutside( p0, pW, p1, numPlanes, normals, dists )
+						&& R_MarkTriangleOutside( p1, pW, pW1, numPlanes, normals, dists ) ) {
+						continue;
+					}
 
 					VectorCopy(p0, clipPoints[0][0]);
 					VectorMA(clipPoints[0][0], MARKER_OFFSET, n0, clipPoints[0][0]);
@@ -615,6 +668,9 @@ int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projectio
 				const float * const x1 = &surf.xyz[i1 * 3];
 				const float * const x2 = &surf.xyz[i2 * 3];
 				const float * const x3 = &surf.xyz[i3 * 3];
+				if ( R_MarkTriangleOutside( x1, x2, x3, numPlanes, normals, dists ) ) {
+					continue;
+				}
 				VectorSubtract(x1,x2, v1);
 				VectorSubtract(x3,x2, v2);
 				CrossProduct(v1, v2, normal);

@@ -17,16 +17,24 @@ layout(location = 2) in vec4 inColor;
 layout(location = 0) out vec2 fragUV;
 layout(location = 1) out vec4 fragColor;
 layout(location = 2) flat out uint fragFlags;
+layout(location = 3) out float fragFogDist;
+layout(location = 4) flat out vec4 fragFog;	// rgb, opaque distance (0 = none)
+layout(location = 5) flat out float fragFogStart;
 
 layout(push_constant) uniform PushConstants {
     mat4 mvp;
     // Per-draw stage state (vkPolyPushConstants_t, tr_local.h): a constant
     // colour, and a 2x3 texture matrix in tex0.xyz / tex1.xyz; tex0.w
     // flags: 1 = rgb from `color`, 2 = alpha from `color` (else the vertex),
-    // 4 = alpha test GLS_ATEST_LT_80 (poly.frag).
+    // 4 = alpha test GLS_ATEST_LT_80 (poly.frag), 8 = rgb fades with fog,
+    // 16 = alpha fades with fog.
     vec4 color;
     vec4 tex0;
     vec4 tex1;
+    // x: fog colour, packUnorm4x8 bits; y, z: world.frag's fogColor.a and
+    // fogStart.x (y = 0: not fogged toward the colour); w: the fog's opaque
+    // distance for flags 8/16.
+    vec4 fog;
 } pc;
 
 void main() {
@@ -36,4 +44,15 @@ void main() {
     fragFlags = flags;
     fragColor = vec4( ( flags & 1u ) != 0u ? pc.color.rgb : inColor.rgb,
                       ( flags & 2u ) != 0u ? pc.color.a : inColor.a );
+    fragFogDist = gl_Position.w;
+    fragFog = vec4( unpackUnorm4x8( floatBitsToUint( pc.fog.x ) ).rgb, pc.fog.y );
+    fragFogStart = pc.fog.z;
+    if ( ( flags & 24u ) != 0u )
+    {
+        // rd-vanilla's adjustColorsForFog (RB_CalcModulate*ByFog), per vertex
+        // as there: a blended stage fades out by the fog texture's curve.
+        float keep = 1.0 - sqrt( clamp( gl_Position.w / pc.fog.w, 0.0, 1.0 ) );
+        if ( ( flags & 8u ) != 0u ) fragColor.rgb *= keep;
+        if ( ( flags & 16u ) != 0u ) fragColor.a *= keep;
+    }
 }

@@ -266,6 +266,10 @@ static std::unordered_map<std::string, std::string> s_shaderSkyBox;
 // symbols) - see VK_GetShaderPolygonOffset.
 static std::unordered_map<std::string, bool> s_shaderPolygonOffset;
 
+// Shaders with an explicit shader-level `sort`: whether it puts them no later
+// than rd-vanilla's SS_SEE_THROUGH - see VK_ShaderHasFogPass.
+static std::unordered_map<std::string, bool> s_shaderSortsEarly;
+
 static vkBlendMode_t BlendFactorsToMode( const char *src, const char *dst )
 {
 	if ( !Q_stricmp( src, "GL_ONE" ) && !Q_stricmp( dst, "GL_ONE" ) )
@@ -968,6 +972,7 @@ static std::unordered_set<std::string> s_noMipImages;
 // r_picmip doesn't scale down (R_FindImageFile's allowPicmip =
 // !shader.noPicMip).
 static std::unordered_set<std::string> s_noPicMipImages;
+static std::unordered_set<std::string> s_noCompressImages;	// `noTC`
 
 static std::string VK_NoMipImageKey( const char *name )
 {
@@ -1024,6 +1029,12 @@ bool VK_IsNoMipImage( const char *name )
 	return name && s_noMipImages.count( VK_NoMipImageKey( name ) ) > 0;
 }
 
+// Vanilla's `noTC` keyword: the shader's images aren't compressed.
+bool VK_IsNoCompressImage( const char *name )
+{
+	return name && s_noCompressImages.count( VK_NoMipImageKey( name ) ) > 0;
+}
+
 bool VK_IsNoPicMipImage( const char *name )
 {
 	return name && s_noPicMipImages.count( VK_NoMipImageKey( name ) ) > 0;
@@ -1055,6 +1066,7 @@ static void ParseShaderFile( const char *text )
 		const char *bodyStart = p;
 		bool noMipMaps = false;
 		bool noPicMip = false;
+		bool noCompress = false;
 		int depth = 1;
 		bool inFirstStage = false;
 		bool sawFirstStage = false;
@@ -1089,6 +1101,7 @@ static void ParseShaderFile( const char *text )
 		bool depthWriteKeyword = false;
 		bool twoSided = false;
 		bool polygonOffset = false;
+		int sortsEarly = -1;	// no `sort` keyword
 		std::string skyBox;
 		bool haveSkyBox = false;
 
@@ -1134,10 +1147,34 @@ static void ParseShaderFile( const char *text )
 				continue;
 			}
 
+			if ( depth == 1 && !Q_stricmp( tok, "sort" ) )
+			{
+				// rd-vanilla's ParseSort; SS_SEE_THROUGH is 5, a value of 0
+				// counts as no sort at all.
+				tok = COM_ParseExt( &p, qfalse );
+				if ( !Q_stricmp( tok, "portal" ) || !Q_stricmp( tok, "sky" ) || !Q_stricmp( tok, "opaque" ) ||
+					!Q_stricmp( tok, "decal" ) || !Q_stricmp( tok, "seeThrough" ) )
+				{
+					sortsEarly = 1;
+				}
+				else
+				{
+					const float value = (float)atof( tok );
+					sortsEarly = value != 0.0f ? ( value <= 5.0f ? 1 : 0 ) : ( isdigit( (unsigned char)tok[0] ) || !tok[0] ) ? -1 : 0;
+				}
+				continue;
+			}
+
 			if ( depth == 1 && !Q_stricmp( tok, "nomipmaps" ) )
 			{
 				noMipMaps = true;
 				noPicMip = true;
+				continue;
+			}
+
+			if ( depth == 1 && !Q_stricmp( tok, "noTC" ) )
+			{
+				noCompress = true;
 				continue;
 			}
 
@@ -1487,6 +1524,10 @@ static void ParseShaderFile( const char *text )
 		{
 			s_shaderPolygonOffset[name] = true;
 		}
+		if ( sortsEarly >= 0 && s_shaderSortsEarly.find( name ) == s_shaderSortsEarly.end() )
+		{
+			s_shaderSortsEarly[name] = sortsEarly == 1;
+		}
 		if ( haveSkyBox && s_shaderSkyBox.find( name ) == s_shaderSkyBox.end() )
 		{
 			s_shaderSkyBox[name] = skyBox;
@@ -1521,6 +1562,10 @@ static void ParseShaderFile( const char *text )
 		if ( noMipMaps )
 		{
 			VK_RecordNoMipShaderImages( s_noMipImages, name.c_str(), bodyStart, p );
+		}
+		if ( noCompress )
+		{
+			VK_RecordNoMipShaderImages( s_noCompressImages, name.c_str(), bodyStart, p );
 		}
 		if ( noPicMip )
 		{
@@ -1892,6 +1937,27 @@ bool VK_GetShaderPolygonOffset( const char *name )
 
 	auto it = s_shaderPolygonOffset.find( VK_StripShaderNameExtension( name ) );
 	return it != s_shaderPolygonOffset.end() && it->second;
+}
+
+// FinishShader's sort: an explicit one, else SS_DECAL for polygonOffset,
+// else by the stages - the first stage's blending makes it a blended shader,
+// and the first blended stage without depthWrite sorts it after the fogged
+// ones.
+bool VK_ShaderHasFogPass( const char *name )
+{
+	VK_LoadShaderScripts();
+
+	auto it = s_shaderSortsEarly.find( VK_StripShaderNameExtension( name ) );
+	if ( it != s_shaderSortsEarly.end() )
+	{
+		return it->second;
+	}
+	if ( VK_GetShaderPolygonOffset( name ) )
+	{
+		return true;
+	}
+	const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( name );
+	return stages && ( stages->empty() || !( *stages )[0].blend || ( *stages )[0].depthWrite );
 }
 
 bool VK_GetShaderTwoSided( const char *name )

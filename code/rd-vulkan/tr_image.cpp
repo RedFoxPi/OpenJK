@@ -29,6 +29,8 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "../server/exe_headers.h"
 
 #include "tr_local.h"
+#include "s3tc_encode.h"
+#include <thread>
 
 extern void VK_CreateBuffer( VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
 	VkBuffer *buffer, VkDeviceMemory *memory );
@@ -119,12 +121,82 @@ static void VK_MipMapLevel( const byte *in, int width, int height, std::vector<b
 // not 2D pics, fonts, lightmaps or a `nomipmaps` shader's maps). Without
 // it, distant and grazing textures aliased: t2_rancor's tunnel walls
 // showed grainy, high-contrast rust where vanilla shows smooth metal.
-void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bool mipmap, bool opaqueAlpha )
+// compress: S3TC like rd-vanilla's Upload32, which makes every image DXT5
+// (BC3) unless its creator or shader forbids it. An image without alpha is
+// BC1 here: the same colour blocks and so the same pixels, at half the size
+// (the encoder orders the colours so that BC1 reads them the way BC3 does).
+void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bool mipmap, bool opaqueAlpha, bool compress )
 {
+	VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+	if ( compress && vk.textureCompression )
+	{
+		format = VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+		for ( size_t i = 0; i < (size_t)width * height; i++ )
+		{
+			if ( pixels[i * 4 + 3] != 255 )
+			{
+				format = VK_FORMAT_BC3_UNORM_BLOCK;
+				break;
+			}
+		}
+	}
+	const int blockBytes = format == VK_FORMAT_BC1_RGB_UNORM_BLOCK ? 8 : 16;
+	auto levelBytes = [&]( int w, int h ) -> VkDeviceSize
+	{
+		return format == VK_FORMAT_R8G8B8A8_UNORM ? (VkDeviceSize)w * h * 4
+			: (VkDeviceSize)( ( w + 3 ) / 4 ) * ( ( h + 3 ) / 4 ) * blockBytes;
+	};
+	auto writeLevel = [&]( byte *dst, const byte *src, int w, int h )
+	{
+		if ( format == VK_FORMAT_R8G8B8A8_UNORM )
+		{
+			memcpy( dst, src, (size_t)w * h * 4 );
+			return;
+		}
+		// Encoded in ordinary memory: the encoder reads back what it wrote,
+		// and leaves an unused byte of some alpha blocks alone.
+		std::vector<byte> blocks( (size_t)levelBytes( w, h ), 0 );
+		auto encodeRows = [&]( int firstRow, int numRows )
+		{
+			const byte *rowSrc = src + (size_t)firstRow * w * 4;
+			byte *rowDst = blocks.data() + levelBytes( w, firstRow );
+			if ( format == VK_FORMAT_BC1_RGB_UNORM_BLOCK )
+			{
+				s3tc::tx_compress_dxt1( 4, w, numRows, rowSrc, rowDst, 0, 3 );
+			}
+			else
+			{
+				s3tc::tx_compress_dxt5( 4, w, numRows, rowSrc, rowDst, 0 );
+			}
+		};
+		// Each block only depends on its own pixels: larger levels are
+		// encoded in strips, one per CPU.
+		const int minStrip = std::max( 4, ( 16384 / w + 3 ) & ~3 );
+		const int numStrips = std::min( std::min( (int)std::thread::hardware_concurrency(), 8 ), h / minStrip );
+		if ( numStrips > 1 )
+		{
+			const int stripRows = ( ( h + numStrips - 1 ) / numStrips + 3 ) & ~3;
+			std::vector<std::thread> threads;
+			for ( int row = stripRows; row < h; row += stripRows )
+			{
+				threads.emplace_back( encodeRows, row, std::min( stripRows, h - row ) );
+			}
+			encodeRows( 0, std::min( stripRows, h ) );
+			for ( std::thread &thread : threads )
+			{
+				thread.join();
+			}
+		}
+		else
+		{
+			encodeRows( 0, h );
+		}
+		memcpy( dst, blocks.data(), blocks.size() );
+	};
 	struct MipLevel { int width, height; VkDeviceSize offset; };
 	std::vector<MipLevel> levels = { { width, height, 0 } };
 	std::vector<std::vector<byte>> chain;
-	VkDeviceSize imageSize = (VkDeviceSize)width * height * 4;
+	VkDeviceSize imageSize = levelBytes( width, height );
 	if ( mipmap )
 	{
 		const byte *prev = pixels;
@@ -137,7 +209,7 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bo
 			if ( w < 1 ) w = 1;
 			if ( h < 1 ) h = 1;
 			levels.push_back( { w, h, imageSize } );
-			imageSize += (VkDeviceSize)w * h * 4;
+			imageSize += levelBytes( w, h );
 			prev = chain.back().data();
 		}
 	}
@@ -150,10 +222,10 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bo
 
 	void *mapped;
 	vkMapMemory( vk.device, stagingMemory, 0, imageSize, 0, &mapped );
-	memcpy( mapped, pixels, (size_t)width * height * 4 );
+	writeLevel( (byte *)mapped, pixels, width, height );
 	for ( size_t i = 0; i < chain.size(); i++ )
 	{
-		memcpy( (byte *)mapped + levels[i + 1].offset, chain[i].data(), chain[i].size() );
+		writeLevel( (byte *)mapped + levels[i + 1].offset, chain[i].data(), levels[i + 1].width, levels[i + 1].height );
 	}
 	vkUnmapMemory( vk.device, stagingMemory );
 
@@ -162,7 +234,7 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bo
 	imgInfo.extent = { (uint32_t)width, (uint32_t)height, 1 };
 	imgInfo.mipLevels = (uint32_t)levels.size();
 	imgInfo.arrayLayers = 1;
-	imgInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+	imgInfo.format = format;
 	imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
 	imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	imgInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -218,7 +290,7 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bo
 	VkImageViewCreateInfo viewInfo = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
 	viewInfo.image = img->image;
 	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+	viewInfo.format = format;
 	viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)levels.size(), 0, 1 };
 	if ( opaqueAlpha )
 	{
@@ -262,7 +334,7 @@ image_t *VK_CreateSolidImage( const char *name, byte r, byte g, byte b, byte a )
 // allowMipmap false: a 2D registration (RE_RegisterShaderNoMip) - no
 // mipmaps, like rd-vanilla's. A `nomipmaps` shader's images never get
 // them either. The first registration of a name decides, as in vanilla.
-image_t *VK_FindImage( const char *name, bool allowMipmap )
+image_t *VK_FindImage( const char *name, bool allowMipmap, bool allowCompress )
 {
 	auto it = vk.imagesByName.find( name );
 	if ( it != vk.imagesByName.end() )
@@ -300,7 +372,7 @@ image_t *VK_FindImage( const char *name, bool allowMipmap )
 	image_t *img = new image_t();
 	img->name = name;
 	img->blendMode = VK_GetShaderBlendMode( name );
-	VK_UploadImage( img, data, width, height, mipmap );
+	VK_UploadImage( img, data, width, height, mipmap, false, allowCompress && !VK_IsNoCompressImage( name ) );
 	R_Free( pic );
 
 	qhandle_t handle = (qhandle_t)vk.images.size();

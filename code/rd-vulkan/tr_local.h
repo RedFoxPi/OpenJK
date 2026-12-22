@@ -244,20 +244,25 @@ struct PolyVertex
 // + tex1.y t + tex1.z) and colour source, so an entity surface can be drawn
 // once per shader stage from the same vertices (VK_DrawPolyRange,
 // tr_model.cpp). tex0.w flags: 1 rgb from `color` instead of the vertex,
-// 2 alpha likewise. VK_PolyPushIdentity: plain textured, vertex-coloured.
+// 2 alpha likewise, 8/16 rgb/alpha fade with the fog. fog: see poly.vert.
+// VK_PolyPushIdentity: plain textured, vertex-coloured, no fog. 128 bytes,
+// the minimum every Vulkan device offers.
 struct vkPolyPushConstants_t
 {
 	float mvp[16];
 	float color[4];
 	float tex0[4];
 	float tex1[4];
+	float fog[4];
 };
+static_assert( sizeof( vkPolyPushConstants_t ) == 128, "must match poly.vert's push_constant block" );
 static inline void VK_PolyPushIdentity( vkPolyPushConstants_t &pc, const float *mvp )
 {
 	memcpy( pc.mvp, mvp, sizeof( pc.mvp ) );
 	pc.color[0] = pc.color[1] = pc.color[2] = pc.color[3] = 1.0f;
 	pc.tex0[0] = 1.0f; pc.tex0[1] = 0.0f; pc.tex0[2] = 0.0f; pc.tex0[3] = 0.0f;
 	pc.tex1[0] = 0.0f; pc.tex1[1] = 1.0f; pc.tex1[2] = 0.0f; pc.tex1[3] = 0.0f;
+	pc.fog[0] = pc.fog[1] = pc.fog[2] = pc.fog[3] = 0.0f;
 }
 
 // Push constants shared by world.vert/world.frag for every draw on
@@ -386,13 +391,12 @@ typedef struct
 	// lightmap), not the UI path's one.
 	VkDescriptorSetLayout worldDescriptorSetLayout = VK_NULL_HANDLE;
 	VkDescriptorPool worldDescriptorPool = VK_NULL_HANDLE;
+	bool textureCompression = false;	// BC1/BC3 available, r_ext_compress_textures on
 	VkPipelineLayout worldPipelineLayout = VK_NULL_HANDLE;
 	VkPipeline worldPipeline = VK_NULL_HANDLE;
-	// Same layout/vertex format as worldPipeline, but depth test/write both
-	// off - the skybox (tr_world.cpp: VK_LoadSky) is drawn camera-centered,
-	// before normal world geometry, and must never occlude or be occluded
-	// by anything; ordinary depth-tested world geometry drawn afterward
-	// naturally overdraws it wherever real geometry exists.
+	// Same layout/vertex format as worldPipeline, but depth tested only, not
+	// written - the skybox (tr_world.cpp: VK_LoadSky) is drawn camera-
+	// centered at the farthest depth, wherever nothing was drawn before it.
 	VkPipeline skyPipeline = VK_NULL_HANDLE;
 	// Same layout/vertex format/shaders as worldPipeline - only the blend
 	// state and depth-write differ, matching vk.polyPipeline/
@@ -435,6 +439,12 @@ typedef struct
 	VkPipeline worldPipelineAlphaCulled = VK_NULL_HANDLE;
 	VkPipeline worldPipelineAdditiveCulled = VK_NULL_HANDLE;
 	VkPipeline worldPipelineAlphaDepthWriteCulled = VK_NULL_HANDLE;
+	// Depth only, no colour and no fragment shader: the depth pre-pass
+	// (tr_world.cpp), two-sided and culled.
+	VkPipeline worldPipelineDepth[2] = {};
+	// The eight above, and their versions without alpha test
+	// (VK_WorldPipelineFor).
+	VkPipeline worldPipelinesTested[8] = {}, worldPipelinesUntested[8] = {};
 	// world.vert/world.frag modules, kept alive (unlike the other pipelines'
 	// modules) so VK_GetWorldStagePipeline can create per-stage blend
 	// variants on demand when a map loads.
@@ -630,6 +640,16 @@ bool VK_ShaderUsesEntityLighting( const char *name );
 // fogCenter/fogRadius: the sphere vanilla tests against the fog volumes.
 void VK_SetEntityFogPush( const refdef_t *fd, const refEntity_t &ent, const float fogCenter[3], float fogRadius,
 	vkWorldPushConstants_t &push );
+// The fog a runtime poly or a sprite-like entity with these bounds is in, by
+// rd-vanilla's choice (RE_AddPolyToScene, R_SpriteFogNum). False for none.
+struct vkPolyFog_t
+{
+	float color[3];
+	float opaque;	// the fog's opaque distance
+	float distance, start;	// world.frag's fogColor.a and fogStart.x
+	bool goggles;	// the light amplification goggles' fog
+};
+bool VK_GetPolyFog( const refdef_t *fd, const float mins[3], const float maxs[3], vkPolyFog_t &fog );
 void VK_GetWorldFogColor( float outColor[3] );
 void VK_SetWorldFogColor( const float color[3] );
 // Real implementation of the "ranged fog" API (RE_SetRangedFog, tr_init.cpp)
@@ -813,6 +833,9 @@ bool VK_GetShaderDepthWrite( const char *name );
 // Shader-level `cull none`/`twosided`/`disable` (tr_shader.cpp).
 bool VK_GetShaderTwoSided( const char *name );
 bool VK_GetShaderPolygonOffset( const char *name );
+// rd-vanilla's shader.fogPass: the shader sorts no later than see-through
+// surfaces, so it's fogged toward the fog colour (later ones only fade).
+bool VK_ShaderHasFogPass( const char *name );
 const char *VK_GetShaderSkyBox( const char *name );
 
 // One stage of a shader script, parsed in full (VK_GetShaderStages,
@@ -995,7 +1018,7 @@ void VK_DynamicGlowEnd( const VkRect2D &view, const VkViewport &viewport );
 bool VK_CopyLastFrameToImage( image_t *dst );
 qboolean RE_InitDissolve( qboolean bForceCircularExtroWipe );
 qboolean RE_ProcessDissolve( void );
-VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst );
+VkPipeline VK_GetPolyStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool polygonOffset = false );
 // A stage's affine tcMods composed for this frame, as s' = m[0]s + m[1]t +
 // m[2], t' = m[3]s + m[4]t + m[5] (rd-vanilla's ComputeTexCoords order).
 // entityTexCoord is the entity's shaderTexCoord (tcMod entityTranslate),
@@ -1005,7 +1028,11 @@ void VK_StageTexMatrix( const vkShaderStage_t &stage, float timeSeconds, const f
 // on first use and cached (tr_init.cpp). dlight: dlight.vert/frag with
 // depth-equal testing instead (the world dlight pass, tr_world.cpp).
 VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
-	bool polygonOffset = false, bool dlight = false );
+	bool polygonOffset = false, bool dlight = false, bool alphaTest = true );
+// The version of one of the fixed world pipelines (vk.worldPipeline and its
+// variants) for a draw with this alphaFunc: 0 gets the one whose shader has
+// no discard (world.frag's ALPHA_TEST).
+VkPipeline VK_WorldPipelineFor( VkPipeline pipeline, int alphaFunc );
 // Cinematics (tr_image.cpp): scratch images, videoMap shaders.
 image_t *VK_GetScratchImage( int client );
 qhandle_t VK_GetScratchHandle( int client );
@@ -1089,15 +1116,16 @@ bool VK_IsShaking( vec3_t pos );
 bool VK_SetTempGlobalFogColor( vec3_t color );
 
 // tr_image.cpp
-image_t *VK_FindImage( const char *name, bool allowMipmap = true );
+image_t *VK_FindImage( const char *name, bool allowMipmap = true, bool allowCompress = true );
 // A `nomipmaps` shader uses this image (tr_shader.cpp).
 bool VK_IsNoMipImage( const char *name );
 bool VK_IsNoPicMipImage( const char *name );
+bool VK_IsNoCompressImage( const char *name );
 image_t *VK_CreateSolidImage( const char *name, byte r, byte g, byte b, byte a );
 // opaqueAlpha: sampled with alpha 1 (a view swizzle) - for screen copies,
 // as vanilla's GL framebuffer has no alpha channel (sdl_window.cpp asks for
 // none) while the swapchain's alpha holds whatever blending left there.
-void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bool mipmap = false, bool opaqueAlpha = false );
+void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bool mipmap = false, bool opaqueAlpha = false, bool compress = false );
 // A rectangle of the frame drawn so far into dst, mid-frame (tr_cmds.cpp).
 bool VK_CaptureScreenRegion( int x, int y, int w, int h, image_t *dst, const VkViewport &viewport, const VkRect2D &scissor );
 void VK_ShutdownImages( void );

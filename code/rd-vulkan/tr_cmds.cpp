@@ -383,6 +383,7 @@ void RE_BeginFrame( stereoFrame_t stereoFrame )
 	vkResetCommandBuffer( frame.commandBuffer, 0 );
 
 	VkCommandBufferBeginInfo beginInfo = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	vkBeginCommandBuffer( frame.commandBuffer, &beginInfo );
 
 	VkClearValue clearValues[2];

@@ -49,6 +49,10 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include <vector>
 #include <unordered_map>
 #include <string>
+#if defined( __SSE2__ ) || defined( _M_X64 ) || ( defined( _M_IX86_FP ) && _M_IX86_FP >= 2 )
+#include <emmintrin.h>
+#define VK_SKIN_SSE 1
+#endif
 
 // One stage of a multi-stage model shader (README.md's "Multi-stage
 // shaders"), resolved at model load - see VK_BuildModelStagePasses.
@@ -109,6 +113,8 @@ struct GhoulSurfaceDraw
 	// VK_GetShaderTwoSided); otherwise back faces are culled like vanilla's
 	// default CT_FRONT_SIDED (vk.worldPipelineCulled).
 	bool twoSided = false;
+	// Ghoul2: this surface's own vertices in Ghoul2DrawLod::skinSource.
+	uint32_t firstVertex = 0, vertexCount = 0;
 };
 
 // One vertex's CPU-side skinning inputs, parallel (same index) to the
@@ -142,6 +148,9 @@ struct GhoulSkinChunk
 	VkBuffer buffer = VK_NULL_HANDLE;
 	VkDeviceMemory memory = VK_NULL_HANDLE;
 	void *mapped = nullptr;
+	// Per slot: its UVs and colours are written (they never change, so
+	// skinning only writes positions and normals).
+	std::vector<char> slotReady;
 };
 
 // One LOD of a drawable Ghoul2 model: its surfaces, skinning inputs and
@@ -509,6 +518,29 @@ static VkDescriptorSet VK_GetModelStageDescriptorSet( image_t *image, bool clamp
 	return set;
 }
 
+// rd-vanilla's per-stage hardware fog colour, same rules as
+// VK_StageFogOverride (tr_world.cpp): 0 the fog's own, 1 black, 2 white.
+static int VK_EntityStageFogOverride( const vkShaderStage_t &st, int index )
+{
+	if ( !st.blend )
+	{
+		return index > 0 ? 2 : 0;
+	}
+	if ( st.srcBlend == VK_BLEND_FACTOR_ONE && ( st.dstBlend == VK_BLEND_FACTOR_ONE || st.dstBlend == VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR ) )
+	{
+		return 1;
+	}
+	if ( st.srcBlend == VK_BLEND_FACTOR_ZERO && st.dstBlend == VK_BLEND_FACTOR_ZERO )
+	{
+		return 2;
+	}
+	if ( st.srcBlend == VK_BLEND_FACTOR_DST_COLOR && st.dstBlend == VK_BLEND_FACTOR_ZERO )
+	{
+		return st.mapType == STAGEMAP_LIGHTMAP ? 2 : 1;
+	}
+	return 0;
+}
+
 // Resolves a model surface shader's script stages into draw passes, but only
 // when the script has more than one drawable stage - a single-stage shader
 // keeps the existing single-pass path (VK_LoadGhoul2Model/VK_LoadMD3Model).
@@ -573,7 +605,7 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 		// inside the player's head) would see its inside.
 		const bool culled = !VK_GetShaderTwoSided( shaderName );
 		pass.pipeline = VK_GetWorldStagePipeline( st.blend, st.srcBlend, st.dstBlend, !st.blend || st.depthWrite, culled,
-			VK_GetShaderPolygonOffset( shaderName ) );
+			VK_GetShaderPolygonOffset( shaderName ), false, st.alphaFunc != 0 );
 		pass.stage = &st;
 		pass.entityLit = st.rgbLightingDiffuse;
 		pass.entityColor = st.rgbEntityColor;
@@ -612,25 +644,7 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 				pass.alphaWaveParams = st.alphaWave;
 			}
 		}
-		// rd-vanilla's per-stage hardware fog colour, same rules as
-		// VK_StageFogOverride (tr_world.cpp).
-		const int index = (int)passes.size();
-		if ( !st.blend )
-		{
-			pass.fogOverride = index > 0 ? 2 : 0;
-		}
-		else if ( st.srcBlend == VK_BLEND_FACTOR_ONE && ( st.dstBlend == VK_BLEND_FACTOR_ONE || st.dstBlend == VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR ) )
-		{
-			pass.fogOverride = 1;
-		}
-		else if ( st.srcBlend == VK_BLEND_FACTOR_ZERO && st.dstBlend == VK_BLEND_FACTOR_ZERO )
-		{
-			pass.fogOverride = 2;
-		}
-		else if ( st.srcBlend == VK_BLEND_FACTOR_DST_COLOR && st.dstBlend == VK_BLEND_FACTOR_ZERO )
-		{
-			pass.fogOverride = st.mapType == STAGEMAP_LIGHTMAP ? 2 : 1;
-		}
+		pass.fogOverride = VK_EntityStageFogOverride( st, (int)passes.size() );
 		passes.push_back( pass );
 	}
 	if ( passes.size() < minPasses )
@@ -895,6 +909,8 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 				GhoulSurfaceDraw draw = material->draw;
 				draw.firstIndex = (uint32_t)cpuIndexes.size();
 				draw.indexCount = (uint32_t)surf->numTriangles * 3;
+				draw.firstVertex = vertBase;
+				draw.vertexCount = (uint32_t)surf->numVerts;
 				for ( int t = 0; t < surf->numTriangles; t++ )
 				{
 					cpuIndexes.push_back( vertBase + (uint32_t)tris[t].indexes[0] );
@@ -1343,13 +1359,15 @@ struct GhoulSkinSlot
 	VkBuffer buffer;
 	VkDeviceSize offset;
 	WorldVertex *verts;
+	char *ready;	// GhoulSkinChunk::slotReady
 };
 
 // Hands out the next free slot of this frame, adding a chunk when all of the
 // model's chunks are taken. Host-visible/coherent and persistently mapped,
 // not device-local like tr_world.cpp's static geometry: VK_SkinGhoul2Model
 // rewrites a slot from the CPU on every draw. Slots start uninitialized;
-// VK_SkinGhoul2Model writes every field before a draw reads it.
+// VK_AllocGhoul2SkinSlot and VK_SkinGhoul2Model write every field of the
+// visible surfaces before a draw reads it.
 static GhoulSkinSlot VK_AllocGhoul2SkinSlot( Ghoul2DrawLod &model )
 {
 	if ( model.skinFrameSerial != vk.frameSerial )
@@ -1368,14 +1386,30 @@ static GhoulSkinSlot VK_AllocGhoul2SkinSlot( Ghoul2DrawLod &model )
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
 			&chunk.buffer, &chunk.memory );
 		vkMapMemory( vk.device, chunk.memory, 0, chunkSize, 0, &chunk.mapped );
+		chunk.slotReady.assign( GHOUL2_SKIN_SLOTS_PER_CHUNK * VK_FRAMES_IN_FLIGHT, 0 );
 		model.skinChunks.push_back( chunk );
 	}
-	const GhoulSkinChunk &chunk = model.skinChunks[chunkIndex];
+	GhoulSkinChunk &chunk = model.skinChunks[chunkIndex];
 	const VkDeviceSize slot = (VkDeviceSize)vk.currentFrame * GHOUL2_SKIN_SLOTS_PER_CHUNK + instance % GHOUL2_SKIN_SLOTS_PER_CHUNK;
 	GhoulSkinSlot result;
 	result.buffer = chunk.buffer;
 	result.offset = slot * slotSize;
 	result.verts = (WorldVertex *)( (byte *)chunk.mapped + result.offset );
+	result.ready = &chunk.slotReady[slot];
+	if ( !*result.ready )
+	{
+		// White: a slot left with zero colour multiplies its whole texture
+		// to black (once the cause of black hoth2 tauntauns - README.md).
+		*result.ready = 1;
+		for ( size_t v = 0; v < model.skinSource.size(); v++ )
+		{
+			WorldVertex &out = result.verts[v];
+			out.uv[0] = model.skinSource[v].uv[0];
+			out.uv[1] = model.skinSource[v].uv[1];
+			out.lightmapUV[0] = out.lightmapUV[1] = 0.0f;
+			out.color[0] = out.color[1] = out.color[2] = out.color[3] = 1.0f;
+		}
+	}
 	return result;
 }
 
@@ -1385,12 +1419,41 @@ static GhoulSkinSlot VK_AllocGhoul2SkinSlot( Ghoul2DrawLod &model )
 // (tr_ghoul2.cpp) does: the pose matrices are the bone cache's EvalRender
 // output (G2Core_EvalRenderBones, one per skeleton bone), which already
 // includes BasePoseMatInv.
-// Writes the instance's own slot (VK_AllocGhoul2SkinSlot).
-static void VK_SkinGhoul2Model( const Ghoul2DrawLod &model, const std::vector<mdxaBone_t> &pose, WorldVertex *out )
+// Writes the instance's own slot (VK_AllocGhoul2SkinSlot). Only the visible
+// surfaces' vertices: nothing reads the others, and their bones aren't
+// evaluated either. A character model carries many surfaces that are off
+// (other heads and outfits, dismemberment caps).
+static void VK_SkinGhoul2Vertices( const GhoulSkinVertex *source, size_t count, const std::vector<mdxaBone_t> &pose, WorldVertex *out )
 {
-	for ( size_t v = 0; v < model.skinSource.size(); v++ )
+	for ( size_t v = 0; v < count; v++ )
 	{
-		const GhoulSkinVertex &sv = model.skinSource[v];
+		const GhoulSkinVertex &sv = source[v];
+#if VK_SKIN_SSE
+		// The same sum, but the weighted bone matrices are added first and
+		// the position and normal go through the result once.
+		__m128 row0 = _mm_setzero_ps(), row1 = _mm_setzero_ps(), row2 = _mm_setzero_ps();
+		for ( int k = 0; k < sv.numWeights; k++ )
+		{
+			const int boneIndex = sv.boneIndex[k];
+			if ( boneIndex < 0 || (size_t)boneIndex >= pose.size() )
+			{
+				continue;
+			}
+			const mdxaBone_t &m = pose[boneIndex];
+			const __m128 w = _mm_set1_ps( sv.boneWeight[k] );
+			row0 = _mm_add_ps( row0, _mm_mul_ps( w, _mm_loadu_ps( m.matrix[0] ) ) );
+			row1 = _mm_add_ps( row1, _mm_mul_ps( w, _mm_loadu_ps( m.matrix[1] ) ) );
+			row2 = _mm_add_ps( row2, _mm_mul_ps( w, _mm_loadu_ps( m.matrix[2] ) ) );
+		}
+		__m128 col0 = row0, col1 = row1, col2 = row2, col3 = _mm_setzero_ps();
+		_MM_TRANSPOSE4_PS( col0, col1, col2, col3 );
+		const __m128 rotatedPos = _mm_add_ps( _mm_add_ps( _mm_mul_ps( col0, _mm_set1_ps( sv.bindPos[0] ) ),
+			_mm_mul_ps( col1, _mm_set1_ps( sv.bindPos[1] ) ) ), _mm_mul_ps( col2, _mm_set1_ps( sv.bindPos[2] ) ) );
+		float pos[4], normal[4];
+		_mm_storeu_ps( pos, _mm_add_ps( rotatedPos, col3 ) );
+		_mm_storeu_ps( normal, _mm_add_ps( _mm_add_ps( _mm_mul_ps( col0, _mm_set1_ps( sv.bindNormal[0] ) ),
+			_mm_mul_ps( col1, _mm_set1_ps( sv.bindNormal[1] ) ) ), _mm_mul_ps( col2, _mm_set1_ps( sv.bindNormal[2] ) ) ) );
+#else
 		float pos[3] = { 0.0f, 0.0f, 0.0f };
 		float normal[3] = { 0.0f, 0.0f, 0.0f };
 
@@ -1412,24 +1475,26 @@ static void VK_SkinGhoul2Model( const Ghoul2DrawLod &model, const std::vector<md
 			normal[1] += w * ( m.matrix[1][0] * sv.bindNormal[0] + m.matrix[1][1] * sv.bindNormal[1] + m.matrix[1][2] * sv.bindNormal[2] );
 			normal[2] += w * ( m.matrix[2][0] * sv.bindNormal[0] + m.matrix[2][1] * sv.bindNormal[1] + m.matrix[2][2] * sv.bindNormal[2] );
 		}
+#endif
 
 		out[v].pos[0] = pos[0];
 		out[v].pos[1] = pos[1];
 		out[v].pos[2] = pos[2];
-		out[v].uv[0] = sv.uv[0];
-		out[v].uv[1] = sv.uv[1];
 		out[v].normal[0] = normal[0];
 		out[v].normal[1] = normal[1];
 		out[v].normal[2] = normal[2];
-		out[v].lightmapUV[0] = 0.0f;
-		out[v].lightmapUV[1] = 0.0f;
-		// White, written every time: slots start uninitialized, and a slot
-		// left with zero colour multiplies its whole texture to black (once
-		// the cause of black hoth2 tauntauns - see README.md).
-		out[v].color[0] = 1.0f;
-		out[v].color[1] = 1.0f;
-		out[v].color[2] = 1.0f;
-		out[v].color[3] = 1.0f;
+	}
+}
+
+static void VK_SkinGhoul2Model( const Ghoul2DrawLod &model, const std::vector<mdxaBone_t> &pose,
+	const std::vector<char> &visibleSurfaces, WorldVertex *out )
+{
+	for ( const GhoulSurfaceDraw &surface : model.surfaces )
+	{
+		if ( surface.surfIndex >= 0 && (size_t)surface.surfIndex < visibleSurfaces.size() && visibleSurfaces[surface.surfIndex] )
+		{
+			VK_SkinGhoul2Vertices( &model.skinSource[surface.firstVertex], surface.vertexCount, pose, out + surface.firstVertex );
+		}
 	}
 }
 
@@ -1595,6 +1660,90 @@ void RE_AddPolyToScene( qhandle_t hShader, int numVerts, const polyVert_t *verts
 // script-only shaders, and effects whose shader shares a file's name drew
 // just that file.
 
+// The fog of the poly or entity being drawn (VK_SetPolyFog); none unless
+// s_polyFogged.
+static bool s_polyFogged = false;
+static vkPolyFog_t s_polyFog;
+
+static void VK_SetPolyFog( const refdef_t *fd, const float mins[3], const float maxs[3] )
+{
+	s_polyFogged = VK_GetPolyFog( fd, mins, maxs, s_polyFog );
+}
+
+// R_SpriteFogNum: the entity's origin and radius, whatever its type.
+static void VK_SetSpriteFog( const refdef_t *fd, const refEntity_t &ent )
+{
+	const float r = ent.radius;
+	const float mins[3] = { ent.origin[0] - r, ent.origin[1] - r, ent.origin[2] - r };
+	const float maxs[3] = { ent.origin[0] + r, ent.origin[1] + r, ent.origin[2] + r };
+	VK_SetPolyFog( fd, mins, maxs );
+}
+
+// Fogs one stage of a runtime poly or sprite as rd-vanilla does, in two
+// independent ways:
+// - adjustColorsForFog (FinishShader): in any fog, a blended stage of a
+//   shader whose first stage is blended too fades out with the fog texture's
+//   density, so what's behind it (fogged already) shows instead.
+// - fog toward the fog colour, only for shaders that sort no later than
+//   see-through surfaces (decals: the blob shadow, scorch marks). In the
+//   global fog that is GL fog, with black or white for some blend modes. In
+//   a fog volume it is RB_FogPass, which needs an equal depth: a surface that
+//   writes none, such as a decal, gets nothing from it.
+static void VK_PolyFogStage( vkPolyPushConstants_t &push, uint32_t &flags, bool shaderBlended, bool fogPass, bool depthWrite,
+	bool blend, VkBlendFactor src, VkBlendFactor dst, int fogOverride )
+{
+	if ( !s_polyFogged )
+	{
+		return;
+	}
+	if ( blend && shaderBlended )
+	{
+		if ( ( src == VK_BLEND_FACTOR_ONE && dst == VK_BLEND_FACTOR_ONE ) ||
+			( src == VK_BLEND_FACTOR_ZERO && dst == VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR ) )
+		{
+			flags |= 8u;
+		}
+		else if ( src == VK_BLEND_FACTOR_SRC_ALPHA && dst == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA )
+		{
+			flags |= 16u;
+		}
+		else if ( src == VK_BLEND_FACTOR_ONE && dst == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA )
+		{
+			flags |= 8u | 16u;
+		}
+		push.fog[3] = s_polyFog.opaque;
+	}
+	if ( !fogPass )
+	{
+		return;
+	}
+	float distance = s_polyFog.distance, start = s_polyFog.start;
+	if ( distance < 0.0f && shaderBlended && !depthWrite )
+	{
+		if ( !s_polyFog.goggles )
+		{
+			return;
+		}
+		// The goggles' fog is GL fog as well; world.frag's start is its depth.
+		distance = start;
+		start = 0.0f;
+	}
+	float color[3] = { s_polyFog.color[0], s_polyFog.color[1], s_polyFog.color[2] };
+	if ( fogOverride != 0 || vk.glowPass )
+	{
+		color[0] = color[1] = color[2] = fogOverride == 2 ? 1.0f : 0.0f;
+	}
+	uint32_t packed = 0;
+	for ( int i = 0; i < 3; i++ )
+	{
+		const float c = color[i] < 0.0f ? 0.0f : ( color[i] > 1.0f ? 1.0f : color[i] );
+		packed |= (uint32_t)( c * 255.0f + 0.5f ) << ( i * 8 );
+	}
+	memcpy( &push.fog[0], &packed, sizeof( packed ) );
+	push.fog[1] = distance;
+	push.fog[2] = start;
+}
+
 static bool VK_DrawPolyStages( VkCommandBuffer cmd, const image_t *img, uint32_t firstVertex, uint32_t vertexCount, float shaderTime )
 {
 	const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( img->name.c_str() );
@@ -1607,6 +1756,10 @@ static bool VK_DrawPolyStages( VkCommandBuffer cmd, const image_t *img, uint32_t
 	// waves at their own spawn time).
 	const float timeSeconds = s_polyTimeSeconds - shaderTime;
 	bool drewAny = false;
+	const bool shaderBlended = !stages->empty() && ( *stages )[0].blend;
+	const bool shaderDepthWrite = !stages->empty() && ( *stages )[0].depthWrite;
+	const bool polygonOffset = VK_GetShaderPolygonOffset( img->name.c_str() );
+	const bool fogPass = s_polyFogged && VK_ShaderHasFogPass( img->name.c_str() );
 	VkDeviceSize offset = (VkDeviceSize)firstVertex * sizeof( PolyVertex );
 	for ( const vkShaderStage_t &st : *stages )
 	{
@@ -1657,6 +1810,9 @@ static bool VK_DrawPolyStages( VkCommandBuffer cmd, const image_t *img, uint32_t
 		vkPolyPushConstants_t push;
 		uint32_t flags = 0;
 		push.color[0] = push.color[1] = push.color[2] = push.color[3] = 1.0f;
+		push.fog[0] = push.fog[1] = push.fog[2] = push.fog[3] = 0.0f;
+		VK_PolyFogStage( push, flags, shaderBlended, fogPass, shaderDepthWrite, st.blend, st.srcBlend, st.dstBlend,
+			VK_EntityStageFogOverride( st, (int)( &st - stages->data() ) ) );
 		switch ( st.rgbGen )
 		{
 		case STAGECOLOR_VERTEX:
@@ -1709,7 +1865,7 @@ static bool VK_DrawPolyStages( VkCommandBuffer cmd, const image_t *img, uint32_t
 		push.tex0[0] = m[0]; push.tex0[1] = m[1]; push.tex0[2] = m[2]; push.tex0[3] = (float)flags;
 		push.tex1[0] = m[3]; push.tex1[1] = m[4]; push.tex1[2] = m[5]; push.tex1[3] = 0.0f;
 
-		VkPipeline pipeline = VK_GetPolyStagePipeline( st.blend, st.srcBlend, st.dstBlend );
+		VkPipeline pipeline = VK_GetPolyStagePipeline( st.blend, st.srcBlend, st.dstBlend, polygonOffset );
 		if ( pipeline != vk.lastBoundPipeline )
 		{
 			vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
@@ -1776,7 +1932,29 @@ static void VK_DrawPolyRange( VkCommandBuffer cmd, image_t *img, uint32_t firstV
 
 	VkDeviceSize offset = (VkDeviceSize)firstVertex * sizeof( PolyVertex );
 	vkCmdBindVertexBuffers( cmd, 0, 1, &vk.polyVertexBuffer, &offset );
+	// No script: vanilla's implicit shader, one stage blended by alpha. A
+	// forced pipeline is RT_BEAM's, which vanilla draws without fog.
+	const bool fogged = s_polyFogged && !forcedPipeline;
+	const size_t pushOffset = offsetof( vkPolyPushConstants_t, color );
+	const float unusedMvp[16] = {};
+	vkPolyPushConstants_t push;
+	VK_PolyPushIdentity( push, unusedMvp );
+	if ( fogged )
+	{
+		vkPolyPushConstants_t fogPush = push;
+		uint32_t flags = 0;
+		const bool blend = img->blendMode != BLEND_OPAQUE, additive = img->blendMode == BLEND_ADDITIVE;
+		VK_PolyFogStage( fogPush, flags, blend, !blend, !blend, blend,
+			additive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA,
+			additive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0 );
+		fogPush.tex0[3] = (float)flags;
+		vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, pushOffset, sizeof( push ) - pushOffset, fogPush.color );
+	}
 	vkCmdDraw( cmd, vertexCount, 1, 0, 0 );
+	if ( fogged )
+	{
+		vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, pushOffset, sizeof( push ) - pushOffset, push.color );
+	}
 }
 
 // Writes one screen-facing/oriented quad (RT_SPRITE, RT_ORIENTED_QUAD) into
@@ -2123,6 +2301,13 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 			}
 		}
 
+		vec3_t mins, maxs;
+		ClearBounds( mins, maxs );
+		for ( const polyVert_t &vert : poly.verts )
+		{
+			AddPointToBounds( vert.xyz, mins, maxs );
+		}
+		VK_SetPolyFog( fd, mins, maxs );
 		VK_DrawPolyRange( cmd, img, cursor, (uint32_t)numOutVerts );
 		cursor += (uint32_t)numOutVerts;
 	}
@@ -2169,6 +2354,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		{
 			continue;
 		}
+		VK_SetSpriteFog( fd, ent );
 
 		float left[3], up[3];
 		float radius = ent.radius;
@@ -2266,6 +2452,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		{
 			continue;
 		}
+		VK_SetSpriteFog( fd, ent );
 
 		float radius = ent.radius;
 		float i = ent.saberLength;
@@ -2469,6 +2656,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		{
 			continue;
 		}
+		VK_SetSpriteFog( fd, ent );
 
 		// "right" (really the line's width axis) = normalize(cross(origin -
 		// vieworg, oldorigin - vieworg)) - real RB_SurfaceLine's exact
@@ -2549,6 +2737,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		{
 			continue;
 		}
+		VK_SetSpriteFog( fd, ent );
 
 		float midpoint[3];
 		VectorAdd( ent.origin, ent.oldorigin, midpoint );
@@ -2704,6 +2893,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		{
 			continue;
 		}
+		VK_SetSpriteFog( fd, ent );
 
 		float start[3];
 		VectorCopy( ent.origin, start );
@@ -2805,6 +2995,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		{
 			continue;
 		}
+		VK_SetSpriteFog( fd, ent );
 
 		float d = 1.0f;
 		if ( ent.endTime != 0.0f && ent.endTime > (float)fd->time )
@@ -2945,6 +3136,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		{
 			continue;
 		}
+		VK_SetSpriteFog( fd, ent );
 
 		static const float diskStripDef[4] = { 0.0f, 0.4f, 0.7f, 1.0f };
 		static const float diskAlphaDef[4] = { 1.0f, 1.0f, 0.4f, 0.0f };
@@ -3045,6 +3237,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		s_debugCloudsLogsRemaining--;
 		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: RT_CLOUDS entities drawn: %d\n", drawnCloudsCount );
 	}
+	s_polyFogged = false;
 }
 
 // Re-pushes a model draw's push constants for the next surface's own state
@@ -3078,7 +3271,7 @@ static const CustomShaderDraw *VK_GetCustomShaderDraw( qhandle_t hShader )
 			ModelStagePass pass;
 			pass.descriptorSet = VK_GetModelStageDescriptorSet( img, false );
 			pass.pipeline = VK_GetWorldStagePipeline( false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, true,
-				!VK_GetShaderTwoSided( img->name.c_str() ) );
+				!VK_GetShaderTwoSided( img->name.c_str() ), false, false, false );
 			pass.entityLit = true;
 			draw.passes.push_back( pass );
 		}
@@ -3136,10 +3329,14 @@ static inline void VK_CountModelDraw( void ) { if ( s_countStaticModel ) vk.stat
 // Re-pushes a model draw's push constants for the next single-pass surface's
 // own state (GhoulSurfaceDraw::entityLit/entityColor/alphaFunc), only when
 // that changes from what was last pushed - push mirrors the GPU state.
+// Set by VK_DrawModelStagePasses: its passes' push constants are in place of
+// the entity's.
+static bool s_modelPushStale = false;
+
 static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t &push, const ModelLight &light,
 	const GhoulSurfaceDraw &surface )
 {
-	VkPipeline pipeline = surface.twoSided ? vk.worldPipeline : vk.worldPipelineCulled;
+	VkPipeline pipeline = VK_WorldPipelineFor( surface.twoSided ? vk.worldPipeline : vk.worldPipelineCulled, surface.alphaFunc );
 	if ( pipeline != vk.lastBoundPipeline )
 	{
 		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
@@ -3149,13 +3346,14 @@ static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t
 	const uint32_t ambient = surface.entityLit ? ( surface.entityColor ? light.tintAmbient : light.ambient ) : 0;
 	const uint32_t directed = surface.entityColor ? light.tintDirected : light.directed;
 	const float alphaFunc = (float)surface.alphaFunc;
-	if ( ambient == push.ambientPacked && directed == push.directedPacked && alphaFunc == push.uvScale[3] )
+	if ( !s_modelPushStale && ambient == push.ambientPacked && directed == push.directedPacked && alphaFunc == push.uvScale[3] )
 	{
 		return;
 	}
 	push.ambientPacked = ambient;
 	push.directedPacked = directed;
 	push.uvScale[3] = alphaFunc;
+	s_modelPushStale = false;
 	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		0, sizeof( push ), &push );
 	VK_CountModelState();
@@ -3163,9 +3361,8 @@ static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t
 
 // Draws one model surface's multi-stage passes (GhoulSurfaceDraw::
 // stagePasses), each with its own pipeline, image and push state built on a
-// copy of the entity's push constants. Afterwards the entity's own push
-// state and vk.worldPipeline are restored, so the single-pass surfaces that
-// follow (VK_SetModelSurfaceState) see exactly the state they expect.
+// copy of the entity's push constants. A single-pass surface that follows
+// puts the entity's own push state back (VK_SetModelSurfaceState).
 static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConstants_t &push, const ModelLight &light,
 	const std::vector<ModelStagePass> &passes, uint32_t indexCount, uint32_t firstIndex, float timeSeconds )
 {
@@ -3276,15 +3473,7 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 		VK_CountModelState();
 		VK_CountModelDraw();
 	}
-	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-		0, sizeof( push ), &push );
-	VK_CountModelState();
-	if ( vk.worldPipeline != vk.lastBoundPipeline )
-	{
-		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipeline );
-		vk.lastBoundPipeline = vk.worldPipeline;
-		VK_CountModelState();
-	}
+	s_modelPushStale = true;
 }
 
 void VK_ReplayModelRegistrations( void )
@@ -3588,6 +3777,7 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	staticPush.uvScale[1] = 1.0f;
 	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		0, sizeof( staticPush ), &staticPush );
+	s_modelPushStale = false;
 	s_countStaticModel = true;
 	vk.statsModelEntities++;
 	VK_CountModelState( 3 );
@@ -4225,14 +4415,14 @@ qboolean RE_InitDissolve( qboolean bForceCircularExtroWipe )
 	}
 	// Vanilla primes iris_mono_rev whatever the type, for the circular
 	// extro at the end of the game.
-	s_dissolve.sprite = VK_FindImage( "gfx/2d/iris_mono_rev", false );
+	s_dissolve.sprite = VK_FindImage( "gfx/2d/iris_mono_rev", false, false );
 	if ( s_dissolve.type == DISSOLVE_CIRCULAR_OUT )
 	{
-		s_dissolve.sprite = VK_FindImage( "gfx/2d/iris_mono", false );
+		s_dissolve.sprite = VK_FindImage( "gfx/2d/iris_mono", false, false );
 	}
 	else if ( s_dissolve.type != DISSOLVE_CIRCULAR_IN )
 	{
-		s_dissolve.sprite = VK_FindImage( "textures/common/dissolve", false );
+		s_dissolve.sprite = VK_FindImage( "textures/common/dissolve", false, false );
 	}
 	if ( !s_dissolve.sprite )
 	{
@@ -4437,6 +4627,7 @@ static void VK_DrawGlowGhoulDraws( VkCommandBuffer cmd )
 		}
 		vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 			0, sizeof( d.push ), &d.push );
+		s_modelPushStale = false;
 		if ( d.passes )
 		{
 			VK_DrawModelStagePasses( cmd, d.push, d.light, *d.passes, d.surface->indexCount, d.surface->firstIndex,
@@ -4630,7 +4821,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			VK_GetGhoul2VisibleSurfaces( model, g2Instance, visibleSurfaces );
 			std::vector<mdxaBone_t> pose;
 			G2Core_EvalRenderBones( g2Instance, lodIndex, visibleSurfaces, pose );
-			VK_SkinGhoul2Model( drawLod, pose, skinSlot.verts );
+			VK_SkinGhoul2Model( drawLod, pose, visibleSurfaces, skinSlot.verts );
 			if ( castShadow )
 			{
 				VK_AddGhoul2ShadowVolume( drawLod, skinSlot.verts, visibleSurfaces, ent, shadowLightDir );
@@ -4657,7 +4848,15 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 						localAxis[a][c] = DotProduct( fd->viewaxis[a], ent.axis[c] );
 					}
 				}
-				VK_ApplyVertexDeforms( *custom->deforms, skinSlot.verts, drawLod.skinSource.size(), nullptr, 0, localAxis, (int)( shaderSeconds * 1000.0f ) );
+				*skinSlot.ready = 0;	// autosprites write their own UVs
+				for ( const GhoulSurfaceDraw &surface : drawLod.surfaces )
+				{
+					if ( surface.surfIndex >= 0 && (size_t)surface.surfIndex < visibleSurfaces.size() && visibleSurfaces[surface.surfIndex] )
+					{
+						VK_ApplyVertexDeforms( *custom->deforms, skinSlot.verts + surface.firstVertex, surface.vertexCount,
+							nullptr, 0, localAxis, (int)( shaderSeconds * 1000.0f ) );
+					}
+				}
 			}
 			// Full push constant struct (mvp + camPos + fogColor), both
 			// stages - matching vk.worldPipelineLayout's actual range (see
@@ -4688,6 +4887,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			entityPush.uvScale[1] = 1.0f;
 			vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 				0, sizeof( entityPush ), &entityPush );
+			s_modelPushStale = false;
 
 			vkCmdBindVertexBuffers( cmd, 0, 1, &skinSlot.buffer, &skinSlot.offset );
 			vkCmdBindIndexBuffer( cmd, drawLod.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );

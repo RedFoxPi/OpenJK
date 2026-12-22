@@ -7240,6 +7240,109 @@ change from picmip 0 to 2 is about 12% smaller, but its frames look
 equally blurred. New reference scene `sp_t3_rift_picmip`. The same view at
 `r_picmip 0` fails it (mean 1.72/0.50).
 
+## Fog on marks and effects
+
+Vanilla fogs effects in two ways, both ported to the poly pipeline
+(`poly.vert`/`poly.frag`, `VK_GetPolyFog`, `VK_PolyFogStage`) and to world
+flares:
+- **Fading blended stages** (`adjustColorsForFog`): when a shader's first
+  stage is blended, its additive stages lose colour and its alpha-blended
+  ones lose alpha with distance into the fog.
+- **The fog itself**, for shaders sorted up to `SS_SEE_THROUGH`. A
+  `polygonOffset` shader sorts as a decal, so blob shadows and scorch marks
+  get it in a map's global fog.
+
+Polys also ignored `polygonOffset`, so marks fought with the floor they lie
+on (stripes in the blob shadow). They get vanilla's depth bias now.
+
+Mean difference to vanilla (Intel GPU, 0-255) over the pixels this changed:
+
+| scene | before | after |
+|---|---|---|
+| `sp_hoth2_cloak` (blob shadow) | 20.5 | 5.0 |
+| `sp_kor1_intro` (blob shadows) | 16.4 | 2.1 |
+| `sp_t2_rancor_remote` (blob shadow) | 18.8 | 1.4 |
+| `sp_t2_rancor_dismember` (blob shadow) | 22.1 | 2.4 |
+| `sp_t3_rift_spawn` (flare) | 11.3 | 4.2 |
+| `sp_t3_rift_explosion` | 14.4 | 9.1 |
+
+Not checked against vanilla: effects inside a fog volume, and ranged fog.
+
+## CPU time per frame
+
+yavin1 is limited by the CPU. What was changed, none of it visible:
+- **Marks:** `R_MarkFragments` drops surfaces and triangles that lie wholly
+  behind one of the clip planes before clipping them. The fragments are the
+  same: compared call by call with the full clipping, 8000 calls on yavin1
+  and 2000 on hoth2, no difference.
+- **Skinning:** SSE where available, only the visible surfaces, and the
+  constant UVs and colours are written once per slot.
+- **Visible batches:** a list per PVS cluster (four are kept, for sky
+  portals) instead of testing every batch of the map each frame.
+- **World draws:** batches of one state group take over the pending draw's
+  state without computing it again, and a draw runs on across surfaces that
+  are outside the view's side planes instead of being split there: 155
+  draws instead of 219 on yavin1.
+- **Model passes** no longer restore the entity's push constants and
+  pipeline after every surface.
+
+Tried and dropped: submitting and presenting on a thread of its own. It
+gained 1.5% on yavin1 (4.95 to 4.88 ms), not worth sharing the queue
+between threads. What's left on yavin1 has no single large item: draw calls
+in the driver, the submit, skinning, and the shared Ghoul2 core.
+
+## GPU time per frame
+
+All earlier timings here were taken at 800x600, where yavin1 is limited by
+the CPU. At 1920x1080 it is limited by the GPU, and rd-vulkan needed almost
+twice vanilla's time. Changes, in the order of their gain on yavin1:
+- **No `discard` where nothing is alpha tested** (13.3 to 10.1 ms).
+  `world.frag` contained one for every draw, and a shader with a discard
+  keeps the GPU from rejecting hidden pixels before shading them. Its
+  `ALPHA_TEST` specialization constant now gives each pipeline a version
+  without (`VK_WorldPipelineFor`, `VK_GetWorldStagePipeline`).
+- **Compressed textures** (9.6 to 8.4 ms), as vanilla:
+  `r_ext_compress_textures` (default 1, latched) and the shader keyword
+  `noTC`. `s3tc_encode.h` is the encoder of Mesa's GL driver (MIT licence),
+  so on Mesa the textures get the same bits as vanilla's: compared with what
+  the driver made of 60 test textures, 8413 blocks, only unused pixels
+  outside 1-pixel-wide textures differed. Images without alpha use BC1,
+  half the size of vanilla's DXT5 with the same colour blocks.
+- **Depth pre-pass** (`r_depthPrepass`, default 1; 10.25 to 9.35 ms): the
+  solid surfaces' depth first, then only the nearest surface is shaded.
+- **Sky after the solid surfaces**, at the farthest depth, instead of
+  before them. Surfaces that blend with what is behind them
+  (`WorldSurfaceBatch::needsBackdrop`) still find it drawn.
+
+Medians, Intel laptop (HD 620), nested session, runs interleaved:
+
+| map | size | before | now | rdsp-vanilla |
+|---|---|---|---|---|
+| yavin1 | 800x600 | 5.55 ms | 3.37 ms | 4.56 ms |
+| yavin1 | 1920x1080 | 14.56 ms | 8.67 ms | 7.79 ms |
+| t2_rancor | 1920x1080 | 5.49 ms | 3.69 ms | 8.84 ms |
+| t3_rift | 1920x1080 | 6.90 ms | 3.35 ms | 10.74 ms |
+
+"Before" is f339d7c6, and includes the CPU changes above. The laptop's CPU
+and GPU share one power budget, so times drift with its temperature.
+Loading yavin1 takes 3.7 s, 1.9 s without compression, 5.6 s in vanilla.
+
+**Verified** on the 28 reference scenes. With compression off, 25 are
+identical to the build before these changes, pixel for pixel (lavapipe);
+the menus and `sp_t3_rift_explosion` differ between runs of one build, too.
+With compression on, all but `sp_yavin1b_portal` (7.45 to 7.62) are closer
+to vanilla, e.g. `sp_t3_rift_saber` 1.44 to 0.21, `sp_t2_rancor_spawn` 0.94
+to 0.28.
+
+## Sky only through sky surfaces
+
+rd-vulkan drew the whole sky box behind the world, so any gap in a map
+showed sky; in t2_rancor's fog tunnel a bright strip at the ceiling. Vanilla
+clips the visible sky surfaces against the box and draws only the grid cells
+they cover (`tr_sky.cpp`). `VK_ProjectSky` does the same now.
+`sp_t2_rancor_fogtunnel` went from 1.79 to 0.40 mean difference to vanilla;
+no other reference scene changed.
+
 ## Log output: the same warnings as vanilla
 
 Every SP reference scene was run in both renderers and their console
@@ -7485,16 +7588,14 @@ been done since, see their sections above):
     file wins".)
 15. (Fixed: geometry behind a fog volume's surface is fogged through it -
     see "Fog volume surfaces".)
-16. **Marks and effects aren't fogged.** Vanilla fogs a decal such as the
-    blob shadow (`markShadow`) with a fog pass over it; rd-vulkan's poly
-    pipeline has no fog. In hoth2's fog the player's blob shadow is darker
-    than vanilla's (`sp_hoth2_cloak`, feet area 142 vs 153 of 255; the
-    shadow appeared there once `R_MarkFragments` became vanilla's).
-17. **The sky shows through gaps vanilla leaves black.** rd-vulkan draws the
-    sky box behind everything first; vanilla draws sky only from visible
-    sky surfaces. In t2_rancor's fog tunnel, looking along it
-    (`sp_t2_rancor_fogtunnel`), a strip at the top edge is the sky here and
-    black in vanilla.
+16. (Fixed: marks, effects and flares are fogged - see "Fog on marks and
+    effects".)
+17. (Fixed: the sky is drawn only where the map's sky surfaces open it up -
+    see "Sky only through sky surfaces".)
+18. **yavin1 is GPU-bound at 1920x1080 and about 11% behind vanilla**
+    (Intel HD 620, see "GPU time per frame"). A known part of it, about
+    0.5 ms, is the copy of every frame kept for screenshots and the screen
+    dissolve.
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does
