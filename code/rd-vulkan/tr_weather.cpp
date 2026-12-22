@@ -767,6 +767,14 @@ static uint32_t VK_EmitParticleCloud( VulkanParticleCloud &cloud, float dtSecond
 // Public entry points
 ////////////////////////////////////////////////////////////////////////////
 
+void VK_TouchWeatherImages( void )
+{
+	for ( const VulkanParticleCloud &cloud : s_particleClouds )
+	{
+		VK_TouchImage( cloud.image );
+	}
+}
+
 void VK_InitWorldEffects( void )
 {
 	s_particleClouds.clear();

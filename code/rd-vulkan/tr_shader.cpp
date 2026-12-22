@@ -424,7 +424,11 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 		{
 			break;
 		}
-		if ( !Q_stricmp( tok, "map" ) || !Q_stricmp( tok, "clampmap" ) )
+		if ( !Q_stricmp( tok, "detail" ) )
+		{
+			stage.detail = true;
+		}
+		else if ( !Q_stricmp( tok, "map" ) || !Q_stricmp( tok, "clampmap" ) )
 		{
 			stage.clamp = !Q_stricmp( tok, "clampmap" );
 			const char *path = COM_ParseExt( p, qfalse );
@@ -794,7 +798,11 @@ static void ParseShaderFileStages( const char *text )
 			{
 				vkShaderStage_t stage;
 				VK_ParseStageBody( &p, stage );
-				stages.push_back( stage );
+				static const cvar_t *r_detailTextures = ri.Cvar_Get( "r_detailtextures", "1", CVAR_ARCHIVE_ND | CVAR_LATCH );
+				if ( !stage.detail || r_detailTextures->integer )
+				{
+					stages.push_back( stage );
+				}
 				continue;
 			}
 			if ( !Q_stricmp( tok, "deformVertexes" ) )

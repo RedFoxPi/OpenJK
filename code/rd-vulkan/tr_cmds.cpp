@@ -41,6 +41,7 @@ struct UiVertex
 static uint32_t s_uiVertexCursor = 0;
 
 void VK_CopySwapchainImageToReadback( VkCommandBuffer cmd, VkImage swapImage );
+static void VK_CopyLastFrameToSwapchainImage( VkCommandBuffer cmd, VkImage swapImage );
 void VK_DestroyReadbackImage( void );
 
 void RE_SetColor( const float *rgba )
@@ -93,7 +94,7 @@ static void VK_DrawQuadStages( const float corners[4][4], const std::vector<vkSh
 			{
 				frame = (size_t)( timeSeconds * st.animFreq ) % st.images.size();
 			}
-			stageImage = VK_FindImage( st.images[frame].c_str(), false );	// 2D: no mipmaps
+			stageImage = VK_FindImage( st.images[frame].c_str() );
 			if ( !stageImage )
 			{
 				continue;
@@ -329,6 +330,12 @@ void RE_BeginFrame( stereoFrame_t stereoFrame )
 	{
 		RE_EndFrame( nullptr, nullptr );
 	}
+	VK_UpdateTextureSamplers();
+	if ( vk.freeUnusedMedia )
+	{
+		vk.freeUnusedMedia = false;
+		VK_FreeUnusedMedia();
+	}
 	vk.frameSequence++;
 	VK_FrameStatsBegin();
 
@@ -452,13 +459,26 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 
 	// The render pass finalLayout is TRANSFER_SRC_OPTIMAL (see VK_CreateRenderPass) so the
 	// copy below and the present-layout transition can both use it directly.
-	if ( VK_LastFrameWanted() )
+	const bool wanted = VK_LastFrameWanted();
+	if ( vk.levelLoading && vk.colorClean )
+	{
+		// The last frame of a level load draws nothing. rd-vanilla doesn't
+		// clear, so the loading screen stays, and it dissolves from that.
+		VK_CopyLastFrameToSwapchainImage( cmd, swapImage );
+	}
+	else if ( wanted )
 	{
 		VK_CopySwapchainImageToReadback( cmd, swapImage );
 	}
 	else
 	{
 		s_lastFrameValid = false; // an older frame isn't the last one
+	}
+	// After that copy, as vanilla reads the frame without it.
+	const float gamma = VK_Gamma();
+	if ( gamma != 1.0f )
+	{
+		VK_DrawGamma( gamma );
 	}
 
 	VkImageMemoryBarrier presentBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
@@ -531,6 +551,7 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 //   last one is gone;
 // - the frame shows a video: when a video in the game ends, the screen
 //   dissolves from its last picture (RE_InitDissolve);
+// - a level is loading: the same from the loading screen;
 // - r_keepLastFrame 1: every frame. A screenshot is then the last frame
 //   drawn, written at once, as in rd-vanilla. The capture scripts need it:
 //   they run "screenshot_png" and "quit" in the same frame.
@@ -660,6 +681,36 @@ void VK_CopySwapchainImageToReadback( VkCommandBuffer cmd, VkImage swapImage )
 	s_lastFrameValid = true;
 }
 
+// Puts the last frame back on the screen, if it was kept.
+static void VK_CopyLastFrameToSwapchainImage( VkCommandBuffer cmd, VkImage swapImage )
+{
+	if ( !s_lastFrameValid || !vk.swapchainCopyDst )
+	{
+		return;
+	}
+	VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; // overwritten whole
+	barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image = swapImage;
+	barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &barrier );
+	VkImageCopy region = {};
+	region.srcSubresource = region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	region.extent = { vk.swapchainExtent.width, vk.swapchainExtent.height, 1 };
+	vkCmdCopyImage( cmd, s_lastFrameImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		swapImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region );
+	barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;	// as a render pass leaves it
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &barrier );
+}
+
 // The last frame drawn into the host-visible s_readbackImage, for reading
 // with VK_ReadbackPixelRGB. False if it wasn't kept (VK_LastFrameWanted).
 static bool VK_FetchLastFrame( void )
@@ -760,6 +811,22 @@ static void VK_ReadbackPixelRGB( uint32_t x, uint32_t y, byte out[3] )
 	{
 		out[0] = px[0]; out[1] = px[1]; out[2] = px[2];
 	}
+	// R_GammaCorrect
+	static float s_tableGamma = 0.0f;
+	static byte s_table[256];
+	const float gamma = VK_Gamma();
+	if ( gamma != s_tableGamma )
+	{
+		s_tableGamma = gamma;
+		for ( int i = 0; i < 256; i++ )
+		{
+			s_table[i] = gamma == 1.0f ? i : (byte)std::min( 255.0f, 255.0f * powf( i / 255.0f, 1.0f / gamma ) + 0.5f );
+		}
+	}
+	for ( int k = 0; k < 3; k++ )
+	{
+		out[k] = s_table[out[k]];
+	}
 }
 
 // Screenshot commands, as rd-vanilla's tr_init.cpp: "screenshot" (JPEG),
@@ -779,7 +846,7 @@ static bool VK_LastFrameWanted( void )
 	static cvar_t *r_keepLastFrame = ri.Cvar_Get( "r_keepLastFrame", "0", 0 );
 	const bool video = vk.videoDrawn;
 	vk.videoDrawn = false;
-	return video || r_keepLastFrame->integer || !s_pendingScreenshots.empty();
+	return video || vk.levelLoading || r_keepLastFrame->integer || !s_pendingScreenshots.empty();
 }
 
 // An uncompressed TGA from RGB rows, bottom row first.
@@ -1052,7 +1119,7 @@ void VK_InsertScenery( const VkViewport *viewport, const VkRect2D *scissor )
 // tr.screenImage capture before an RF_DISTORTION entity. x, y: top-left in
 // pixels, top-down. False (and nothing done) if the swapchain format can't
 // be blitted from.
-bool VK_CaptureScreenRegion( int x, int y, int w, int h, image_t *dst, const VkViewport &viewport, const VkRect2D &scissor )
+static bool VK_CanCopyScreen( void )
 {
 	static int s_blitSupport = -1;
 	if ( s_blitSupport < 0 )
@@ -1067,14 +1134,27 @@ bool VK_CaptureScreenRegion( int x, int y, int w, int h, image_t *dst, const VkV
 			ri.Printf( PRINT_WARNING, "rd-vulkan: no blit from the swapchain format; RF_DISTORTION draws without the screen copy\n" );
 		}
 	}
-	if ( !s_blitSupport || !vk.frameActive || vk.scenery == vk.SCENERY_RECORDING || !dst || w <= 0 || h <= 0 )
+	return s_blitSupport != 0;
+}
+
+bool VK_CaptureScreenRegion( int x, int y, int w, int h, image_t *dst, const VkViewport &viewport, const VkRect2D &scissor )
+{
+	if ( !VK_CanCopyScreen() || !vk.frameActive || vk.scenery == vk.SCENERY_RECORDING || !dst || w <= 0 || h <= 0 )
+	{
+		return false;
+	}
+	vkCmdEndRenderPass( vk.activeCommandBuffer ); // color image now TRANSFER_SRC_OPTIMAL
+	return VK_CopyScreenAndResume( x, y, w, h, dst, viewport, scissor );
+}
+
+bool VK_CopyScreenAndResume( int x, int y, int w, int h, image_t *dst, const VkViewport &viewport, const VkRect2D &scissor )
+{
+	if ( !VK_CanCopyScreen() )
 	{
 		return false;
 	}
 	VkCommandBuffer cmd = vk.activeCommandBuffer;
 	VkImage swapImage = vk.swapchainImages[vk.currentSwapchainImage];
-
-	vkCmdEndRenderPass( cmd ); // color image now TRANSFER_SRC_OPTIMAL
 
 	VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
 	toDst.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

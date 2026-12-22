@@ -186,6 +186,7 @@ if(BuildSPRdVulkan)
 	compile_and_embed_shader("dlight.frag" "dlight_frag_spv")
 	compile_and_embed_shader("glowblur.vert" "glowblur_vert_spv")
 	compile_and_embed_shader("glowblur.frag" "glowblur_frag_spv")
+	compile_and_embed_shader("gamma.frag" "gamma_frag_spv")
 
 	list(APPEND SPRDVulkanRendererIncludeDirectories ${SPRDVulkanShaderGenDir})
 

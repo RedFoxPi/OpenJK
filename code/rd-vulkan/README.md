@@ -7640,12 +7640,8 @@ frame counter, present mode").
 
 ## What's not implemented yet
 
-- **Brightness (`r_gamma`).** The menu's slider does nothing here. Vanilla
-  brightens through the display's gamma ramp, and `r_overBrightBits` would act
-  there too; every comparison in this file used vanilla without it.
-- **Texture filter settings.** Always trilinear with the most anisotropy the
-  device has, up to 16 (vanilla's defaults); `r_textureMode` and the menu's
-  anisotropy setting (`r_ext_texture_filter_anisotropic`) are ignored.
+- **`r_overBrightBits` and `r_intensity`** (both off by default, not in the
+  menu).
 - **Vanilla's debugging cvars** (`r_showtris`, `r_lightmap`, `r_speeds` and the
   like). `r_frameStats` gives this renderer's own times.
 - **`tcGen vector`, the "effect" surface sprites and growing or fading gore:**
@@ -8104,19 +8100,59 @@ counted the live Vulkan objects.
 
 It found a fault in the game library, with either renderer: on the 4th
 to 9th map (each loaded twice) the game went back to the menu with "Maximum
-misc_model_static reached (2000)". The list of a map's props starts empty only when the library is
-loaded anew, and on Linux it never was: glibc doesn't unload a library that has
+misc_model_static reached (2000)". The list of a map's props starts empty only
+when the library is loaded anew, and on Linux it never was: glibc doesn't unload a library that has
 a "unique" symbol, which GCC made of `std::piecewise_construct`. So the
 props of all earlier maps stayed in the list. The library is built with
 `-fno-gnu-unique` now (`code/game/CMakeLists.txt`), so all of the game's static
 data starts over at every level, as on Windows.
 
-With that, all 68 visits ran through. Graphics memory peaked at 420 MB in both
-rounds. Three maps five times over: 277 MB of graphics memory in every round from
-the second on, and the process at 257 to 259 MB, where rdsp-vanilla's still grew a
-little each round (194 to 225 MB). Everything is freed on exit. The most
-allocations at once were 2342 (one per image and buffer); drivers must allow
-4096.
+With that, all 68 visits ran through. But the `vid_restart`s in it, which free
+everything, hid the next fault: with none, the game crashed on the 24th map.
 
-Speed is as before these changes: 1920x1080, within 0.1 ms on yavin1, hoth2,
-t1_rail, t2_wedge, t1_fatal and taspir1.
+**Nothing was freed between levels.** The device lives on through a level
+change, and with it every texture and model any level had used, each with its
+descriptor sets, until their pool was used up (814 MB and 4292 allocations by
+then). Now, as rd-vanilla does at the end of a level load
+(`RE_RegisterMedia_LevelLoadEnd`), what the new level doesn't use is freed
+(`VK_FreeUnusedMedia`). Every image and model remembers the level that last
+asked for it. Ghoul2 models load when they are first drawn, so those of the
+level before are kept too. Fonts and the renderer's own images stay.
+
+**Weather stayed on.** rd-vanilla runs its whole `R_Init` for each level; here
+the weather was only reset at the start of the renderer, so after hoth2 it
+snowed on every level, indoors as well. `RE_BeginRegistration` resets it now.
+
+**The dissolve from the loading screen was missing** since only the frames
+somebody asks for are copied: while a level loads, every frame is kept now. The
+last one of a load draws nothing and shows the loading screen again, which
+vanilla, not clearing, leaves standing.
+
+**Images share memory** in blocks of 16 MB (`VK_BindImageMemory`): one
+allocation each would come close to the 4096 a driver must allow with large
+texture mods.
+
+Checked with all 34 maps loaded in one process without a
+restart: at most 422 allocations and 218 MB, and maps reached late look like
+in a fresh start (0.00 to 1.42). Six maps load in 24 to 25 s (23 s before,
+37 s in rdsp-vanilla), and the frame times are the
+same within 0.1 ms.
+
+## Brightness and texture settings
+
+**`r_gamma`** (the menu's brightness slider). rd-vanilla sets the display's
+gamma ramp, for the whole desktop, and Wayland doesn't allow that. Here the
+finished frame is copied and drawn back through the same table (`gamma.frag`),
+only when `r_gamma` isn't 1. Screenshots get the table afterwards, as in
+vanilla. Checked with the frames as presented (Mesa's screenshot layer): equal
+to the screenshot, and that equal to the table applied to a picture at 1.
+
+**`r_textureMode`, `r_ext_texture_filter_anisotropic`** take effect at once, as
+in vanilla: new samplers, and the descriptor sets that use them written again.
+The menu hid its anisotropy slider, as `r_ext_texture_filter_anisotropic_avail`
+wasn't set. **`r_detailtextures 0`** leaves out the stages marked `detail`
+(251 of the game's shaders have one).
+
+**The HUD has mipmaps.** `RE_RegisterShaderNoMip` keeps them only from plain
+pictures; a scripted shader has them unless it says `nomipmaps`. In a 640x360
+window the HUD's corners differed from vanilla by 5.2, now by 0.03.

@@ -49,6 +49,81 @@ cvar_t *r_DynamicGlowSoft = nullptr;
 cvar_t *r_DynamicGlowWidth = nullptr;
 cvar_t *r_DynamicGlowHeight = nullptr;
 
+// The samplers of the mipmapped textures, by rd-vanilla's r_textureMode and
+// r_ext_texture_filter_anisotropic (GL_TextureMode, which leaves everything
+// else linear too).
+static cvar_t *r_textureMode, *r_ext_texture_filter_anisotropic;
+static void VK_CreateTextureSamplers( void )
+{
+	static const struct { const char *name; VkFilter filter; VkSamplerMipmapMode mipmap; bool mipmaps; } modes[] = {
+		{ "GL_NEAREST", VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, false },
+		{ "GL_LINEAR", VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, false },
+		{ "GL_NEAREST_MIPMAP_NEAREST", VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, true },
+		{ "GL_LINEAR_MIPMAP_NEAREST", VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, true },
+		{ "GL_NEAREST_MIPMAP_LINEAR", VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_LINEAR, true },
+		{ "GL_LINEAR_MIPMAP_LINEAR", VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR, true },
+	};
+	r_textureMode = ri.Cvar_Get( "r_textureMode", "GL_LINEAR_MIPMAP_LINEAR", CVAR_ARCHIVE );
+	r_ext_texture_filter_anisotropic = ri.Cvar_Get( "r_ext_texture_filter_anisotropic", "16", CVAR_ARCHIVE_ND );
+	r_textureMode->modified = r_ext_texture_filter_anisotropic->modified = qfalse;
+	static int s_mode = 5;	// an unknown name keeps the last one, as in vanilla
+	int mode = 0;
+	while ( mode < 6 && Q_stricmp( modes[mode].name, r_textureMode->string ) )
+	{
+		mode++;
+	}
+	if ( mode < 6 )
+	{
+		s_mode = mode;
+	}
+	else
+	{
+		ri.Printf( PRINT_ALL, "bad filter name\n" );
+		for ( const auto &m : modes )
+		{
+			ri.Printf( PRINT_ALL, "%s\n", m.name );
+		}
+	}
+
+	VkSamplerCreateInfo info = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+	info.magFilter = info.minFilter = modes[s_mode].filter;
+	info.mipmapMode = modes[s_mode].mipmap;
+	info.maxLod = modes[s_mode].mipmaps ? VK_LOD_CLAMP_NONE : 0.0f;
+	const float anisotropy = std::min( r_ext_texture_filter_anisotropic->integer > 1 ? r_ext_texture_filter_anisotropic->value : 1.0f, vk.maxAnisotropy );
+	info.anisotropyEnable = anisotropy > 1.0f ? VK_TRUE : VK_FALSE;
+	info.maxAnisotropy = anisotropy > 1.0f ? anisotropy : 1.0f;
+	info.addressModeU = info.addressModeV = info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+	VK_Check( vkCreateSampler( vk.device, &info, nullptr, &vk.worldSampler ), "vkCreateSampler (world)" );
+	info.addressModeU = info.addressModeV = info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+	VK_Check( vkCreateSampler( vk.device, &info, nullptr, &vk.worldSamplerClamp ), "vkCreateSampler (world clamp)" );
+	VK_Check( vkCreateSampler( vk.device, &info, nullptr, &vk.uiSamplerMip ), "vkCreateSampler (ui mip)" );
+}
+
+// The cvars take effect at once, as in rd-vanilla (RE_BeginFrame): new
+// samplers, and every descriptor set with one of the old ones written again.
+// Between two frames.
+void VK_UpdateTextureSamplers( void )
+{
+	if ( !r_textureMode->modified && !r_ext_texture_filter_anisotropic->modified )
+	{
+		return;
+	}
+	vkDeviceWaitIdle( vk.device );
+	vkDestroySampler( vk.device, vk.worldSampler, nullptr );
+	vkDestroySampler( vk.device, vk.worldSamplerClamp, nullptr );
+	vkDestroySampler( vk.device, vk.uiSamplerMip, nullptr );
+	VK_CreateTextureSamplers();
+	for ( const image_t *img : vk.images )
+	{
+		if ( img && !img->alias && img->mipLevels > 1 )
+		{
+			VK_WriteImageDescriptorSet( img );
+		}
+	}
+	VK_RewriteWorldDescriptorSets();
+	VK_RewriteModelDescriptorSets();
+}
+
 extern void R_InitFonts( void );
 extern void R_ShutdownFonts( void );
 extern void R_ImageLoader_Init();
@@ -349,8 +424,7 @@ static void VK_CreateLogicalDevice( void )
 #endif
 
 	VkPhysicalDeviceFeatures features = {};
-	// Anisotropic filtering for mipmapped textures, as rd-vanilla's default
-	// r_ext_texture_filter_anisotropic 16 (capped by the device).
+	// Anisotropic filtering: VK_CreateTextureSamplers.
 	VkPhysicalDeviceFeatures supported = {};
 	vkGetPhysicalDeviceFeatures( vk.physicalDevice, &supported );
 	vk.maxAnisotropy = 0.0f;
@@ -359,8 +433,10 @@ static void VK_CreateLogicalDevice( void )
 		features.samplerAnisotropy = VK_TRUE;
 		VkPhysicalDeviceProperties props;
 		vkGetPhysicalDeviceProperties( vk.physicalDevice, &props );
-		vk.maxAnisotropy = props.limits.maxSamplerAnisotropy < 16.0f ? props.limits.maxSamplerAnisotropy : 16.0f;
+		vk.maxAnisotropy = props.limits.maxSamplerAnisotropy;
 	}
+	// The menu shows its slider only with this.
+	ri.Cvar_SetValue( "r_ext_texture_filter_anisotropic_avail", vk.maxAnisotropy );
 
 	// Compressed textures, by rd-vanilla's cvar and default.
 	const cvar_t *compress = ri.Cvar_Get( "r_ext_compress_textures", "1", CVAR_ARCHIVE_ND | CVAR_LATCH );
@@ -450,6 +526,11 @@ static void VK_CreateSwapchain( void )
 	ci.imageExtent = vk.swapchainExtent;
 	ci.imageArrayLayers = 1;
 	ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	vk.swapchainCopyDst = ( caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT ) != 0;
+	if ( vk.swapchainCopyDst )
+	{
+		ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	}
 	ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	ci.preTransform = caps.currentTransform;
 	ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -951,6 +1032,7 @@ static void VK_CreateUiPipeline( void )
 	dpInfo.poolSizeCount = 1;
 	dpInfo.pPoolSizes = &poolSize;
 	dpInfo.maxSets = MAX_VK_IMAGES;
+	dpInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;	// VK_DestroyImage
 	VK_Check( vkCreateDescriptorPool( vk.device, &dpInfo, nullptr, &vk.uiDescriptorPool ), "vkCreateDescriptorPool" );
 
 	VkPushConstantRange pushRange = {};
@@ -1088,13 +1170,7 @@ static void VK_CreateUiPipeline( void )
 	samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 	samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
 	VK_Check( vkCreateSampler( vk.device, &samplerInfo, nullptr, &vk.uiSampler ), "vkCreateSampler" );
-	// rd-vanilla's default r_textureMode GL_LINEAR_MIPMAP_LINEAR, plus
-	// anisotropy, for mipmapped images only (VK_UploadImage).
-	VkSamplerCreateInfo samplerMipInfo = samplerInfo;
-	samplerMipInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-	samplerMipInfo.anisotropyEnable = vk.maxAnisotropy > 1.0f ? VK_TRUE : VK_FALSE;
-	samplerMipInfo.maxAnisotropy = vk.maxAnisotropy > 1.0f ? vk.maxAnisotropy : 1.0f;
-	VK_Check( vkCreateSampler( vk.device, &samplerMipInfo, nullptr, &vk.uiSamplerMip ), "vkCreateSampler (ui mip)" );
+	VK_CreateTextureSamplers();
 	samplerInfo.maxLod = 0.0f;
 	for ( int nearest = 0; nearest < 2; nearest++ )
 	{
@@ -1162,6 +1238,7 @@ static void VK_CreateWorldPipeline( void )
 	// Ghoul2 models' own pool - see vkGlobals_t::ghoul2DescriptorPool's
 	// comment for why it can't share vk.worldDescriptorPool. Same layout/
 	// binding shape, so no separate VkDescriptorPoolSize/layout needed.
+	dpInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;	// VK_FreeUnusedMedia
 	VK_Check( vkCreateDescriptorPool( vk.device, &dpInfo, nullptr, &vk.ghoul2DescriptorPool ), "vkCreateDescriptorPool (ghoul2)" );
 
 	VkSamplerCreateInfo worldSamplerInfo = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
@@ -1172,11 +1249,7 @@ static void VK_CreateWorldPipeline( void )
 	worldSamplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 	worldSamplerInfo.maxLod = VK_LOD_CLAMP_NONE;
 	VK_Check( vkCreateSampler( vk.device, &worldSamplerInfo, nullptr, &vk.worldSamplerNoMip ), "vkCreateSampler (world, no mip)" );
-	// Mipmapped textures: trilinear + anisotropic, see vk.uiSamplerMip.
-	worldSamplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-	worldSamplerInfo.anisotropyEnable = vk.maxAnisotropy > 1.0f ? VK_TRUE : VK_FALSE;
-	worldSamplerInfo.maxAnisotropy = vk.maxAnisotropy > 1.0f ? vk.maxAnisotropy : 1.0f;
-	VK_Check( vkCreateSampler( vk.device, &worldSamplerInfo, nullptr, &vk.worldSampler ), "vkCreateSampler (world)" );
+	// Mipmapped textures: VK_CreateTextureSamplers.
 
 	// Real `clampmap` addressing (VK_GetShaderClampMap, tr_shader.cpp) - see
 	// that map's own comment for the real, confirmed-visible bug this fixes
@@ -1189,12 +1262,7 @@ static void VK_CreateWorldPipeline( void )
 	worldSamplerClampInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 	worldSamplerClampInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 	worldSamplerClampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-	VK_Check( vkCreateSampler( vk.device, &worldSamplerClampInfo, nullptr, &vk.worldSamplerClamp ), "vkCreateSampler (world clamp)" );
-	VkSamplerCreateInfo worldSamplerClampNoMipInfo = worldSamplerClampInfo;
-	worldSamplerClampNoMipInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-	worldSamplerClampNoMipInfo.anisotropyEnable = VK_FALSE;
-	worldSamplerClampNoMipInfo.maxAnisotropy = 1.0f;
-	VK_Check( vkCreateSampler( vk.device, &worldSamplerClampNoMipInfo, nullptr, &vk.worldSamplerClampNoMip ), "vkCreateSampler (world clamp, no mip)" );
+	VK_Check( vkCreateSampler( vk.device, &worldSamplerClampInfo, nullptr, &vk.worldSamplerClampNoMip ), "vkCreateSampler (world clamp, no mip)" );
 
 	VkPushConstantRange pushRange = {};
 	// Fragment stage needs camPos/fogColor too (world.frag does the actual
@@ -1640,6 +1708,7 @@ static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkB
 #include "poly_vert_spv.h"
 #include "glowblur_vert_spv.h"
 #include "glowblur_frag_spv.h"
+#include "gamma_frag_spv.h"
 #include "poly_frag_spv.h"
 
 // Poly pipelines (runtime polys, sprites and other generated entity
@@ -1826,6 +1895,7 @@ VkPipeline VK_GetDissolvePipeline( bool imagePass )
 // fragment stage), created on first use; the overlay is the poly pipeline:
 // mode 0 the scene copy, opaque; 1 the blur added softly (r_DynamicGlowSoft,
 // GL_ONE, GL_ONE_MINUS_SRC_COLOR); 2 added (GL_ONE, GL_ONE). No depth test.
+static VkShaderModule s_gammaFragModule = VK_NULL_HANDLE;
 static VkShaderModule s_glowBlurVertModule = VK_NULL_HANDLE, s_glowBlurFragModule = VK_NULL_HANDLE;
 static VkPipelineLayout s_glowBlurLayout = VK_NULL_HANDLE;
 
@@ -1868,15 +1938,16 @@ VkPipeline VK_GetGlowPipeline( int mode )
 	VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	ds.depthTestEnable = VK_FALSE;
 	VkPipeline pipeline;
-	if ( mode == 3 )
+	if ( mode == 3 || mode == 4 )
 	{
-		// The blur.
+		// The blur, or r_gamma.
 		if ( !s_glowBlurVertModule )
 		{
 			s_glowBlurVertModule = VK_CreateShaderModule( glowblur_vert_spv, sizeof( glowblur_vert_spv ) );
 			s_glowBlurFragModule = VK_CreateShaderModule( glowblur_frag_spv, sizeof( glowblur_frag_spv ) );
+			s_gammaFragModule = VK_CreateShaderModule( gamma_frag_spv, sizeof( gamma_frag_spv ) );
 		}
-		pipeline = VK_BuildPolyPipeline( blendAttachment, &ds, s_glowBlurVertModule, s_glowBlurFragModule, VK_GetGlowBlurLayout() );
+		pipeline = VK_BuildPolyPipeline( blendAttachment, &ds, s_glowBlurVertModule, mode == 4 ? s_gammaFragModule : s_glowBlurFragModule, VK_GetGlowBlurLayout() );
 	}
 	else
 	{
@@ -2262,6 +2333,7 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	if ( s_polyVertModule ) { vkDestroyShaderModule( vk.device, s_polyVertModule, nullptr ); s_polyVertModule = VK_NULL_HANDLE; }
 	if ( s_glowBlurVertModule ) { vkDestroyShaderModule( vk.device, s_glowBlurVertModule, nullptr ); s_glowBlurVertModule = VK_NULL_HANDLE; }
 	if ( s_glowBlurFragModule ) { vkDestroyShaderModule( vk.device, s_glowBlurFragModule, nullptr ); s_glowBlurFragModule = VK_NULL_HANDLE; }
+	if ( s_gammaFragModule ) { vkDestroyShaderModule( vk.device, s_gammaFragModule, nullptr ); s_gammaFragModule = VK_NULL_HANDLE; }
 	if ( s_glowBlurLayout ) { vkDestroyPipelineLayout( vk.device, s_glowBlurLayout, nullptr ); s_glowBlurLayout = VK_NULL_HANDLE; }
 	if ( s_polyFragModule ) { vkDestroyShaderModule( vk.device, s_polyFragModule, nullptr ); s_polyFragModule = VK_NULL_HANDLE; }
 	if ( vk.polyPipelineLayout ) vkDestroyPipelineLayout( vk.device, vk.polyPipelineLayout, nullptr );
@@ -2351,6 +2423,13 @@ void RE_Shutdown( qboolean destroyWindow, qboolean restarting )
 
 void RE_BeginRegistration( glconfig_t *config )
 {
+	// Once per level load, after the server spawned it and before cgame
+	// starts. rd-vanilla runs its whole R_Init here; this renderer keeps
+	// everything but the last level's weather and scene. Without this it
+	// went on snowing on every level after hoth2.
+	VK_InitWorldEffects();
+	RE_ClearScene();
+
 	*config = vk.glConfig;
 	vk.gameWidth = vk.glConfig.vidWidth;
 	vk.gameHeight = vk.glConfig.vidHeight;
@@ -2484,8 +2563,17 @@ int RE_GetAnimationCFG( const char *psCFGFilename, char *psDest, int iDestSize )
 // Ghoul2 model binaries not used this level, and the end-of-load engine
 // notifications (audio level-load end, music restart, clearing the engine's
 // "already loading" flag).
-void RE_RegisterMedia_LevelLoadBegin( const char *psMapName, ForceReload_e eForceReload, qboolean bAllowScreenDissolve ) { G2Core_RE_RegisterMedia_LevelLoadBegin( psMapName, eForceReload, bAllowScreenDissolve ); }
-void RE_RegisterMedia_LevelLoadEnd( void ) { G2Core_RE_RegisterMedia_LevelLoadEnd(); }
+void RE_RegisterMedia_LevelLoadBegin( const char *psMapName, ForceReload_e eForceReload, qboolean bAllowScreenDissolve )
+{
+	G2Core_RE_RegisterMedia_LevelLoadBegin( psMapName, eForceReload, bAllowScreenDissolve );
+	vk.levelLoading = true;
+}
+void RE_RegisterMedia_LevelLoadEnd( void )
+{
+	G2Core_RE_RegisterMedia_LevelLoadEnd();	// dissolves from the last frame
+	vk.levelLoading = false;
+	vk.freeUnusedMedia = true;	// between two frames: RE_BeginFrame
+}
 int RE_RegisterMedia_GetLevel( void ) { return G2Core_RE_RegisterMedia_GetLevel(); }
 qboolean RE_RegisterModels_LevelLoadEnd( qboolean bDeleteEverythingNotUsedThisLevel ) { return G2Core_RE_RegisterModels_LevelLoadEnd( bDeleteEverythingNotUsedThisLevel ); }
 qboolean RE_RegisterImages_LevelLoadEnd( void ) { return qfalse; }

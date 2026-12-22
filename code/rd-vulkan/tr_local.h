@@ -149,7 +149,9 @@ struct image_t
 	std::string name;
 	int width = 0, height = 0;
 	VkImage image = VK_NULL_HANDLE;
-	VkDeviceMemory memory = VK_NULL_HANDLE;
+	// Its part of a block of image memory (VK_BindImageMemory, tr_image.cpp).
+	int memoryBlock = -1;
+	VkDeviceSize memoryOffset = 0, memorySize = 0;
 	VkImageView view = VK_NULL_HANDLE;
 	VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
 	// Without mipmaps, linear and nearest - see VK_GetPlainDescriptorSet.
@@ -165,6 +167,14 @@ struct image_t
 	// rd-vanilla only gives mipmapped textures trilinear+anisotropic
 	// filtering.
 	uint32_t mipLevels = 1;
+	// The image an alias shares its GPU objects with.
+	image_t *source = nullptr;
+	// The level (RE_RegisterMedia_GetLevel) that last asked for it, as
+	// rd-vanilla's iLastLevelUsedOn: see VK_FreeUnusedMedia.
+	int lastLevel = 0;
+	// Replaced by one of another size (screen copies): freed at the next
+	// VK_FreeUnusedMedia.
+	bool retired = false;
 };
 
 struct vkFrame_t
@@ -373,7 +383,7 @@ typedef struct
 	// Largest level only, linear and nearest (weather).
 	VkSampler plainSamplers[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 	// samplerAnisotropy enabled on the device: the max level used (rd-vanilla's
-	// r_ext_texture_filter_anisotropic 16, capped by the device), else 0.
+	// r_ext_texture_filter_anisotropic, capped by the device), else 0.
 	float maxAnisotropy = 0.0f;
 	// Streaming vertex buffers the CPU rewrites every frame (UI quads, scene
 	// polys, weather, surface sprites, flares) have one copy per frame in
@@ -576,6 +586,8 @@ typedef struct
 	bool sceneDrawn = false;	// this frame has a 3D scene already
 	bool colorClean = false;	// the frame still is vk.clearColor all over
 	bool depthClean = false;	// nothing was drawn since the pass cleared the depth
+	bool swapchainCopyDst = false;	// its images can be copied to
+	bool levelLoading = false; // see VK_LastFrameWanted
 	bool videoDrawn = false; // this frame shows a video (RE_DrawStretchRaw)
 
 	float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -584,6 +596,7 @@ typedef struct
 	std::vector<image_t *> images;
 	std::unordered_map<std::string, qhandle_t> imagesByName;
 	image_t *whiteImage = nullptr;
+	bool freeUnusedMedia = false;	// a level was loaded: RE_BeginFrame calls VK_FreeUnusedMedia
 	// Returned by RegisterShader*() when the real image/shader can't be
 	// resolved (e.g. a videoMap or other .shader-script-only reference this
 	// renderer doesn't parse yet - see README.md). Deliberately NOT the same
@@ -962,6 +975,7 @@ enum { STAGEDEPTH_LEQUAL, STAGEDEPTH_EQUAL, STAGEDEPTH_DISABLE };
 
 struct vkShaderStage_t
 {
+	bool detail = false;	// left out with r_detailtextures 0
 	vkStageMap_t mapType = STAGEMAP_IMAGE;
 	std::vector<std::string> images;	// one, or animMap's frames
 	float animFreq = 0.0f;
@@ -1185,6 +1199,30 @@ bool VK_SetTempGlobalFogColor( vec3_t color );
 
 // tr_image.cpp
 image_t *VK_FindImage( const char *name, bool allowMipmap = true, bool allowCompress = true );
+// Marks an image (and the one it shares its GPU objects with) as used on
+// this level.
+void VK_TouchImage( image_t *img );
+// Destroys an image, its descriptor sets included; the GPU must be done with it.
+void VK_DestroyImage( image_t *img );
+// While set, VK_FindImage adds every image it returns: what a model uses.
+extern std::vector<image_t *> *vk_imageCollector;
+// Takes the images this level didn't use out of vk.images; the caller
+// destroys them.
+std::vector<image_t *> VK_TakeUnusedImages( void );
+void VK_TouchWeatherImages( void );
+// r_textureMode and r_ext_texture_filter_anisotropic, if changed.
+void VK_UpdateTextureSamplers( void );
+void VK_WriteImageDescriptorSet( const image_t *img );
+void VK_WriteWorldDescriptorSet( VkDescriptorSet set, const image_t *diffuse, const image_t *lightmap, bool diffuseClamp );
+void VK_RewriteWorldDescriptorSets( void );
+void VK_RewriteModelDescriptorSets( void );
+// r_gamma: its value within vanilla's limits, and the finished frame drawn
+// through it (outside a render pass; leaves the image as a pass does).
+float VK_Gamma( void );
+void VK_DrawGamma( float gamma );
+// Frees the images and models the level just loaded doesn't use.
+void VK_FreeUnusedMedia( void );
+int RE_RegisterMedia_GetLevel( void );
 // The image sampled at its largest level whether it has mipmaps or not, as
 // rd-vanilla's weather does; made at the first call.
 VkDescriptorSet VK_GetPlainDescriptorSet( image_t *img, bool nearest );
@@ -1213,6 +1251,8 @@ void VK_InsertScenery( const VkViewport *viewport = nullptr, const VkRect2D *sci
 bool VK_SceneFitsScenery( void );
 bool VK_SceneModelsHideSky( void );
 bool VK_CaptureScreenRegion( int x, int y, int w, int h, image_t *dst, const VkViewport &viewport, const VkRect2D &scissor );
+// The same, with the render pass ended already.
+bool VK_CopyScreenAndResume( int x, int y, int w, int h, image_t *dst, const VkViewport &viewport, const VkRect2D &scissor );
 void VK_ShutdownImages( void );
 // hShader == 0 (RE_RegisterShader's failure return) or an out-of-range
 // index both fall back to vk.whiteImage rather than a null dereference -

@@ -30,6 +30,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 #include "tr_local.h"
 #include "s3tc_encode.h"
+#include <map>
 #include <thread>
 
 extern void VK_CreateBuffer( VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
@@ -114,6 +115,130 @@ static void VK_MipMapLevel( const byte *in, int width, int height, std::vector<b
 			}
 		}
 	}
+}
+
+// Images share blocks of memory: a level has about a thousand of them, and a
+// driver need not allow more than 4096 allocations. Only optimally tiled
+// images live here, so bufferImageGranularity doesn't matter.
+struct ImageMemoryBlock
+{
+	VkDeviceMemory memory = VK_NULL_HANDLE;	// null: the entry is unused
+	uint32_t memoryType = 0;
+	VkDeviceSize size = 0;
+	std::map<VkDeviceSize, VkDeviceSize> freeRanges;	// offset -> size
+};
+static std::vector<ImageMemoryBlock> s_imageMemoryBlocks;
+static const VkDeviceSize IMAGE_MEMORY_BLOCK_SIZE = 16 * 1024 * 1024;
+
+static void VK_BindImageMemory( image_t *img )
+{
+	VkMemoryRequirements req;
+	vkGetImageMemoryRequirements( vk.device, img->image, &req );
+	VkPhysicalDeviceMemoryProperties props;
+	vkGetPhysicalDeviceMemoryProperties( vk.physicalDevice, &props );
+	uint32_t memoryType = 0;
+	for ( uint32_t i = 0; i < props.memoryTypeCount; i++ )
+	{
+		if ( ( req.memoryTypeBits & ( 1u << i ) ) && ( props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ) )
+		{
+			memoryType = i;
+			break;
+		}
+	}
+
+	auto take = [&]( size_t index ) {
+		ImageMemoryBlock &block = s_imageMemoryBlocks[index];
+		for ( auto it = block.freeRanges.begin(); it != block.freeRanges.end(); ++it )
+		{
+			const VkDeviceSize start = it->first, end = it->first + it->second;
+			const VkDeviceSize offset = ( start + req.alignment - 1 ) & ~( req.alignment - 1 );
+			if ( offset + req.size > end )
+			{
+				continue;
+			}
+			block.freeRanges.erase( it );
+			if ( offset > start ) block.freeRanges[start] = offset - start;
+			if ( offset + req.size < end ) block.freeRanges[offset + req.size] = end - ( offset + req.size );
+			img->memoryBlock = (int)index;
+			img->memoryOffset = offset;
+			img->memorySize = req.size;
+			VK_Check( vkBindImageMemory( vk.device, img->image, block.memory, offset ), "vkBindImageMemory" );
+			return true;
+		}
+		return false;
+	};
+	size_t unused = s_imageMemoryBlocks.size();
+	for ( size_t i = 0; i < s_imageMemoryBlocks.size(); i++ )
+	{
+		if ( !s_imageMemoryBlocks[i].memory )
+		{
+			unused = i;
+		}
+		else if ( s_imageMemoryBlocks[i].memoryType == memoryType && take( i ) )
+		{
+			return;
+		}
+	}
+	if ( unused == s_imageMemoryBlocks.size() )
+	{
+		s_imageMemoryBlocks.emplace_back();
+	}
+	ImageMemoryBlock &block = s_imageMemoryBlocks[unused];
+	block.memoryType = memoryType;
+	block.size = std::max( req.size, IMAGE_MEMORY_BLOCK_SIZE );
+	VkMemoryAllocateInfo alloc = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	alloc.allocationSize = block.size;
+	alloc.memoryTypeIndex = memoryType;
+	VK_Check( vkAllocateMemory( vk.device, &alloc, nullptr, &block.memory ), "vkAllocateMemory (images)" );
+	block.freeRanges = { { 0, block.size } };
+	take( unused );
+}
+
+static void VK_FreeImageMemory( image_t *img )
+{
+	if ( img->memoryBlock < 0 )
+	{
+		return;
+	}
+	ImageMemoryBlock &block = s_imageMemoryBlocks[img->memoryBlock];
+	auto it = block.freeRanges.emplace( img->memoryOffset, img->memorySize ).first;
+	auto next = std::next( it );
+	if ( next != block.freeRanges.end() && it->first + it->second == next->first )
+	{
+		it->second += next->second;
+		block.freeRanges.erase( next );
+	}
+	if ( it != block.freeRanges.begin() )
+	{
+		auto prev = std::prev( it );
+		if ( prev->first + prev->second == it->first )
+		{
+			prev->second += it->second;
+			block.freeRanges.erase( it );
+		}
+	}
+	img->memoryBlock = -1;
+	if ( block.freeRanges.begin()->second == block.size )
+	{
+		vkFreeMemory( vk.device, block.memory, nullptr );
+		block = {};
+	}
+}
+
+void VK_WriteImageDescriptorSet( const image_t *img )
+{
+	VkDescriptorImageInfo imgDescInfo = {};
+	imgDescInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	imgDescInfo.imageView = img->view;
+	imgDescInfo.sampler = img->mipLevels > 1 ? vk.uiSamplerMip : vk.uiSampler;
+
+	VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	write.dstSet = img->descriptorSet;
+	write.dstBinding = 0;
+	write.descriptorCount = 1;
+	write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	write.pImageInfo = &imgDescInfo;
+	vkUpdateDescriptorSets( vk.device, 1, &write, 0, nullptr );
 }
 
 // mipmap: the full chain down to 1x1, like rd-vanilla's Upload32 for an
@@ -246,27 +371,7 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bo
 		ri.Error( ERR_FATAL, "rd-vulkan: vkCreateImage failed\n" );
 	}
 
-	VkMemoryRequirements memReq;
-	vkGetImageMemoryRequirements( vk.device, img->image, &memReq );
-
-	VkPhysicalDeviceMemoryProperties memProps;
-	vkGetPhysicalDeviceMemoryProperties( vk.physicalDevice, &memProps );
-	uint32_t memType = 0;
-	for ( uint32_t i = 0; i < memProps.memoryTypeCount; i++ )
-	{
-		if ( (memReq.memoryTypeBits & (1u << i)) &&
-			(memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) )
-		{
-			memType = i;
-			break;
-		}
-	}
-
-	VkMemoryAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-	allocInfo.allocationSize = memReq.size;
-	allocInfo.memoryTypeIndex = memType;
-	vkAllocateMemory( vk.device, &allocInfo, nullptr, &img->memory );
-	vkBindImageMemory( vk.device, img->image, img->memory, 0 );
+	VK_BindImageMemory( img );
 
 	VkCommandBuffer cmd = VK_BeginOneShotCommands();
 	VK_TransitionImageLayout( cmd, img->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL );
@@ -303,20 +408,9 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bo
 	dsAlloc.descriptorPool = vk.uiDescriptorPool;
 	dsAlloc.descriptorSetCount = 1;
 	dsAlloc.pSetLayouts = &vk.uiDescriptorSetLayout;
-	vkAllocateDescriptorSets( vk.device, &dsAlloc, &img->descriptorSet );
+	VK_Check( vkAllocateDescriptorSets( vk.device, &dsAlloc, &img->descriptorSet ), "vkAllocateDescriptorSets (image)" );
 
-	VkDescriptorImageInfo imgDescInfo = {};
-	imgDescInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	imgDescInfo.imageView = img->view;
-	imgDescInfo.sampler = levels.size() > 1 ? vk.uiSamplerMip : vk.uiSampler;
-
-	VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	write.dstSet = img->descriptorSet;
-	write.dstBinding = 0;
-	write.descriptorCount = 1;
-	write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	write.pImageInfo = &imgDescInfo;
-	vkUpdateDescriptorSets( vk.device, 1, &write, 0, nullptr );
+	VK_WriteImageDescriptorSet( img );
 
 	img->width = width;
 	img->height = height;
@@ -362,12 +456,45 @@ image_t *VK_CreateSolidImage( const char *name, byte r, byte g, byte b, byte a )
 // allowMipmap false: a 2D registration (RE_RegisterShaderNoMip) - no
 // mipmaps, like rd-vanilla's. A `nomipmaps` shader's images never get
 // them either. The first registration of a name decides, as in vanilla.
+std::vector<image_t *> *vk_imageCollector = nullptr;
+
+void VK_TouchImage( image_t *img )
+{
+	for ( ; img; img = img->source )
+	{
+		img->lastLevel = RE_RegisterMedia_GetLevel();
+	}
+}
+
+void VK_DestroyImage( image_t *img )
+{
+	if ( !img )
+	{
+		return;
+	}
+	for ( VkDescriptorSet set : img->plainDescriptorSets )
+	{
+		if ( set ) vkFreeDescriptorSets( vk.device, vk.uiDescriptorPool, 1, &set );
+	}
+	if ( !img->alias )
+	{
+		if ( img->descriptorSet ) vkFreeDescriptorSets( vk.device, vk.uiDescriptorPool, 1, &img->descriptorSet );
+		if ( img->view ) vkDestroyImageView( vk.device, img->view, nullptr );
+		if ( img->image ) vkDestroyImage( vk.device, img->image, nullptr );
+		VK_FreeImageMemory( img );
+	}
+	delete img;
+}
+
 image_t *VK_FindImage( const char *name, bool allowMipmap, bool allowCompress )
 {
 	auto it = vk.imagesByName.find( name );
 	if ( it != vk.imagesByName.end() )
 	{
-		return vk.images[it->second];
+		image_t *known = vk.images[it->second];
+		VK_TouchImage( known );
+		if ( vk_imageCollector ) vk_imageCollector->push_back( known );
+		return known;
 	}
 
 	byte *pic = nullptr;
@@ -406,6 +533,8 @@ image_t *VK_FindImage( const char *name, bool allowMipmap, bool allowCompress )
 	qhandle_t handle = (qhandle_t)vk.images.size();
 	vk.images.push_back( img );
 	vk.imagesByName[name] = handle;
+	VK_TouchImage( img );
+	if ( vk_imageCollector ) vk_imageCollector->push_back( img );
 
 	return img;
 }
@@ -592,7 +721,7 @@ static const char *VK_SingleStageShaderMap( const char *name )
 
 image_t *VK_GetImageByHandle( qhandle_t hShader )
 {
-	return ( hShader > 0 && (size_t)hShader < vk.images.size() ) ? vk.images[hShader] : vk.whiteImage;
+	return ( hShader > 0 && (size_t)hShader < vk.images.size() && vk.images[hShader] ) ? vk.images[hShader] : vk.whiteImage;
 }
 
 void VK_ShutdownImages( void )
@@ -616,18 +745,50 @@ void VK_ShutdownImages( void )
 	for ( image_t *img : vk.images )
 	{
 		if ( !img ) continue;
-		if ( img->alias )
-		{
-			delete img;
-			continue;
-		}
-		if ( img->view ) vkDestroyImageView( vk.device, img->view, nullptr );
-		if ( img->image ) vkDestroyImage( vk.device, img->image, nullptr );
-		if ( img->memory ) vkFreeMemory( vk.device, img->memory, nullptr );
-		delete img;
+		VK_DestroyImage( img );
 	}
 	vk.images.clear();
 	vk.imagesByName.clear();
+}
+
+// As rd-vanilla's RE_RegisterImages_LevelLoadEnd: everything not asked for
+// on this level goes, except the renderer's own images ("*white") and the
+// fonts, whose handles rd-common's font code keeps for good. A handle isn't
+// given out again: an old one draws the white image.
+std::vector<image_t *> VK_TakeUnusedImages( void )
+{
+	const int level = RE_RegisterMedia_GetLevel();
+	auto isKept = [level]( const image_t *img, size_t handle ) {
+		return !img->retired && ( handle <= VK_DISTORTION_SHADER_HANDLE || img->name[0] == '*' ||
+			!Q_stricmpn( img->name.c_str(), "fonts/", 6 ) || img->lastLevel == level );
+	};
+	for ( size_t i = 0; i < vk.images.size(); i++ )
+	{
+		image_t *img = vk.images[i];
+		if ( img && img->source && isKept( img, i ) )
+		{
+			VK_TouchImage( img );
+		}
+	}
+	std::vector<image_t *> unused;
+	for ( size_t i = 0; i < vk.images.size(); i++ )
+	{
+		image_t *img = vk.images[i];
+		if ( img && !isKept( img, i ) )
+		{
+			unused.push_back( img );
+			vk.images[i] = nullptr;
+		}
+	}
+	auto dropHandles = []( auto &map ) {
+		for ( auto it = map.begin(); it != map.end(); )
+		{
+			it = vk.images[it->second] ? std::next( it ) : map.erase( it );
+		}
+	};
+	dropHandles( vk.imagesByName );
+	dropHandles( s_stageMapShaderHandles );
+	return unused;
 }
 
 static qhandle_t VK_RegisterShaderImage( const char *name, bool allowMipmap )
@@ -639,8 +800,13 @@ static qhandle_t VK_RegisterShaderImage( const char *name, bool allowMipmap )
 	auto known = s_stageMapShaderHandles.find( name );
 	if ( known != s_stageMapShaderHandles.end() )
 	{
+		VK_TouchImage( vk.images[known->second] );
 		return known->second;
 	}
+	// A shader from a script has mipmaps whichever way it is registered,
+	// unless it says `nomipmaps` (rd-vanilla's R_FindShader passes
+	// mipRawImage on only for a plain picture): most of the HUD.
+	allowMipmap = allowMipmap || VK_GetShaderStages( name );
 	if ( const char *stageMap = VK_SingleStageShaderMap( name ) )
 	{
 		if ( image_t *stageImage = VK_FindImage( stageMap, allowMipmap ) )
@@ -649,6 +815,8 @@ static qhandle_t VK_RegisterShaderImage( const char *name, bool allowMipmap )
 			image_t *alias = new image_t( *stageImage );
 			alias->name = name;
 			alias->alias = true;
+			alias->source = stageImage;
+			alias->plainDescriptorSets[0] = alias->plainDescriptorSets[1] = VK_NULL_HANDLE;
 			alias->blendMode = VK_GetShaderBlendMode( name );
 			const qhandle_t h = (qhandle_t)vk.images.size();
 			vk.images.push_back( alias );
@@ -692,11 +860,15 @@ static qhandle_t VK_RegisterShaderImage( const char *name, bool allowMipmap )
 			auto existing = vk.imagesByName.find( name );
 			if ( existing != vk.imagesByName.end() )
 			{
+				VK_TouchImage( vk.images[existing->second] );
 				return existing->second;
 			}
 			image_t *alias = new image_t( *vk.transparentImage );
 			alias->name = name;
 			alias->alias = true;
+			alias->source = vk.transparentImage;
+			alias->plainDescriptorSets[0] = alias->plainDescriptorSets[1] = VK_NULL_HANDLE;
+			VK_TouchImage( alias );
 			const qhandle_t h = (qhandle_t)vk.images.size();
 			vk.images.push_back( alias );
 			vk.imagesByName[name] = h;

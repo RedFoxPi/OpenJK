@@ -210,6 +210,11 @@ struct VulkanGhoul2Model
 	// Each surface's children in .glm order (mdxmSurfHierarchy_t::
 	// childIndexes), for the draw walk from mSurfaceRoot.
 	std::vector<std::vector<int>> surfaceChildren;
+	// For VK_FreeUnusedMedia: its images, the level it was last drawn on, and
+	// whether it was freed (it loads again when it's drawn).
+	std::vector<image_t *> images;
+	int lastLevel = 0;
+	bool freed = false;
 };
 
 // Index 0 is reserved/invalid, so VK_LoadGhoul2Model's 0 means "failed".
@@ -502,6 +507,8 @@ static image_t *s_distortionImage = nullptr;
 static image_t *s_dissolveImage = nullptr;
 // The dynamic glow's copies: the scene, its glow pass, the blur.
 static image_t *s_glowSceneImage = nullptr, *s_glowImage = nullptr, *s_glowBlurImage = nullptr;
+// The finished frame, for r_gamma.
+static image_t *s_gammaImage = nullptr;
 
 // See VK_GetCustomShaderDraw.
 struct CustomShaderDraw
@@ -523,6 +530,14 @@ static VkDescriptorSet VK_GetModelStageDescriptorSet( image_t *image, bool clamp
 	VkDescriptorSet set = VK_BuildWorldDescriptorSet( vk.ghoul2DescriptorPool, image, vk.whiteImage, clamp );
 	s_modelStageDescriptorSets[key] = set;
 	return set;
+}
+
+void VK_RewriteModelDescriptorSets( void )
+{
+	for ( const auto &entry : s_modelStageDescriptorSets )
+	{
+		VK_WriteWorldDescriptorSet( entry.second, entry.first.first, vk.whiteImage, entry.first.second );
+	}
 }
 
 // rd-vanilla's per-stage hardware fog colour, same rules as
@@ -739,9 +754,20 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 {
 	std::string cacheKey = std::string( fileName ) + "#" + std::to_string( skinHandle );
 	auto cached = s_ghoul2ModelsByKey.find( cacheKey );
+	int slot = 0;	// of a model that was freed
 	if ( cached != s_ghoul2ModelsByKey.end() )
 	{
-		return cached->second;
+		if ( cached->second <= 0 )
+		{
+			return cached->second;
+		}
+		VulkanGhoul2Model &known = s_ghoul2Models[cached->second];
+		if ( !known.freed )
+		{
+			known.lastLevel = RE_RegisterMedia_GetLevel();
+			return cached->second;
+		}
+		slot = cached->second;
 	}
 	const VulkanSkin &skin = ( skinHandle > 0 && (size_t)skinHandle < s_skins.size() ) ? s_skins[skinHandle] : s_emptySkin;
 
@@ -813,6 +839,8 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 		GhoulSurfaceDraw draw = {};
 	};
 	std::vector<SurfaceMaterial> materials( hdr->numSurfaces );
+	std::vector<image_t *> images;
+	vk_imageCollector = &images;
 	auto resolveMaterial = [&]( int surfIndex ) -> SurfaceMaterial &
 	{
 		SurfaceMaterial &m = materials[surfIndex];
@@ -854,7 +882,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 			// See vkGlobals_t::ghoul2DescriptorPool's comment for why this
 			// can't use vk.worldDescriptorPool; vk.whiteImage as the
 			// lightmap, since Ghoul2 meshes have no baked lightmap.
-			m.draw.descriptorSet = img ? VK_BuildWorldDescriptorSet( vk.ghoul2DescriptorPool, img, vk.whiteImage ) : VK_NULL_HANDLE;
+			m.draw.descriptorSet = img ? VK_GetModelStageDescriptorSet( img, false ) : VK_NULL_HANDLE;
 			m.draw.surfIndex = surfIndex;
 			m.draw.entityLit = VK_ShaderUsesEntityLighting( shaderName->c_str() );
 			m.draw.alphaFunc = VK_GetShaderAlphaFunc( shaderName->c_str() );
@@ -957,6 +985,7 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	}
 
 	ri.FS_FreeFile( buffer );
+	vk_imageCollector = nullptr;
 
 	if ( model.lods.empty() || model.lods[0].surfaces.empty() )
 	{
@@ -973,12 +1002,19 @@ int VK_LoadGhoul2Model( const char *fileName, int skinHandle )
 	model.surfaceFlags = std::move( surfaceFlags );
 	model.surfaceChildren = std::move( surfaceChildren );
 
+	model.images = std::move( images );
+	model.lastLevel = RE_RegisterMedia_GetLevel();
+
 	if ( s_ghoul2Models.empty() )
 	{
 		s_ghoul2Models.emplace_back(); // burn index 0, see the cache comment above
 	}
-	s_ghoul2Models.push_back( std::move( model ) );
-	int index = (int)s_ghoul2Models.size() - 1;
+	const int index = slot ? slot : (int)s_ghoul2Models.size();
+	if ( !slot )
+	{
+		s_ghoul2Models.emplace_back();
+	}
+	s_ghoul2Models[index] = std::move( model );
 	s_ghoul2ModelsByKey[cacheKey] = index;
 
 	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: loaded Ghoul2 model %s (skin %d): %d LODs, %d LOD-0 surfaces, %d verts, %d indexes\n",
@@ -1038,6 +1074,11 @@ struct VulkanStaticModel
 	// The box of the vertices drawn, in any frame, for culling: the file's
 	// bounds need not hold them all.
 	vec3_t drawMins, drawMaxs;
+	// For VK_FreeUnusedMedia, as VulkanGhoul2Model's (here the level it was
+	// last registered on).
+	std::vector<image_t *> images;
+	int lastLevel = 0;
+	bool freed = false;
 };
 // Index 0 reserved/invalid, same convention as s_ghoul2Models.
 static std::vector<VulkanStaticModel> s_staticModels;
@@ -1046,9 +1087,24 @@ static std::unordered_map<std::string, int> s_staticModelsByName;
 int VK_LoadMD3Model( const char *fileName )
 {
 	auto cached = s_staticModelsByName.find( fileName );
+	int slot = 0;	// of a model that was freed
 	if ( cached != s_staticModelsByName.end() )
 	{
-		return cached->second;
+		if ( cached->second <= 0 )
+		{
+			return cached->second;
+		}
+		VulkanStaticModel &known = s_staticModels[cached->second];
+		if ( !known.freed )
+		{
+			known.lastLevel = RE_RegisterMedia_GetLevel();
+			for ( int lod : known.lods )
+			{
+				s_staticModels[lod].lastLevel = known.lastLevel;
+			}
+			return cached->second;
+		}
+		slot = cached->second;
 	}
 
 	void *buffer = nullptr;
@@ -1074,6 +1130,8 @@ int VK_LoadMD3Model( const char *fileName )
 	std::vector<uint32_t> cpuIndexes;
 	std::vector<std::vector<md3XyzNormal_t>> frameVerts( hdr->numFrames > 1 ? hdr->numFrames : 0 );
 	std::vector<GhoulSurfaceDraw> drawSurfaces;
+	std::vector<image_t *> images;
+	vk_imageCollector = &images;
 	// The shader of drawSurfaces.back(), for merging (see below).
 	char lastShader[MAX_QPATH] = "";
 
@@ -1168,7 +1226,7 @@ int VK_LoadMD3Model( const char *fileName )
 				// (see vkGlobals_t::ghoul2DescriptorPool's comment) - a static
 				// model is cached by filename and expected to survive a world
 				// reload exactly like a Ghoul2 model does.
-				VkDescriptorSet descriptorSet = img ? VK_BuildWorldDescriptorSet( vk.ghoul2DescriptorPool, img, vk.whiteImage ) : VK_NULL_HANDLE;
+				VkDescriptorSet descriptorSet = img ? VK_GetModelStageDescriptorSet( img, false ) : VK_NULL_HANDLE;
 				// -1: plain .md3 statics have no Ghoul2 surface hierarchy to
 				// index into - see GhoulSurfaceDraw::surfIndex's own comment.
 				drawSurfaces.push_back( { descriptorSet, firstIndex, (uint32_t)surf->numTriangles * 3, -1,
@@ -1220,6 +1278,7 @@ int VK_LoadMD3Model( const char *fileName )
 	const int numFrames = hdr->numFrames;
 
 	ri.FS_FreeFile( buffer );
+	vk_imageCollector = nullptr;
 
 	const bool drawable = !cpuVerts.empty() && !cpuIndexes.empty();
 	// A tag-only model still registers, as in rd-vanilla: a first-person
@@ -1272,8 +1331,14 @@ int VK_LoadMD3Model( const char *fileName )
 	{
 		s_staticModels.emplace_back(); // burn index 0, same convention as s_ghoul2Models
 	}
-	s_staticModels.push_back( std::move( model ) );
-	int index = (int)s_staticModels.size() - 1;
+	model.images = std::move( images );
+	model.lastLevel = RE_RegisterMedia_GetLevel();
+	const int index = slot ? slot : (int)s_staticModels.size();
+	if ( !slot )
+	{
+		s_staticModels.emplace_back();
+	}
+	s_staticModels[index] = std::move( model );
 	s_staticModelsByName[fileName] = index;
 
 	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: loaded static model %s: %d surfaces, %d verts, %d indexes\n",
@@ -1623,6 +1688,90 @@ static std::unordered_map<int, PolyShaderInfo> s_polyShaderInfo;
 
 static void VK_ShutdownGoreStream( void );	// with the gore drawing, below
 
+static void VK_DestroyModelBuffers( VulkanGhoul2Model &model )
+{
+	for ( Ghoul2DrawLod &drawLod : model.lods )
+	{
+		for ( GhoulSkinChunk &chunk : drawLod.skinChunks )
+		{
+			vkDestroyBuffer( vk.device, chunk.buffer, nullptr );
+			vkFreeMemory( vk.device, chunk.memory, nullptr );
+		}
+		if ( drawLod.indexBuffer ) vkDestroyBuffer( vk.device, drawLod.indexBuffer, nullptr );
+		if ( drawLod.indexBufferMemory ) vkFreeMemory( vk.device, drawLod.indexBufferMemory, nullptr );
+	}
+}
+
+static void VK_DestroyModelBuffers( VulkanStaticModel &model )
+{
+	if ( model.vertexBuffer ) vkDestroyBuffer( vk.device, model.vertexBuffer, nullptr );
+	if ( model.vertexBufferMemory ) vkFreeMemory( vk.device, model.vertexBufferMemory, nullptr );
+	if ( model.indexBuffer ) vkDestroyBuffer( vk.device, model.indexBuffer, nullptr );
+	if ( model.indexBufferMemory ) vkFreeMemory( vk.device, model.indexBufferMemory, nullptr );
+}
+
+// rd-vanilla frees what the new level doesn't use once it is loaded
+// (RE_RegisterMedia_LevelLoadEnd). Without it every level's textures and
+// models stayed until the game was left, and after 24 levels the
+// descriptor pool was used up. Ghoul2 models load here when they are first
+// drawn, so those drawn on the level before are kept as well: the new one
+// has drawn nothing yet. Runs between two frames.
+void VK_FreeUnusedMedia( void )
+{
+	vkDeviceWaitIdle( vk.device );
+	const int level = RE_RegisterMedia_GetLevel();
+	size_t modelsFreed = 0;
+	auto freeModels = [&]( auto &models, int oldest ) {
+		for ( size_t i = 1; i < models.size(); i++ )	// 0: "failed"
+		{
+			auto &model = models[i];
+			if ( model.freed )
+			{
+				continue;
+			}
+			if ( model.lastLevel >= oldest )
+			{
+				for ( image_t *img : model.images )
+				{
+					VK_TouchImage( img );
+				}
+				continue;
+			}
+			VK_DestroyModelBuffers( model );
+			model = {};
+			model.freed = true;
+			modelsFreed++;
+		}
+	};
+	freeModels( s_ghoul2Models, level - 1 );
+	freeModels( s_staticModels, level );
+	VK_TouchWeatherImages();
+	// Built again when next drawn.
+	s_polyStageImages.clear();
+	s_polyShaderInfo.clear();
+	s_customShaderDraws.clear();
+
+	const std::vector<image_t *> unused = VK_TakeUnusedImages();
+	for ( image_t *img : unused )
+	{
+		for ( bool clamp : { false, true } )
+		{
+			auto it = s_modelStageDescriptorSets.find( { img, clamp } );
+			if ( it != s_modelStageDescriptorSets.end() )
+			{
+				vkFreeDescriptorSets( vk.device, vk.ghoul2DescriptorPool, 1, &it->second );
+				s_modelStageDescriptorSets.erase( it );
+			}
+		}
+	}
+	for ( image_t *img : unused )
+	{
+		VK_DestroyImage( img );
+	}
+	ri.Printf( PRINT_DEVELOPER, "rd-vulkan: level %d: freed %d image(s), %d model(s) it doesn't use\n",
+		level, (int)unused.size(), (int)modelsFreed );
+}
+
 void VK_ShutdownGhoul2Models( bool restarting )
 {
 	s_polyStageImages.clear();
@@ -1639,7 +1788,7 @@ void VK_ShutdownGhoul2Models( bool restarting )
 		s_replayStaticModels.resize( s_staticModels.empty() ? 0 : s_staticModels.size() - 1 );
 		for ( const auto &entry : s_staticModelsByName )
 		{
-			if ( entry.second > 0 && (size_t)entry.second < s_staticModels.size() )
+			if ( entry.second > 0 && (size_t)entry.second < s_staticModels.size() && !s_staticModels[entry.second].freed )
 			{
 				s_replayStaticModels[entry.second - 1] = entry.first;
 			}
@@ -1652,20 +1801,11 @@ void VK_ShutdownGhoul2Models( bool restarting )
 	s_screenImage = nullptr;	// in vk.images, freed with them
 	s_distortionImage = nullptr;
 	s_dissolveImage = nullptr;	// a running dissolve stops drawing
-	s_glowSceneImage = s_glowImage = s_glowBlurImage = nullptr;
+	s_glowSceneImage = s_glowImage = s_glowBlurImage = s_gammaImage = nullptr;
 	s_customShaderDraws.clear();
 	for ( VulkanGhoul2Model &model : s_ghoul2Models )
 	{
-		for ( Ghoul2DrawLod &drawLod : model.lods )
-		{
-			for ( GhoulSkinChunk &chunk : drawLod.skinChunks )
-			{
-				vkDestroyBuffer( vk.device, chunk.buffer, nullptr );
-				vkFreeMemory( vk.device, chunk.memory, nullptr );
-			}
-			if ( drawLod.indexBuffer ) vkDestroyBuffer( vk.device, drawLod.indexBuffer, nullptr );
-			if ( drawLod.indexBufferMemory ) vkFreeMemory( vk.device, drawLod.indexBufferMemory, nullptr );
-		}
+		VK_DestroyModelBuffers( model );
 	}
 	s_ghoul2Models.clear();
 	s_ghoul2ModelsByKey.clear();
@@ -1675,10 +1815,7 @@ void VK_ShutdownGhoul2Models( bool restarting )
 	// Ghoul2 models rather than getting their own.
 	for ( VulkanStaticModel &model : s_staticModels )
 	{
-		if ( model.vertexBuffer ) vkDestroyBuffer( vk.device, model.vertexBuffer, nullptr );
-		if ( model.vertexBufferMemory ) vkFreeMemory( vk.device, model.vertexBufferMemory, nullptr );
-		if ( model.indexBuffer ) vkDestroyBuffer( vk.device, model.indexBuffer, nullptr );
-		if ( model.indexBufferMemory ) vkFreeMemory( vk.device, model.indexBufferMemory, nullptr );
+		VK_DestroyModelBuffers( model );
 	}
 	s_staticModels.clear();
 	s_staticModelsByName.clear();
@@ -4801,6 +4938,7 @@ void VK_DrawDistortionFill( const refdef_t *fd, const VkViewport &viewport, cons
 	{
 		// Kept in vk.images (freed with them); a new size gets a new image.
 		std::vector<byte> black( (size_t)radX * radY * 4, 0 );
+		if ( s_distortionImage ) s_distortionImage->retired = true;
 		s_distortionImage = new image_t();
 		s_distortionImage->name = "*distortion";
 		VK_UploadImage( s_distortionImage, black.data(), radX, radY, false, true );
@@ -4903,6 +5041,7 @@ static image_t *VK_GlowImage( image_t *&img, int w, int h, const char *name )
 	{
 		// In vk.images (freed with them); a new size gets a new image.
 		std::vector<byte> black( (size_t)w * h * 4, 0 );
+		if ( img ) img->retired = true;
 		img = new image_t();
 		img->name = name;
 		VK_UploadImage( img, black.data(), w, h, false, true );
@@ -5004,6 +5143,40 @@ bool VK_DynamicGlowBegin( const VkRect2D &view, const VkViewport &viewport )
 	return true;
 }
 
+// rd-vanilla sets the display's gamma ramp, for the whole desktop, which
+// Wayland doesn't allow; here the frame itself goes through the same table.
+float VK_Gamma( void )
+{
+	static cvar_t *r_gamma = ri.Cvar_Get( "r_gamma", "1", CVAR_ARCHIVE_ND );
+	if ( r_gamma->value < 0.5f )
+	{
+		ri.Cvar_Set( "r_gamma", "0.5" );
+	}
+	else if ( r_gamma->value > 3.0f )
+	{
+		ri.Cvar_Set( "r_gamma", "3.0" );
+	}
+	return r_gamma->value;
+}
+
+void VK_DrawGamma( float gamma )
+{
+	const VkRect2D full = { { 0, 0 }, vk.swapchainExtent };
+	const VkViewport viewport = { 0, 0, (float)full.extent.width, (float)full.extent.height, 0.0f, 1.0f };
+	VK_GlowImage( s_gammaImage, (int)full.extent.width, (int)full.extent.height, "*gamma" );
+	if ( !VK_CopyScreenAndResume( 0, 0, (int)full.extent.width, (int)full.extent.height, s_gammaImage, viewport, full ) )
+	{
+		return;
+	}
+	const VkCommandBuffer cmd = vk.activeCommandBuffer;
+	const float push[12] = { 1.0f / gamma };
+	vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetGlowPipeline( 4 ) );
+	vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetGlowBlurLayout(), 0, 1, &s_gammaImage->descriptorSet, 0, nullptr );
+	vkCmdPushConstants( cmd, VK_GetGlowBlurLayout(), VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof( push ), push );
+	VK_GlowQuad( cmd );
+	vkCmdEndRenderPass( cmd );
+}
+
 void VK_DynamicGlowEnd( const VkRect2D &view, const VkViewport &viewport )
 {
 	VK_GlowImage( s_glowImage, (int)view.extent.width, (int)view.extent.height, "*glow" );
@@ -5098,6 +5271,7 @@ qboolean RE_InitDissolve( qboolean bForceCircularExtroWipe )
 		// The old screen, kept in vk.images (freed with them); alpha 1 as
 		// vanilla stomps it to 255.
 		std::vector<byte> black( (size_t)w * h * 4, 0 );
+		if ( s_dissolveImage ) s_dissolveImage->retired = true;
 		s_dissolveImage = new image_t();
 		s_dissolveImage->name = "*DissolveImage";
 		VK_UploadImage( s_dissolveImage, black.data(), w, h, false, true );

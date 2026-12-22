@@ -665,15 +665,6 @@ static float s_lightGridSize[3] = { 64.0f, 64.0f, 128.0f };
 static float s_lightGridOrigin[3];
 static int s_lightGridBounds[3];
 
-static void VK_DestroyWorldImage( image_t *img )
-{
-	if ( !img ) return;
-	if ( img->view ) vkDestroyImageView( vk.device, img->view, nullptr );
-	if ( img->image ) vkDestroyImage( vk.device, img->image, nullptr );
-	if ( img->memory ) vkFreeMemory( vk.device, img->memory, nullptr );
-	delete img;
-}
-
 void VK_ShutdownWorld( void )
 {
 	// Frames overlap (no per-frame queue idle): the last submitted frame may
@@ -686,11 +677,11 @@ void VK_ShutdownWorld( void )
 	if ( s_worldVertexBufferMemory ) { vkFreeMemory( vk.device, s_worldVertexBufferMemory, nullptr ); s_worldVertexBufferMemory = VK_NULL_HANDLE; }
 	if ( s_worldIndexBuffer ) { vkDestroyBuffer( vk.device, s_worldIndexBuffer, nullptr ); s_worldIndexBuffer = VK_NULL_HANDLE; }
 	if ( s_worldIndexBufferMemory ) { vkFreeMemory( vk.device, s_worldIndexBufferMemory, nullptr ); s_worldIndexBufferMemory = VK_NULL_HANDLE; }
-	for ( image_t *img : s_lightmapImages ) VK_DestroyWorldImage( img );
+	for ( image_t *img : s_lightmapImages ) VK_DestroyImage( img );
 	s_lightmapImages.clear();
-	VK_DestroyWorldImage( s_whiteLightmap );
+	VK_DestroyImage( s_whiteLightmap );
 	s_whiteLightmap = nullptr;
-	VK_DestroyWorldImage( s_skyFallbackImage );
+	VK_DestroyImage( s_skyFallbackImage );
 	s_skyFallbackImage = nullptr;
 	if ( s_skyVertexBuffer ) { vkDestroyBuffer( vk.device, s_skyVertexBuffer, nullptr ); s_skyVertexBuffer = VK_NULL_HANDLE; }
 	if ( s_skyVertexBufferMemory ) { vkFreeMemory( vk.device, s_skyVertexBufferMemory, nullptr ); s_skyVertexBufferMemory = VK_NULL_HANDLE; }
@@ -868,6 +859,8 @@ static void VK_LoadLightmaps( const byte *lumpData, int lumpLen )
 	VK_UploadImage( s_whiteLightmap, white, 1, 1 );
 }
 
+static VkDescriptorSet VK_GetStageDescriptorSet( image_t *diffuse, image_t *lightmap, bool clamp );
+
 // One combined (diffuse, lightmap) descriptor set per surface batch - see
 // WorldSurfaceBatch's comment for why this can't be cached per-texture the
 // way the UI path's single-binding descriptor sets are (image_t::
@@ -888,6 +881,12 @@ VkDescriptorSet VK_BuildWorldDescriptorSet( VkDescriptorPool pool, image_t *diff
 	VkDescriptorSet set = VK_NULL_HANDLE;
 	VK_Check( vkAllocateDescriptorSets( vk.device, &alloc, &set ), "vkAllocateDescriptorSets (world)" );
 
+	VK_WriteWorldDescriptorSet( set, diffuse, lightmap, diffuseClamp );
+	return set;
+}
+
+void VK_WriteWorldDescriptorSet( VkDescriptorSet set, const image_t *diffuse, const image_t *lightmap, bool diffuseClamp )
+{
 	VkDescriptorImageInfo imageInfos[2] = {};
 	imageInfos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	imageInfos[0].imageView = diffuse->view;
@@ -924,7 +923,6 @@ VkDescriptorSet VK_BuildWorldDescriptorSet( VkDescriptorPool pool, image_t *diff
 	writes[1].pImageInfo = &imageInfos[1];
 
 	vkUpdateDescriptorSets( vk.device, 2, writes, 0, nullptr );
-	return set;
 }
 
 // Standard Quake3 skybox: 6 face images named <baseName>_rt/_lf/_bk/_ft/_up/
@@ -1089,7 +1087,7 @@ static void VK_LoadSky( const char *baseName )
 			}
 		}
 
-		VkDescriptorSet descriptorSet = VK_BuildWorldDescriptorSet( vk.worldDescriptorPool, faces[axis], s_whiteLightmap );
+		VkDescriptorSet descriptorSet = VK_GetStageDescriptorSet( faces[axis], s_whiteLightmap, false );
 		// vertexLit/fogIndex/scroll/blendMode are meaningless here - the sky
 		// draw loop uses its own dedicated push constants (camPos.w=1.0,
 		// fogColor.a=0, no scroll) and always vk.skyPipeline, never
@@ -2263,6 +2261,15 @@ static VkDescriptorSet VK_GetStageDescriptorSet( image_t *diffuse, image_t *ligh
 	VkDescriptorSet set = VK_BuildWorldDescriptorSet( vk.worldDescriptorPool, diffuse, lightmap, clamp );
 	s_stageDescriptorSets[key] = set;
 	return set;
+}
+
+// The light styles' sets hold lightmaps only, which have no mipmaps.
+void VK_RewriteWorldDescriptorSets( void )
+{
+	for ( const auto &entry : s_stageDescriptorSets )
+	{
+		VK_WriteWorldDescriptorSet( entry.second, std::get<0>( entry.first ), std::get<1>( entry.first ), std::get<2>( entry.first ) );
+	}
 }
 
 // ---- Surface sprites (rd-vanilla's tr_surfacesprites.cpp) ----------------
