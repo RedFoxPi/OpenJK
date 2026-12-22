@@ -7390,7 +7390,11 @@ The visible case was force push and pull: `effects/refraction` asks for
 `GL_SRC_ALPHA GL_SRC_COLOR`, so the bubble multiplied itself with the
 background into a dark, nearly solid ring, most obvious in first person.
 Fading debris, the copies trailing force speed and uncloaking characters
-use the flags too; those haven't been compared with vanilla yet.
+use the flags too. All three used to be drawn solid and now look as in
+vanilla: a cloaking shadowtrooper (mean difference over 26 screenshots 1.83
+to 0.49), a shot field post's debris on hoth2 (2.85 to 2.54, 36 screenshots,
+mostly the explosion's timing) and force speed on t2_rancor (by eye only:
+the moving camera never lined up exactly).
 
 **Verified** on t2_rancor, 34 consecutive screenshots per effect, mean
 difference to vanilla before and after: push 3.14 to 0.55 and pull 4.21 to
