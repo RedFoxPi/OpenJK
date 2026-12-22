@@ -782,6 +782,8 @@ static void VK_CreateCommandPoolsAndSync( void )
 		allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 		allocInfo.commandBufferCount = 1;
 		VK_Check( vkAllocateCommandBuffers( vk.device, &allocInfo, &vk.frames[i].commandBuffer ), "vkAllocateCommandBuffers" );
+		VK_Check( vkAllocateCommandBuffers( vk.device, &allocInfo, &vk.frames[i].sceneryCommandBuffer ), "vkAllocateCommandBuffers" );
+		VK_Check( vkAllocateCommandBuffers( vk.device, &allocInfo, &vk.frames[i].restCommandBuffer ), "vkAllocateCommandBuffers" );
 
 		VK_Check( vkCreateSemaphore( vk.device, &semInfo, nullptr, &vk.frames[i].imageAvailable ), "vkCreateSemaphore" );
 		VK_Check( vkCreateFence( vk.device, &fenceInfo, nullptr, &vk.frames[i].inFlight ), "vkCreateFence" );

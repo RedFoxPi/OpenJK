@@ -1026,6 +1026,9 @@ struct VulkanStaticModel
 	// (this file) for the real caller this exists for.
 	float mins[3] = { 0.0f, 0.0f, 0.0f };
 	float maxs[3] = { 0.0f, 0.0f, 0.0f };
+	// The box of the vertices drawn, for culling: the file's bounds need not
+	// hold them all.
+	vec3_t drawMins, drawMaxs;
 };
 // Index 0 reserved/invalid, same convention as s_ghoul2Models.
 static std::vector<VulkanStaticModel> s_staticModels;
@@ -1222,6 +1225,11 @@ int VK_LoadMD3Model( const char *fileName )
 	VectorCopy( mdlMaxs, model.maxs );
 	model.frameBounds = std::move( frameBounds );
 	model.frameSpheres = std::move( frameSpheres );
+	ClearBounds( model.drawMins, model.drawMaxs );
+	for ( const WorldVertex &v : cpuVerts )
+	{
+		AddPointToBounds( v.pos, model.drawMins, model.drawMaxs );
+	}
 	model.tags = std::move( tags );
 	model.numTags = numTags;
 	model.numFrames = numFrames;
@@ -3612,14 +3620,19 @@ static inline void VK_CountModelDraw( void ) { if ( s_countStaticModel ) vk.stat
 // the entity's.
 static bool s_modelPushStale = false;
 
+static VkPipeline VK_ModelSurfacePipeline( const ModelLight &light, const GhoulSurfaceDraw &surface )
+{
+	return light.alphaFade ? VK_ModelFadePipeline( !surface.twoSided, false )
+		: light.disintegrate == 1 ? VK_ModelDisintegratePipeline( !surface.twoSided, false )
+		: VK_WorldPipelineFor( surface.twoSided ? vk.worldPipeline : vk.worldPipelineCulled, surface.alphaFunc );
+}
+
 static void VK_SetModelSurfaceState( VkCommandBuffer cmd, vkWorldPushConstants_t &push, const ModelLight &light,
 	const GhoulSurfaceDraw &surface )
 {
 	const bool burning = light.disintegrate == 1 && !light.alphaFade;
 	const int surfaceAlphaFunc = light.alphaFade ? 0 : burning ? DISINTEGRATE_ALPHA_FUNC : surface.alphaFunc;
-	VkPipeline pipeline = light.alphaFade ? VK_ModelFadePipeline( !surface.twoSided, false )
-		: burning ? VK_ModelDisintegratePipeline( !surface.twoSided, false )
-		: VK_WorldPipelineFor( surface.twoSided ? vk.worldPipeline : vk.worldPipelineCulled, surfaceAlphaFunc );
+	const VkPipeline pipeline = VK_ModelSurfacePipeline( light, surface );
 	if ( pipeline != vk.lastBoundPipeline )
 	{
 		vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline );
@@ -3943,13 +3956,13 @@ void VK_SetSceneViewport( const VkViewport &viewport )
 
 static void VK_ApplyEntityDepthRange( VkCommandBuffer cmd, int renderfx )
 {
-	const float maxDepth = ( renderfx & RF_NODEPTH ) ? 0.0f : ( renderfx & RF_DEPTHHACK ) ? 0.3f : 1.0f;
+	const float range = ( renderfx & RF_NODEPTH ) ? 0.0f : ( renderfx & RF_DEPTHHACK ) ? 0.3f : 1.0f;
+	const float maxDepth = s_sceneViewport.minDepth + range * ( s_sceneViewport.maxDepth - s_sceneViewport.minDepth );
 	if ( maxDepth == s_sceneViewportMaxDepth )
 	{
 		return;
 	}
 	VkViewport viewport = s_sceneViewport;
-	viewport.minDepth = 0.0f;
 	viewport.maxDepth = maxDepth;
 	vkCmdSetViewport( cmd, 0, 1, &viewport );
 	s_sceneViewportMaxDepth = maxDepth;
@@ -4092,6 +4105,94 @@ enum modelPart_t
 	MODEL_LATE,		// the rest
 };
 
+// The static models' solid surfaces of a scene, drawn after its entities are
+// gone through, by pipeline and image: a pipeline change makes the driver
+// send all of its state again, and drawn model by model, a forest alternates
+// between bark (opaque) and leaves (alpha-tested). The depth test decides
+// what is seen, not the order; vanilla sorts by shader, too.
+struct SolidModelEntity
+{
+	vkWorldPushConstants_t push;
+	ModelLight light;
+	float shaderSeconds;
+	VkBuffer vertexBuffer, indexBuffer;
+};
+struct SolidModelDraw
+{
+	VkPipeline pipeline;
+	VkDescriptorSet descriptorSet;
+	// In the order they first came up, for an order that doesn't depend on
+	// the values of the handles.
+	uint32_t pipelineRank, setRank;
+	uint32_t entity;	// into s_solidModelEntities
+	uint32_t firstIndex, indexCount;
+	const std::vector<ModelStagePass> *passes;	// or, if null,
+	const GhoulSurfaceDraw *surface;
+};
+static std::vector<SolidModelEntity> s_solidModelEntities;
+static std::vector<SolidModelDraw> s_solidModelDraws;
+
+static void VK_AddSolidModelDraw( VkPipeline pipeline, VkDescriptorSet descriptorSet, uint32_t entity,
+	uint32_t firstIndex, uint32_t indexCount, const std::vector<ModelStagePass> *passes, const GhoulSurfaceDraw *surface )
+{
+	static std::unordered_map<uint64_t, uint32_t> pipelineRanks, setRanks;
+	if ( s_solidModelDraws.empty() )
+	{
+		pipelineRanks.clear();
+		setRanks.clear();
+	}
+	const uint32_t pipelineRank = pipelineRanks.emplace( (uint64_t)pipeline, (uint32_t)pipelineRanks.size() ).first->second;
+	const uint32_t setRank = setRanks.emplace( (uint64_t)descriptorSet, (uint32_t)setRanks.size() ).first->second;
+	s_solidModelDraws.push_back( { pipeline, descriptorSet, pipelineRank, setRank, entity, firstIndex, indexCount, passes, surface } );
+}
+
+static void VK_DrawSolidModels( VkCommandBuffer cmd )
+{
+	std::stable_sort( s_solidModelDraws.begin(), s_solidModelDraws.end(), []( const SolidModelDraw &a, const SolidModelDraw &b )
+	{
+		return a.pipelineRank != b.pipelineRank ? a.pipelineRank < b.pipelineRank : a.setRank < b.setRank;
+	} );
+	uint32_t entity = UINT32_MAX;
+	VkBuffer vertexBuffer = VK_NULL_HANDLE;
+	VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+	s_countStaticModel = true;
+	for ( const SolidModelDraw &draw : s_solidModelDraws )
+	{
+		SolidModelEntity &ent = s_solidModelEntities[draw.entity];
+		if ( draw.entity != entity )
+		{
+			entity = draw.entity;
+			s_modelPushStale = true;	// another entity's are pushed
+		}
+		if ( ent.vertexBuffer != vertexBuffer )
+		{
+			vertexBuffer = ent.vertexBuffer;
+			const VkDeviceSize offset = 0;
+			vkCmdBindVertexBuffers( cmd, 0, 1, &ent.vertexBuffer, &offset );
+			vkCmdBindIndexBuffer( cmd, ent.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
+			VK_CountModelState( 2 );
+		}
+		if ( draw.passes )
+		{
+			VK_DrawModelStagePasses( cmd, ent.push, ent.light, *draw.passes, draw.indexCount, draw.firstIndex, ent.shaderSeconds );
+			descriptorSet = VK_NULL_HANDLE;
+			continue;
+		}
+		VK_SetModelSurfaceState( cmd, ent.push, ent.light, *draw.surface );
+		if ( draw.descriptorSet != descriptorSet )
+		{
+			descriptorSet = draw.descriptorSet;
+			vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout, 0, 1, &draw.descriptorSet, 0, nullptr );
+			VK_CountModelState();
+		}
+		vkCmdDrawIndexed( cmd, draw.indexCount, 1, draw.firstIndex, 0, 0 );
+		VK_CountModelDraw();
+	}
+	s_countStaticModel = false;
+	s_solidModelDraws.clear();
+	s_solidModelEntities.clear();
+}
+
 // A static (.md3) model entity - see VulkanStaticModel's comment (this
 // file) for what this is and the confirmed real-world case it fixes
 // (vjun1's cockpit interior). Reuses the exact same entity-matrix/push-
@@ -4123,6 +4224,18 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	{
 		return VK_EntityFades( ent ) || ( staticCustom ? staticCustom->late : surface.late );
 	};
+	float staticModel_[16] = {};
+	staticModel_[0] = ent.axis[0][0]; staticModel_[4] = ent.axis[1][0]; staticModel_[8] = ent.axis[2][0]; staticModel_[12] = ent.origin[0];
+	staticModel_[1] = ent.axis[0][1]; staticModel_[5] = ent.axis[1][1]; staticModel_[9] = ent.axis[2][1]; staticModel_[13] = ent.origin[1];
+	staticModel_[2] = ent.axis[0][2]; staticModel_[6] = ent.axis[1][2]; staticModel_[10] = ent.axis[2][2]; staticModel_[14] = ent.origin[2];
+	staticModel_[15] = 1.0f;
+	float staticEntityMvp[16];
+	VK_MultiplyMatrix( staticModel_, mvp, staticEntityMvp );
+	if ( VK_BoxOutsideView( staticEntityMvp, model.drawMins, model.drawMaxs ) )
+	{
+		return false;
+	}
+
 	if ( part == MODEL_SOLID )
 	{
 		const size_t late = std::count_if( model.surfaces.begin(), model.surfaces.end(), isLate );
@@ -4139,13 +4252,6 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 		}
 	}
 
-	float staticModel_[16] = {};
-	staticModel_[0] = ent.axis[0][0]; staticModel_[4] = ent.axis[1][0]; staticModel_[8] = ent.axis[2][0]; staticModel_[12] = ent.origin[0];
-	staticModel_[1] = ent.axis[0][1]; staticModel_[5] = ent.axis[1][1]; staticModel_[9] = ent.axis[2][1]; staticModel_[13] = ent.origin[1];
-	staticModel_[2] = ent.axis[0][2]; staticModel_[6] = ent.axis[1][2]; staticModel_[10] = ent.axis[2][2]; staticModel_[14] = ent.origin[2];
-	staticModel_[15] = 1.0f;
-	float staticEntityMvp[16];
-	VK_MultiplyMatrix( staticModel_, mvp, staticEntityMvp );
 
 	// Same push-constant shape/reasoning as the Ghoul2 branch below
 	// (no baked lightmap, so camPos.w=1.0 not world geometry's 2.0;
@@ -4172,6 +4278,36 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	// static (.md3) models, same scope as tcMod scroll.
 	staticPush.uvScale[0] = 1.0f;
 	staticPush.uvScale[1] = 1.0f;
+	if ( part == MODEL_SOLID && !( ent.renderfx & ( RF_DEPTHHACK | RF_NODEPTH ) ) )
+	{
+		// Drawn by VK_DrawSolidModels.
+		const uint32_t entity = (uint32_t)s_solidModelEntities.size();
+		s_solidModelEntities.push_back( { staticPush, staticLight, shaderSeconds, model.vertexBuffer, model.indexBuffer } );
+		vk.statsModelEntities++;
+		if ( staticCustom )
+		{
+			if ( !staticCustom->passes.empty() )
+			{
+				const GhoulSurfaceDraw &last = model.surfaces.back();
+				const uint32_t first = model.surfaces.front().firstIndex;
+				VK_AddSolidModelDraw( staticCustom->passes[0].pipeline, staticCustom->passes[0].descriptorSet, entity,
+					first, last.firstIndex + last.indexCount - first, &staticCustom->passes, nullptr );
+			}
+			return true;
+		}
+		for ( const GhoulSurfaceDraw &surface : model.surfaces )
+		{
+			if ( isLate( surface ) )
+			{
+				continue;
+			}
+			const bool passes = !surface.stagePasses.empty();
+			VK_AddSolidModelDraw( passes ? surface.stagePasses[0].pipeline : VK_ModelSurfacePipeline( staticLight, surface ),
+				passes ? surface.stagePasses[0].descriptorSet : surface.descriptorSet, entity,
+				surface.firstIndex, surface.indexCount, passes ? &surface.stagePasses : nullptr, &surface );
+		}
+		return true;
+	}
 	vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		0, sizeof( staticPush ), &staticPush );
 	s_modelPushStale = false;
@@ -4687,6 +4823,41 @@ static void VK_GlowClear( VkCommandBuffer cmd, const VkRect2D &rect )
 	vkCmdClearAttachments( cmd, 1, &clear, 1, &clearRect );
 }
 
+// The scene's models are plain MD3s whose solid surfaces start with an opaque
+// stage: what is behind them doesn't matter, so the sky can come after them.
+bool VK_SceneModelsHideSky( void )
+{
+	for ( const refEntity_t &ent : s_sceneEntities )
+	{
+		if ( ent.reType != RT_MODEL || ent.hModel > VK_BRUSH_MODEL_HANDLE_BASE )
+		{
+			continue;
+		}
+		const int index = ent.hModel - VK_STATIC_MODEL_HANDLE_BASE;
+		if ( index <= 0 || (size_t)index >= s_staticModels.size() || ent.customShader || VK_EntityFades( ent ) )
+		{
+			return false;
+		}
+		for ( const GhoulSurfaceDraw &surface : s_staticModels[index].surfaces )
+		{
+			if ( !surface.late && !surface.stagePasses.empty() && surface.stagePasses[0].stage && surface.stagePasses[0].stage->blend )
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+// Nothing in the lists is drawn regardless of depth (RF_NODEPTH), reads the
+// screen (RF_DISTORTION) or leaves its marks in the stencil buffer.
+bool VK_SceneFitsScenery( void )
+{
+	const int out = RF_NODEPTH | RF_DISTORTION | ( VK_StencilShadowsOn() ? RF_SHADOW_PLANE : 0 );
+	return std::none_of( s_sceneEntities.begin(), s_sceneEntities.end(),
+		[out]( const refEntity_t &ent ) { return ( ent.renderfx & out ) != 0; } );
+}
+
 bool VK_DynamicGlowBegin( const VkRect2D &view, const VkViewport &viewport )
 {
 	if ( !vk.frameActive || !view.extent.width || !view.extent.height )
@@ -4854,6 +5025,8 @@ qboolean RE_ProcessDissolve( void )
 	{
 		return qfalse;
 	}
+	VK_InsertScenery();
+	vk.depthClean = false;
 
 	// Quads in vanilla's order (TL, TR, BR, BL; texture 0,0 1,0 1,1 0,1),
 	// virtual-screen coordinates. The images' pixel sizes are vanilla's:
@@ -5073,6 +5246,8 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 {
 	s_lateModelDraws.clear();
 	s_burnGhoulDraws.clear();
+	s_solidModelDraws.clear();	// a Com_Error can have left some
+	s_solidModelEntities.clear();
 	// rd-vanilla animates at G2API_GetTime too (RB_SurfaceGhoul's
 	// currentTime), not at the refdef's own time.
 	const int currentTime = G2API_GetTime( fd->time );
@@ -5445,6 +5620,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 	}
 
 	VK_ApplyEntityDepthRange( cmd, 0 );
+	VK_DrawSolidModels( cmd );
 	if ( vk.glowPass )
 	{
 		VK_DrawRecordedGhoulDraws( cmd, s_glowGhoulDraws );

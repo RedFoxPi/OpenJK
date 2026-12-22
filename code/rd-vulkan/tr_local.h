@@ -171,6 +171,9 @@ struct vkFrame_t
 {
 	VkCommandPool commandPool = VK_NULL_HANDLE;
 	VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+	// The sky portal scene, and what is drawn after it (VK_BeginScenery).
+	VkCommandBuffer sceneryCommandBuffer = VK_NULL_HANDLE;
+	VkCommandBuffer restCommandBuffer = VK_NULL_HANDLE;
 	VkSemaphore imageAvailable = VK_NULL_HANDLE;
 	VkFence inFlight = VK_NULL_HANDLE;
 };
@@ -567,6 +570,10 @@ typedef struct
 	uint32_t currentSwapchainImage = 0;
 	VkCommandBuffer activeCommandBuffer = VK_NULL_HANDLE;
 	bool frameActive = false;
+	enum { SCENERY_NONE, SCENERY_RECORDING, SCENERY_WAITING, SCENERY_DONE } scenery = SCENERY_NONE;
+	bool sceneDrawn = false;	// this frame has a 3D scene already
+	bool colorClean = false;	// the frame still is vk.clearColor all over
+	bool depthClean = false;	// nothing was drawn since the pass cleared the depth
 	bool videoDrawn = false; // this frame shows a video (RE_DrawStretchRaw)
 
 	float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -610,6 +617,9 @@ void RE_LoadWorldMap( const char *name );
 void RE_RenderScene( const refdef_t *fd );
 // Empties the scene's entity, poly and dlight lists (tr_model.cpp).
 void VK_ConsumeSceneLists( void );
+// A box in the space mvp transforms from, entirely outside the view
+// (tr_world.cpp).
+bool VK_BoxOutsideView( const float *mvp, const float mins[3], const float maxs[3] );
 void VK_ShutdownWorld( void );
 // Static MST_FLARE surfaces parsed by RE_LoadWorldMap - see this function's
 // own comment (tr_world.cpp) for the full picture; RE_RenderScene is the
@@ -1111,14 +1121,10 @@ bool VK_GetShaderTcGenEnvironment( const char *name );
 // "snow"/"fog"/"constantwind"/"gustingwind" through exactly these entry
 // points) and vjun1's exterior acid rain (`fx_rain`, spawnflags 8 ->
 // "acidrain") - see README.md's own weather section for what's a faithful
-// port vs a deliberate simplification (there are several: no persistent
-// disk-cached outside/inside grid - every "is this point outside" query is
-// a live ri.CM_PointContents call instead, real per-vertex-lit-surface
-// interaction aside; wind-zone retargeting drives off real elapsed time
-// rather than an assumed-per-frame tick count; no MakeNormalVectors/
-// VectorNormalize reuse from a shared math file since none of this
-// renderer's other code needed them either - small self-contained
-// equivalents live in this file instead).
+// port vs a deliberate simplification (the outside cells are vanilla's, but
+// filled as they are asked for and not read from or written to disk;
+// wind-zone retargeting drives off real elapsed time rather than an
+// assumed-per-frame tick count).
 void VK_InitWorldEffects( void );
 void VK_ShutdownWorldEffects( void );
 // Parses and applies one weather console/script command - see
@@ -1128,10 +1134,9 @@ void VK_ShutdownWorldEffects( void );
 // lightrain/rain/acidrain/heavyrain/snow/spacedust/sand/fog/heavyrainfog/
 // light_fog/outsideshake/outsidepain).
 void VK_WorldEffectCommand( const char *command );
-// Accepted and ignored - see this function's own comment (tr_weather.cpp)
-// for why zones (which only matter for rd-vanilla's cached outside/inside
-// grid) are a no-op once every "is this point outside" query is answered
-// live instead.
+// A box of the map to keep inside/outside cells for (rd-vanilla's
+// COutside::AddWeatherZone); without one the whole world is used. The cells
+// are filled as particles come to them - see VK_WCellOutside.
 void VK_AddWeatherZone( vec3_t mins, vec3_t maxs );
 // The world's bounds; returns whether the map marks its outside instead of its
 // inside (tr_world.cpp).
@@ -1168,6 +1173,20 @@ image_t *VK_CreateSolidImage( const char *name, byte r, byte g, byte b, byte a )
 // none) while the swapchain's alpha holds whatever blending left there.
 void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bool mipmap = false, bool opaqueAlpha = false, bool compress = false );
 // A rectangle of the frame drawn so far into dst, mid-frame (tr_cmds.cpp).
+// The sky portal scene (RDF_SKYBOXPORTAL) after the main scene's solid
+// surfaces: the same picture as drawing it first, without shading what ends
+// up hidden. It is recorded when cgame asks for it, into a command buffer of
+// its own (Begin/End), and put into the frame when the main scene comes to
+// its sky (Insert), or before anything else that is drawn over it.
+// Both share the depth buffer: the main scene has its front, 0 to
+// SCENERY_DEPTH, the scenery the rest. Scaling a float depth by a power of
+// two is exact.
+static const float SCENERY_DEPTH = 1.0f / 256.0f;
+void VK_BeginScenery( void );
+void VK_EndScenery( void );
+void VK_InsertScenery( const VkViewport *viewport = nullptr, const VkRect2D *scissor = nullptr );
+bool VK_SceneFitsScenery( void );
+bool VK_SceneModelsHideSky( void );
 bool VK_CaptureScreenRegion( int x, int y, int w, int h, image_t *dst, const VkViewport &viewport, const VkRect2D &scissor );
 void VK_ShutdownImages( void );
 // hShader == 0 (RE_RegisterShader's failure return) or an out-of-range

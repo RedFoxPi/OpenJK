@@ -505,6 +505,10 @@ static VkBuffer s_skyIndexBuffer = VK_NULL_HANDLE;
 static VkDeviceMemory s_skyIndexBufferMemory = VK_NULL_HANDLE;
 static bool s_skyLoaded = false;
 static int s_numSkies = 0;	// s_skyFaces has six per sky shader of the map
+// The skies without a box whose colour is the global fog's, which the frame
+// is cleared to: s_skyClearColor, as long as that is vk.clearColor.
+static std::vector<bool> s_skyIsClearColor;
+static float s_skyClearColor[3];
 // The map's sky surfaces (SURF_SKY): the sky shows through these only, see
 // VK_ProjectSky.
 static const int SKY_SUBDIVISIONS = 8;	// vanilla's, per box side
@@ -683,6 +687,7 @@ void VK_ShutdownWorld( void )
 	s_skySurfaces.clear();
 	s_skyLoaded = false;
 	s_numSkies = 0;
+	s_skyIsClearColor.clear();
 	s_worldFlares.clear();
 	s_brushModels.clear();
 	s_dlightSurfaces.clear();
@@ -1080,6 +1085,12 @@ static void VK_LoadSky( const char *baseName )
 	}
 
 	s_numSkies++;
+	const bool globalFog = s_globalFogIndex >= 0 && (size_t)s_globalFogIndex < s_worldFogs.size();
+	s_skyIsClearColor.push_back( !allFacesFound && globalFog );
+	if ( globalFog )
+	{
+		VectorCopy( s_worldFogs[s_globalFogIndex].color, s_skyClearColor );
+	}
 	s_skyLoaded = true;
 	// "-" is a sky without a box by design (hoth2, vjun1), not missing files:
 	// say so, so the line isn't mistaken for an error (laptop_check.sh's
@@ -5152,6 +5163,13 @@ static bool VK_AABBOutsideFrustum( const float mins[3], const float maxs[3], con
 	return false;
 }
 
+bool VK_BoxOutsideView( const float *mvp, const float mins[3], const float maxs[3] )
+{
+	float planes[6][4];
+	VK_ExtractFrustumPlanes( mvp, planes );
+	return VK_AABBOutsideFrustum( mins, maxs, planes );
+}
+
 // Draws every static MST_FLARE surface loaded by RE_LoadWorldMap - camera-
 // facing quads, one draw call per contiguous same-image run
 // (s_worldFlares isn't sorted for this, but real maps only ever use 1-2
@@ -5383,7 +5401,8 @@ static void VK_SceneRect( const refdef_t *fd, VkViewport &viewport, VkRect2D &sc
 	const float sy = vk.gameHeight > 0 ? (float)vk.swapchainExtent.height / vk.gameHeight : 1.0f;
 	const float x0 = fd->x * sx, y0 = fd->y * sy;
 	const float x1 = ( fd->x + fd->width ) * sx, y1 = ( fd->y + fd->height ) * sy;
-	viewport = { x0, y1, x1 - x0, -( y1 - y0 ), 0.0f, 1.0f };
+	viewport = { x0, y1, x1 - x0, -( y1 - y0 ),
+		vk.scenery == vk.SCENERY_RECORDING ? SCENERY_DEPTH : 0.0f, vk.scenery == vk.SCENERY_WAITING ? SCENERY_DEPTH : 1.0f };
 	const int scissorX0 = std::max( (int)lroundf( x0 ), 0 ), scissorY0 = std::max( (int)lroundf( y0 ), 0 );
 	const int scissorX1 = std::min( (int)lroundf( x1 ), (int)vk.swapchainExtent.width );
 	const int scissorY1 = std::min( (int)lroundf( y1 ), (int)vk.swapchainExtent.height );
@@ -5391,14 +5410,42 @@ static void VK_SceneRect( const refdef_t *fd, VkViewport &viewport, VkRect2D &sc
 		{ (uint32_t)std::max( scissorX1 - scissorX0, 0 ), (uint32_t)std::max( scissorY1 - scissorY0, 0 ) } };
 }
 
+// Nothing but the clear colour is behind the scene, and it's the fog's.
+static bool s_sceneOnClearColor = false;
+
 void RE_RenderScene( const refdef_t *fd )
 {
 	VectorCopy( fd->viewaxis[0], s_lastViewForward );
 	// Dynamic glow (r_DynamicGlow): like vanilla, for scenes with a world.
 	const bool glow = r_DynamicGlow->integer && vk.frameActive && s_worldLoaded && !( fd->rdflags & RDF_NOWORLDMODEL );
+	// The sky portal scene, if nothing is in the way of drawing it after the
+	// main scene's solid surfaces (VK_BeginScenery). r_sceneryLast 0: first,
+	// as vanilla, to compare.
+	static cvar_t *r_sceneryLast = ri.Cvar_Get( "r_sceneryLast", "1", CVAR_ARCHIVE );
+	static int s_sceneryRect[4];
+	const int rect[4] = { fd->x, fd->y, fd->width, fd->height };
+	const bool world = vk.frameActive && s_worldLoaded && !( fd->rdflags & RDF_NOWORLDMODEL );
+	if ( !world || ( fd->rdflags & RDF_SKYBOXPORTAL ) || memcmp( rect, s_sceneryRect, sizeof( rect ) ) )
+	{
+		VK_InsertScenery();	// not the scene that covers it
+	}
+	const bool scenery = world && ( fd->rdflags & RDF_SKYBOXPORTAL ) && r_sceneryLast->integer && !glow &&
+		vk.depthFormat != VK_FORMAT_D24_UNORM_S8_UINT && !vk.sceneDrawn && VK_SceneFitsScenery();
+	vk.sceneDrawn = vk.sceneDrawn || vk.frameActive;
+	s_sceneOnClearColor = vk.colorClean && VectorCompare( vk.clearColor, s_skyClearColor );
+	vk.colorClean = false;
+	if ( scenery )
+	{
+		memcpy( s_sceneryRect, rect, sizeof( rect ) );
+		VK_BeginScenery();
+	}
 	vk.glowRecord = glow;
 	VK_RenderSceneView( fd );
 	vk.glowRecord = false;
+	if ( scenery )
+	{
+		VK_EndScenery();
+	}
 	if ( glow )
 	{
 		VkViewport viewport;
@@ -5478,7 +5525,13 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	VkClearRect depthRect = { scissor, 0, 1 };
 	if ( scissor.extent.width && scissor.extent.height && !vk.glowPass )
 	{
-		vkCmdClearAttachments( cmd, 1, &depthClear, 1, &depthRect );
+		// Not for the first scene: the pass did, and this clear isn't cheap
+		// (0.15 ms at 1920x1080 on an Intel HD 620).
+		if ( !vk.depthClean )
+		{
+			vkCmdClearAttachments( cmd, 1, &depthClear, 1, &depthRect );
+		}
+		vk.depthClean = false;
 	}
 
 	if ( noWorld )
@@ -6226,6 +6279,10 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		const bool showsSky = s_skyLoaded && !( s_skyboxPortal && !( fd->rdflags & RDF_SKYBOXPORTAL ) ) && !vk.glowPass;
 		for ( int skyIndex = 0; showsSky && skyIndex < s_numSkies; skyIndex++ )
 		{
+			if ( s_sceneOnClearColor && s_skyIsClearColor[skyIndex] )
+			{
+				continue;	// it's there already
+			}
 			if ( !VK_ProjectSky( skyIndex, fd->vieworg, frustumPlanes, skyFirst, skyLast ) )
 			{
 				continue;
@@ -6311,6 +6368,11 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			return;
 		}
 		flushPending();
+		if ( vk.scenery == vk.SCENERY_WAITING && !vk.glowPass )
+		{
+			VK_InsertScenery( &viewport, &scissor );
+			cmd = vk.activeCommandBuffer;
+		}
 		drawSky();
 		// Back to the world's buffers; its push constants and descriptor set
 		// were replaced (no real push is all 0xff bytes).
@@ -6384,6 +6446,14 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	auto finishSolid = [&]()
 	{
 		solidDone = true;
+		// The scenery around a sky portal's camera often is a model that hides
+		// all of its sky (yavin): that first.
+		const bool modelsFirst = !skyDrawn && !vk.glowPass && ( fd->rdflags & RDF_SKYBOXPORTAL ) && VK_SceneModelsHideSky();
+		if ( modelsFirst )
+		{
+			flushPending();
+			VK_DrawGhoul2Entities( mvp, fd );
+		}
 		drawSkyOverWorld();
 		flushPending();
 		const VkDeviceSize zero = 0;
@@ -6406,7 +6476,10 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		flushPending();
 		// Models (tr_model.cpp): same mvp and viewport, each entity's own
 		// matrix on top.
-		VK_DrawGhoul2Entities( mvp, fd );
+		if ( !modelsFirst )
+		{
+			VK_DrawGhoul2Entities( mvp, fd );
+		}
 		VK_DrawStencilShadows( mvp );
 		// Back to the world's state, as after the sky.
 		vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
@@ -6430,13 +6503,13 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		}
 		const WorldSurfaceBatch &batch = s_worldSurfaces[visible.index];
 		drawnCount++;
+		if ( !solidDone && batch.blendMode != BLEND_OPAQUE )
+		{
+			finishSolid();	// the sky too
+		}
 		if ( !skyDrawn && batch.needsBackdrop )
 		{
 			drawSkyOverWorld();
-		}
-		if ( !solidDone && batch.blendMode != BLEND_OPAQUE )
-		{
-			finishSolid();
 		}
 		drawBatch( batch, viewPush, timeSeconds );
 	}

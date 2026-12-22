@@ -8162,3 +8162,62 @@ timing. Of the 33 reference scenes `sp_t2_rancor_disintegrate` changed visibly,
 
 Looking up on yavin2, the mean difference to vanilla went from 18.4 to 13.7;
 what's left is a camera a few frames off.
+
+## What the GPU did not need to draw
+
+Timestamps around each part of a frame showed where the GPU's time went. At
+1920x1080, on the Intel laptop:
+
+- **The sky portal's scene, after the level's solid surfaces.** On yavin1 and
+  yavin2 one model, the jungle around the portal's camera, took 2.6 ms of 7: three
+  passes over the whole screen, most of it then covered by the level. The
+  portal scene is now recorded into a command buffer of its own and put into the
+  frame where the level's sky would be drawn, after everything solid and before
+  anything that blends (`VK_BeginScenery`, `VK_InsertScenery`). Both scenes
+  share the depth buffer: the level gets 0 to 1/256, the scenery the rest, so
+  the depth test rejects what is hidden. Scaling a float depth by a power of
+  two is exact; with a 24-bit integer depth buffer, dynamic glow, or entities
+  that ignore depth, read the screen or cast stencil shadows in the portal, the
+  scenery is drawn first as before. `r_sceneryLast 0` always does that.
+  A first try gave the scenery its own depth buffer and a mask made from the
+  level's; the mask alone took 1 ms.
+- **The portal's own sky after its models,** if they are opaque
+  (`VK_SceneModelsHideSky`): on yavin the jungle hides all of it.
+- **One depth clear instead of two** for the first scene of a frame. The render
+  pass clears already; `vkCmdClearAttachments` took 0.15 ms more.
+- **A sky without a box isn't drawn** where the frame was just cleared to its
+  colour (hoth2, vjun1): 0.6 ms in vjun1's opening. It also rounds as
+  vanilla's now, 178 instead of 179 on hoth2.
+
+And for the CPU:
+
+- **Static models by pipeline and image** (`VK_DrawSolidModels`) instead of
+  model by model. Trees alternate between bark and alpha-tested leaves, and
+  every pipeline change makes the driver send its whole state again: 7 us per
+  draw, against 0.8 for the world's.
+- **MD3 models outside the view are skipped,** as in vanilla (`R_CullModel`).
+
+Medians, 1920x1080, nested session, "before" is da39b995:
+
+| scene | before | now | rdsp-vanilla |
+|---|---|---|---|
+| yavin1 | 7.28 ms | 4.09 ms | 7.77 ms |
+| yavin2 | 7.45 ms | 3.71 ms | 5.58 ms |
+| hoth2 | 3.67 ms | 2.81 ms | 11.14 ms |
+| vjun1 | 2.79 ms | 1.86 ms | 1.90 ms |
+| t1_rail | 5.74 ms | 3.15 ms | 14.57 ms |
+| taspir1 | 4.84 ms | 4.59 ms | 16.90 ms |
+| t3_rift | 2.54 ms | 2.32 ms | 11.46 ms |
+| lightning | 5.03 ms | 3.98 ms | 13.13 ms |
+| fight | 7.80 ms | 7.61 ms | 13.03 ms |
+
+**Verified** with the portal scene drawn first and last on all nine maps that
+have one, two views each: at most 12 of 2,073,600 pixels differ, by rounding at
+edges. Of the reference scenes compared on the GPU, only the weather ones, the
+menus and the explosion changed: `sp_hoth2_spawn` 1.40 to 1.15 from vanilla,
+`sp_vjun1_spawn` 0.36 to 0.23, `sp_hoth2_cloak` 3.07 to 3.10. No validation
+messages.
+
+Not worth more work now: the driver maps and unmaps batch memory for every
+command buffer it resets (4 to 6% of the CPU time), which can't be avoided from
+outside.

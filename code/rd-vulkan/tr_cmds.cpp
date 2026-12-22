@@ -70,6 +70,8 @@ void RE_SetColor( const float *rgba )
 // rd-vanilla's RB_SetGL2D.
 static void VK_DrawQuadStages( const float corners[4][4], const std::vector<vkShaderStage_t> &stages )
 {
+	VK_InsertScenery();
+	vk.colorClean = false;
 	VkCommandBuffer cmd = vk.activeCommandBuffer;
 	const float timeSeconds = ri.Milliseconds() * 0.001f;
 	for ( const vkShaderStage_t &st : stages )
@@ -206,6 +208,8 @@ void VK_DrawQuad( float x0, float y0, float u0, float v0,
 	verts[4] = { { x2, y2 }, { u2, v2 } };
 	verts[5] = { { x3, y3 }, { u3, v3 } };
 
+	VK_InsertScenery();
+	vk.colorClean = false;
 	VkCommandBuffer cmd = vk.activeCommandBuffer;
 
 	VkPipeline pipeline = vk.uiPipeline;
@@ -408,6 +412,9 @@ void RE_BeginFrame( stereoFrame_t stereoFrame )
 
 	vk.activeCommandBuffer = frame.commandBuffer;
 	vk.frameActive = true;
+	vk.scenery = vk.SCENERY_NONE;
+	vk.sceneDrawn = false;
+	vk.colorClean = vk.depthClean = true;
 	s_uiVertexCursor = 0;
 	// Each command buffer starts with no pipeline bound - force the first
 	// draw this frame (2D or 3D) to bind one rather than trusting last
@@ -438,13 +445,15 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 	vkFrame_t &frame = vk.frames[vk.currentFrame];
 	VkImage swapImage = vk.swapchainImages[vk.currentSwapchainImage];
 
-	vkCmdEndRenderPass( frame.commandBuffer );
+	VK_InsertScenery();	// if nothing was drawn after it
+	VkCommandBuffer cmd = vk.activeCommandBuffer;
+	vkCmdEndRenderPass( cmd );
 
 	// The render pass finalLayout is TRANSFER_SRC_OPTIMAL (see VK_CreateRenderPass) so the
 	// copy below and the present-layout transition can both use it directly.
 	if ( VK_LastFrameWanted() )
 	{
-		VK_CopySwapchainImageToReadback( frame.commandBuffer, swapImage );
+		VK_CopySwapchainImageToReadback( cmd, swapImage );
 	}
 	else
 	{
@@ -460,18 +469,19 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 	presentBarrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 	presentBarrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 	presentBarrier.dstAccessMask = 0;
-	vkCmdPipelineBarrier( frame.commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
 		0, 0, nullptr, 0, nullptr, 1, &presentBarrier );
 
-	vkEndCommandBuffer( frame.commandBuffer );
+	vkEndCommandBuffer( cmd );
 
 	VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 	VkSubmitInfo submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
 	submitInfo.waitSemaphoreCount = 1;
 	submitInfo.pWaitSemaphores = &frame.imageAvailable;
 	submitInfo.pWaitDstStageMask = &waitStage;
-	submitInfo.commandBufferCount = 1;
-	submitInfo.pCommandBuffers = &frame.commandBuffer;
+	const VkCommandBuffer commandBuffers[3] = { frame.commandBuffer, frame.sceneryCommandBuffer, frame.restCommandBuffer };
+	submitInfo.commandBufferCount = vk.scenery == vk.SCENERY_DONE ? 3 : 1;
+	submitInfo.pCommandBuffers = commandBuffers;
 	submitInfo.signalSemaphoreCount = 1;
 	// Per swapchain image - see vk.swapchainRenderFinished (tr_local.h).
 	VkSemaphore renderFinished = vk.swapchainRenderFinished[vk.currentSwapchainImage];
@@ -960,6 +970,80 @@ void RE_GetScreenShot( byte *buffer, int w, int h )
 	}
 }
 
+// Starts a command buffer that goes on where another one ended its render
+// pass: same attachments, contents kept.
+static void VK_ContinueFrameIn( VkCommandBuffer cmd )
+{
+	VkCommandBufferBeginInfo beginInfo = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer( cmd, &beginInfo );
+
+	VkImageMemoryBarrier toAttachment = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	toAttachment.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;	// the pass's final layout
+	toAttachment.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	toAttachment.srcQueueFamilyIndex = toAttachment.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	toAttachment.image = vk.swapchainImages[vk.currentSwapchainImage];
+	toAttachment.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	toAttachment.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	toAttachment.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	VkMemoryBarrier depthVisible = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	depthVisible.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	depthVisible.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	const VkPipelineStageFlags attachmentStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	vkCmdPipelineBarrier( cmd, attachmentStages | VK_PIPELINE_STAGE_TRANSFER_BIT, attachmentStages,
+		0, 1, &depthVisible, 0, nullptr, 1, &toAttachment );
+
+	VkRenderPassBeginInfo rpInfo = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+	rpInfo.renderPass = vk.renderPassResume;
+	rpInfo.framebuffer = vk.swapchainFramebuffers[vk.currentSwapchainImage];
+	rpInfo.renderArea.extent = vk.swapchainExtent;
+	vkCmdBeginRenderPass( cmd, &rpInfo, VK_SUBPASS_CONTENTS_INLINE );
+
+	vk.activeCommandBuffer = cmd;
+	vk.lastBoundPipeline = VK_NULL_HANDLE;
+}
+
+void VK_BeginScenery( void )
+{
+	VK_ContinueFrameIn( vk.frames[vk.currentFrame].sceneryCommandBuffer );
+	vk.scenery = vk.SCENERY_RECORDING;
+}
+
+void VK_EndScenery( void )
+{
+	vkFrame_t &frame = vk.frames[vk.currentFrame];
+	vkCmdEndRenderPass( frame.sceneryCommandBuffer );
+	vkEndCommandBuffer( frame.sceneryCommandBuffer );
+	vk.activeCommandBuffer = frame.commandBuffer;
+	vk.lastBoundPipeline = VK_NULL_HANDLE;
+	vk.scenery = vk.SCENERY_WAITING;
+	vk.depthClean = true;	// so far: the scenery comes later
+}
+
+void VK_InsertScenery( const VkViewport *viewport, const VkRect2D *scissor )
+{
+	if ( vk.scenery == vk.SCENERY_RECORDING )
+	{
+		VK_EndScenery();	// a Com_Error jumped out of it
+	}
+	if ( vk.scenery != vk.SCENERY_WAITING )
+	{
+		return;
+	}
+	vkFrame_t &frame = vk.frames[vk.currentFrame];
+	vkCmdEndRenderPass( frame.commandBuffer );
+	vkEndCommandBuffer( frame.commandBuffer );
+	// RE_EndFrame submits the three in this order.
+	VK_ContinueFrameIn( frame.restCommandBuffer );
+	const VkViewport fullViewport = { 0, 0, (float)vk.swapchainExtent.width, (float)vk.swapchainExtent.height, 0.0f, 1.0f };
+	const VkRect2D fullScissor = { { 0, 0 }, vk.swapchainExtent };
+	vkCmdSetViewport( vk.activeCommandBuffer, 0, 1, viewport ? viewport : &fullViewport );
+	vkCmdSetScissor( vk.activeCommandBuffer, 0, 1, scissor ? scissor : &fullScissor );
+	vk.scenery = vk.SCENERY_DONE;
+	vk.depthClean = false;
+}
+
 // Copies a rectangle of the frame drawn so far into dst (scaled to dst's
 // size, rows bottom-up as GL's qglCopyTexImage2D gives them), mid-frame:
 // ends the render pass, blits, and resumes in vk.renderPassResume with
@@ -982,7 +1066,7 @@ bool VK_CaptureScreenRegion( int x, int y, int w, int h, image_t *dst, const VkV
 			ri.Printf( PRINT_WARNING, "rd-vulkan: no blit from the swapchain format; RF_DISTORTION draws without the screen copy\n" );
 		}
 	}
-	if ( !s_blitSupport || !vk.frameActive || !dst || w <= 0 || h <= 0 )
+	if ( !s_blitSupport || !vk.frameActive || vk.scenery == vk.SCENERY_RECORDING || !dst || w <= 0 || h <= 0 )
 	{
 		return false;
 	}
