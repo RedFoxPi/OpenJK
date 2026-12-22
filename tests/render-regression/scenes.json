@@ -220,6 +220,15 @@
       "notes": "The training remote (yavin2's saber training): a non-Ghoul2 character, models/players/remote_sp/lower.md3. cgame registers lower.mdr first and falls back to the .md3 only if that returns 0; rd-vulkan used to return a fake handle for missing models, and the remote was invisible."
     },
     {
+      "id": "sp_t2_rancor_fogtunnel",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 2000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonRange": 40, "con_notifytime": 0},
+      "commands": ["helpusobi 1", "setviewpos -3847 3700 1140 0", "waittime 3500"],
+      "notes": "Inside t2_rancor's black fog tunnel (textures/fogs/fog_black), looking through a wide window into the lit room beyond: the fog volume's own surface is drawn as fog only (WorldSurfaceBatch::fogOnly), which fogs the room seen through it, as vanilla's fog pass on that surface does."
+    },
+    {
       "id": "mp_ctf1_spawn",
       "binary": "mp",
       "map": "ctf1",

@@ -4841,12 +4841,9 @@ camera, both inside: the player model was (24.6, 23.3, 17.4) on average,
 unfogged, and is (17.4, 16.5, 12.3) now; vanilla's is (17.4, 16.8, 12.5).
 No reference scene changed.
 
-Still different there: a slit window in the tunnel wall shows the lit room
-behind it unfogged, where vanilla's is dark. Vanilla draws the volume's
-visible side (`textures/fogs/fog_black`, a shader with no stages) and fogs
-it, which fogs whatever lies behind it; rd-vulkan doesn't draw stageless
-surfaces, so geometry outside a volume seen from inside it is unfogged.
-Open point 15.
+Still different there then: a slit window in the tunnel wall showed the
+lit room behind it unfogged, where vanilla's is dark - fixed since, see
+"Fog volume surfaces".
 
 ### Back-face culling for world geometry
 
@@ -7144,6 +7141,42 @@ lavapipe (LLVM 22) 23/25 pass; `sp_kor1_intro` and `sp_yavin1b_portal`
 fail identically with the build before these changes, so from the LLVM
 version (references: LLVM 20).
 
+## Fog volume surfaces
+
+A fog volume (a brush with a `fogparms` shader such as t2_rancor's and
+vjun1's `textures/fogs/fog_black`) has a surface of its own: the brush side
+you look through. Its shader has no stages. Vanilla draws it with only its
+fog pass (`RB_FogPass`, `FP_LE`: depth tested, not written, blended
+`SRC_ALPHA, ONE_MINUS_SRC_ALPHA`): the fog colour, at the density the fog
+has at that point. From inside the volume that fogs whatever lies behind
+the surface - a room seen through a window in a fogged tunnel is darkened
+like the tunnel. From outside it adds nothing: a point on the fog plane is
+at depth 0 (`RB_CalcFogTexCoords`). rd-vulkan skipped stageless surfaces,
+so the room through the window was drawn unfogged.
+
+Now such a surface (shader contents `CONTENTS_FOG`, a valid fog) becomes a
+fog-only batch (`WorldSurfaceBatch::fogOnly`): a blended pipeline without
+depth writes, culled as the shader says (`fog_black` is `cull twosided`),
+and stage flag bit 7, for which world.frag outputs the fog colour with the
+fog factor as alpha - the same factor it mixes into fogged surfaces. It is
+drawn only while the eye is in that fog (`s_viewFogIndex`, vanilla's
+`R_SetViewFogIndex`), and takes part in nothing else (no dynamic lights,
+no glow).
+
+**Verified** inside t2_rancor's black fog tunnel, eight views (two places,
+four directions) against vanilla: looking through the wide window into the
+lit room the frame differed from vanilla by 3.67 on average without the
+fog surfaces and by 1.84 with them, and what remains is a strip of sky at
+the top edge that vanilla shows black (open point 17, there without this
+change too). The window region itself now matches: on average 0.12
+darker than vanilla, 4.31 brighter without the fog surfaces. New reference scene `sp_t2_rancor_fogtunnel`
+(the build without the fog surfaces fails it: mean 2.88/0.50, blob
+273/12).
+
+`sp_hoth2_cloak` was re-blessed: it had failed since the branch's
+`R_MarkFragments` work (the player's blob shadow is drawn now, without
+fog - open point 16), with or without this change.
+
 ## Game divergence: what's left
 
 The same method as for the explosion (see "Explosion edge"): log every
@@ -7375,11 +7408,18 @@ been done since, see their sections above):
     LODs".)
 14. (Fixed: hoth2's lighter snow band - see "Shader precedence: the last
     file wins".)
-15. **Geometry behind a fog volume's surface is unfogged.** Vanilla draws a
-    fog volume's visible side and fogs it, which fogs what is behind it,
-    from inside or outside the volume; rd-vulkan skips that stageless
-    surface. Seen in t2_rancor's black fog tunnel through a wall slit (see
-    "Models in fog volumes").
+15. (Fixed: geometry behind a fog volume's surface is fogged through it -
+    see "Fog volume surfaces".)
+16. **Marks and effects aren't fogged.** Vanilla fogs a decal such as the
+    blob shadow (`markShadow`) with a fog pass over it; rd-vulkan's poly
+    pipeline has no fog. In hoth2's fog the player's blob shadow is darker
+    than vanilla's (`sp_hoth2_cloak`, feet area 142 vs 153 of 255; the
+    shadow appeared there once `R_MarkFragments` became vanilla's).
+17. **The sky shows through gaps vanilla leaves black.** rd-vulkan draws the
+    sky box behind everything first; vanilla draws sky only from visible
+    sky surfaces. In t2_rancor's fog tunnel, looking along it
+    (`sp_t2_rancor_fogtunnel`), a strip at the top edge is the sky here and
+    black in vanilla.
 
 Not planned: the "effect" surface-sprite type and oriented sprites (unused
 by the shipped SP maps), yavin1b's autosave stop (game-side, vanilla does

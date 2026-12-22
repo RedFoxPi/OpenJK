@@ -63,6 +63,7 @@ void main() {
     //   bit 5  ...using the entity light direction (models) instead of
     //          rd-vanilla's fixed world light origin
     //   bit 6  lightmaps white (light amplification goggles), world.frag
+    //   bit 7  a fog volume's own surface: only its fog (world.frag)
     uint stageFlags = pc.lightDirPacked >> 24;
     fragFlags = stageFlags;
     vec2 baseUV = ( ( stageFlags & 8u ) != 0u ) ? inLightmapUV : inUV;

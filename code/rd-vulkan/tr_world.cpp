@@ -231,6 +231,11 @@ struct WorldSurfaceBatch
 	// has force sight on (rd-vanilla's R_AddDrawSurf check), e.g. t3_rift's
 	// glowing wall symbols.
 	bool forceSight = false;
+	// A fog volume's own surface (a `fogparms` shader, no stages): drawn
+	// only as its fog, and only while the eye is inside that fog - vanilla's
+	// fog-only surfaces (RB_FogPass with FP_LE). What lies behind it is
+	// fogged through it.
+	bool fogOnly = false;
 	// animMap frames (descriptorSet is frame 0); empty for a single image.
 	std::vector<VkDescriptorSet> animFrames;
 	float animFreq = 0.0f;
@@ -3406,7 +3411,11 @@ void RE_LoadWorldMap( const char *name )
 			VK_BuildWorldStagePasses( *scriptStages, lightmapNum, stagePasses );
 		}
 		const bool multiStage = !stagePasses.empty();
-		image_t *img = multiStage ? nullptr : VK_FindImage( shaders[surf.shaderNum].shader );
+		// A fog volume's visible side: no image or stages of its own, drawn
+		// as its fog only (WorldSurfaceBatch::fogOnly).
+		const bool fogOnly = !multiStage && ( shaders[surf.shaderNum].contentFlags & CONTENTS_FOG ) &&
+			surf.fogNum >= 0 && surf.fogNum < (int)s_worldFogs.size();
+		image_t *img = multiStage ? nullptr : fogOnly ? vk.whiteImage : VK_FindImage( shaders[surf.shaderNum].shader );
 		// See WorldSurfaceBatch::envMap's own comment - only ever set true
 		// below, and only for the specific fallback case where the resolved
 		// image genuinely came from a `tcGen environment` first stage (the
@@ -3766,6 +3775,17 @@ void RE_LoadWorldMap( const char *name )
 					!blend || b.depthWrite, !b.twoSided, true );
 			}
 		}
+		if ( fogOnly && s_worldSurfaces.size() > batchesBefore )
+		{
+			// The fog colour blended by the fog's density at each point:
+			// SRC_ALPHA, ONE_MINUS_SRC_ALPHA, depth tested, not written.
+			WorldSurfaceBatch &b = s_worldSurfaces.back();
+			b.fogOnly = true;
+			b.blendMode = BLEND_ALPHA;
+			b.stageFlags = 128u;	// world.frag: output the fog colour, alpha = density
+			b.pipeline = VK_GetWorldStagePipeline( true, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+				false, !b.twoSided, false );
+		}
 		for ( size_t b = batchesBefore; b < s_worldSurfaces.size(); b++ )
 		{
 			s_worldSurfaces[b].patchLod = patchLodIndex;
@@ -3773,7 +3793,7 @@ void RE_LoadWorldMap( const char *name )
 			s_worldSurfaces[b].forceSight = ( shaders[surf.shaderNum].surfaceFlags & SURF_FORCESIGHT ) != 0;
 		}
 		// Dynamic-light candidate (WorldDlightSurface): opaque, lightable.
-		if ( s_worldSurfaces.size() > batchesBefore && s_worldSurfaces[batchesBefore].blendMode == BLEND_OPAQUE &&
+		if ( !fogOnly && s_worldSurfaces.size() > batchesBefore && s_worldSurfaces[batchesBefore].blendMode == BLEND_OPAQUE &&
 			!( shaders[surf.shaderNum].surfaceFlags & SURF_NODLIGHT ) )
 		{
 			PendingDlightSurface pending = {};
@@ -4750,6 +4770,13 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		if ( vk.glowPass && !( batch.stage && batch.stage->glow ) )
 		{
 			return;	// the glow pass draws `glow` stages only
+		}
+		if ( batch.fogOnly && batch.fogIndex != s_viewFogIndex )
+		{
+			// Vanilla fogs nothing on a fog volume's surface seen from
+			// outside (RB_CalcFogTexCoords: a point on the fog plane is at
+			// depth 0); from inside it fogs by distance.
+			return;
 		}
 		// s_worldSurfaces is sorted by blend mode (RE_LoadWorldMap), so this
 		// switches at most a handful of times per frame in practice, not

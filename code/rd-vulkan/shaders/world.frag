@@ -96,6 +96,16 @@ void main() {
             fogFactor = 1.0 - exp(-k * k);
         }
         shaded = mix(shaded, pc.fogColor.rgb, fogFactor);
+        if ((fragFlags & 128u) != 0u) {
+            // A fog volume's own surface (WorldSurfaceBatch::fogOnly): only
+            // its fog, blended over what's behind it.
+            outColor = vec4(pc.fogColor.rgb, fogFactor);
+            return;
+        }
+    }
+    if ((fragFlags & 128u) != 0u) {
+        outColor = vec4(0.0);
+        return;
     }
 
     outColor = vec4(shaded, diffuse.a);
