@@ -449,7 +449,9 @@ int VK_RegisterSkin( const char *name )
 // README.md). Runtime polys (RE_AddPolyToScene) are a separate queue, not
 // a refEntity_t at all - see s_scenePolys below.
 static std::vector<refEntity_t> s_sceneEntities;
-static const size_t MAX_SCENE_ENTITIES = 256;
+// rd-vanilla's limit. With 256, t3_bounty's opening lost its fireball: the
+// explosion's debris alone used them up.
+static const size_t MAX_SCENE_ENTITIES = MAX_REFENTITIES;
 
 // Per-frame queue of polys added via RE_AddPolyToScene (particles, sparks,
 // decals, ...), drawn by VK_DrawScenePolys from RE_RenderScene and cleared
@@ -2316,7 +2318,7 @@ static bool VK_CanMergePolys( const SortedPoly &a, const SortedPoly &b )
 // several stages that would swap one surface's later stage with the next
 // one's first, so only purely additive shaders do it then (a sum doesn't
 // depend on the order).
-static void VK_DrawSortedPolys( VkCommandBuffer cmd, uint32_t firstVertex )
+static void VK_DrawSortedPolys( VkCommandBuffer cmd, uint32_t firstVertex, const float *mvp, const refdef_t *fd )
 {
 	std::stable_sort( s_sortedPolys.begin(), s_sortedPolys.end(), []( const SortedPoly &a, const SortedPoly &b )
 	{
@@ -2335,9 +2337,18 @@ static void VK_DrawSortedPolys( VkCommandBuffer cmd, uint32_t firstVertex )
 		return a.entity < b.entity;
 	} );
 	PolyVertex *out = (PolyVertex *)vk.polyVertexBufferMapped;
+	bool fadingModelsDrawn = false;
 	for ( size_t i = 0; i < s_sortedPolys.size(); )
 	{
 		const SortedPoly &p = s_sortedPolys[i];
+		if ( p.alphaFade && !fadingModelsDrawn )
+		{
+			fadingModelsDrawn = true;
+			VK_DrawLateModelDraws( LATE_FADING, mvp, fd );
+			vkPolyPushConstants_t polyPush;	// the models have their own layout
+			VK_PolyPushIdentity( polyPush, mvp );
+			vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( polyPush ), &polyPush );
+		}
 		const uint32_t first = firstVertex;
 		do
 		{
@@ -2345,7 +2356,7 @@ static void VK_DrawSortedPolys( VkCommandBuffer cmd, uint32_t firstVertex )
 			memcpy( out + firstVertex, &s_polyScratch[q.firstVertex], q.vertexCount * sizeof( PolyVertex ) );
 			firstVertex += q.vertexCount;
 			i++;
-		} while ( i < s_sortedPolys.size() && VK_CanMergePolys( p, s_sortedPolys[i] ) );
+		} while ( i < s_sortedPolys.size() && p.alphaFade == s_sortedPolys[i].alphaFade && VK_CanMergePolys( p, s_sortedPolys[i] ) );
 		s_polyFogged = p.fogged;
 		s_polyFog = p.fog;
 		VK_DrawPolyNow( cmd, p.img, first, firstVertex - first, p.forcedPipeline, p.shaderTime );
@@ -3638,7 +3649,8 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		s_debugCloudsLogsRemaining--;
 		ri.Printf( PRINT_DEVELOPER, "rd-vulkan: RT_CLOUDS entities drawn: %d\n", drawnCloudsCount );
 	}
-	VK_DrawSortedPolys( cmd, sceneFirstVertex );
+	VK_DrawSortedPolys( cmd, sceneFirstVertex, mvp, fd );
+	VK_DrawLateModelDraws( LATE_FADING, mvp, fd );	// if no effect is fading
 }
 
 // Re-pushes a model draw's push constants for the next surface's own state
@@ -4351,7 +4363,16 @@ static std::vector<refEntity_t> s_distortionEntities;
 
 // Model surfaces that rd-vanilla sorts behind the solid ones, in entity
 // order: recorded by VK_DrawGhoul2Entities, drawn by VK_DrawLateModelDraws.
-static std::vector<std::function<void( VkCommandBuffer, const float *, const refdef_t * )>> s_lateModelDraws;
+static std::vector<std::function<void( VkCommandBuffer, const float *, const refdef_t * )>> s_lateModelDraws[LATE_COUNT];
+
+// When a late surface of ent is drawn: fading entities follow every effect
+// that isn't fading itself (R_AddEntitySurfaces' highest sort bit: debris in
+// front of its explosion), those with their own alpha follow everything
+// (RB_RenderDrawSurfList's g_postRenders).
+static vkLateModels_t VK_LateModelGroup( const refEntity_t &ent )
+{
+	return ( ent.renderfx & RF_FORCE_ENT_ALPHA ) ? LATE_POST : ( ent.renderfx & RF_ALPHA_FADE ) ? LATE_FADING : LATE_BLENDED;
+}
 
 static bool VK_EntityFades( const refEntity_t &ent )
 {
@@ -4504,7 +4525,7 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 		const size_t late = std::count_if( model.surfaces.begin(), model.surfaces.end(), isLate );
 		if ( late )
 		{
-			s_lateModelDraws.push_back( [ent]( VkCommandBuffer lateCmd, const float *lateMvp, const refdef_t *lateFd )
+			s_lateModelDraws[VK_LateModelGroup( ent )].push_back( [ent]( VkCommandBuffer lateCmd, const float *lateMvp, const refdef_t *lateFd )
 			{
 				VK_DrawStaticModelEntity( lateCmd, lateMvp, lateFd, ent, VK_NULL_HANDLE, MODEL_LATE );
 			} );
@@ -5533,22 +5554,25 @@ void VK_DrawBurningEntities( void )
 	s_burnGhoulDraws.clear();
 }
 
-void VK_DrawLateModelDraws( const float *mvp, const refdef_t *fd )
+void VK_DrawLateModelDraws( vkLateModels_t group, const float *mvp, const refdef_t *fd )
 {
-	if ( vk.frameActive && !s_lateModelDraws.empty() )
+	if ( vk.frameActive && !vk.glowPass && !s_lateModelDraws[group].empty() )
 	{
-		for ( const auto &draw : s_lateModelDraws )
+		for ( const auto &draw : s_lateModelDraws[group] )
 		{
 			draw( vk.activeCommandBuffer, mvp, fd );
 		}
 		VK_ApplyEntityDepthRange( vk.activeCommandBuffer, 0 );
 	}
-	s_lateModelDraws.clear();
+	s_lateModelDraws[group].clear();
 }
 
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 {
-	s_lateModelDraws.clear();
+	for ( auto &draws : s_lateModelDraws )
+	{
+		draws.clear();
+	}
 	s_burnGhoulDraws.clear();
 	s_solidModelDraws.clear();	// a Com_Error can have left some
 	s_solidModelEntities.clear();
@@ -5890,7 +5914,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			}
 			if ( !lateSurfaces.empty() )
 			{
-				s_lateModelDraws.push_back( [lateSurfaces]( VkCommandBuffer lateCmd, const float *, const refdef_t * )
+				s_lateModelDraws[VK_LateModelGroup( ent )].push_back( [lateSurfaces]( VkCommandBuffer lateCmd, const float *, const refdef_t * )
 				{
 					VK_DrawRecordedGhoulDraws( lateCmd, lateSurfaces );
 				} );
@@ -5902,7 +5926,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				const Ghoul2DrawLod *lod = &drawLod;
 				const WorldVertex *skinned = skinSlot.verts;
 				const int renderfx = ent.renderfx;
-				s_lateModelDraws.push_back( [entityPush, entityLight, lod, skinned, goreDraws, shaderSeconds, renderfx]
+				s_lateModelDraws[VK_LateModelGroup( ent )].push_back( [entityPush, entityLight, lod, skinned, goreDraws, shaderSeconds, renderfx]
 					( VkCommandBuffer lateCmd, const float *, const refdef_t * )
 				{
 					VK_ApplyEntityDepthRange( lateCmd, renderfx );

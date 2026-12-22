@@ -7836,7 +7836,8 @@ The order now follows vanilla's shader sort:
    `VK_RenderSceneView`);
 3. the world's blended surfaces, then those of inline models;
 4. the models' blended surfaces and fading entities (`VK_DrawLateModelDraws`),
-   then polys, sprites and the rest as before.
+   then polys, sprites and the rest as before (fading entities have their own
+   place since, see "The cutscenes compared").
 
 Whether a model surface is late is `VK_ShaderSortsLate`: an explicit `sort`
 behind `seeThrough`, or a blended first stage without `depthWrite`. Late
@@ -8133,7 +8134,7 @@ allocation each would come close to the 4096 a driver must allow with large
 texture mods.
 
 Checked with all 34 maps loaded in one process without a
-restart: at most 422 allocations and 218 MB, and maps reached late look like
+restart: at most 422 allocations and 229 MB, and maps reached late look like
 in a fresh start (0.00 to 1.42). Six maps load in 24 to 25 s (23 s before,
 37 s in rdsp-vanilla), and the frame times are the
 same within 0.1 ms.
@@ -8156,3 +8157,32 @@ wasn't set. **`r_detailtextures 0`** leaves out the stages marked `detail`
 **The HUD has mipmaps.** `RE_RegisterShaderNoMip` keeps them only from plain
 pictures; a scripted shader has them unless it says `nomipmaps`. In a 640x360
 window the HUD's corners differed from vanilla by 5.2, now by 0.03.
+
+## The cutscenes compared
+
+The opening of all 34 maps in both renderers, a picture every two seconds of
+game time (`fixedtime 16`, so the same frame numbers) for a minute, for those
+that run longer for 72 seconds more. Most frames differ from vanilla by less
+than 1. What was wrong:
+
+- **t3_bounty: the explosion had no fireball.** `RE_AddRefEntityToScene` took
+  256 entities, vanilla takes `MAX_REFENTITIES` (2047), and the debris used
+  them up. It could happen in any large fight. The vertex buffers for effects
+  and for 2D (a full console at 1080p) are larger to match.
+- **Its debris was behind the fire.** Fading entities (`RF_ALPHA_FADE`) are
+  sorted behind everything that doesn't fade, effects included, and entities
+  with their own alpha (`RF_FORCE_ENT_ALPHA`) are drawn after the whole list.
+  `VK_DrawLateModelDraws` has a group for each now.
+- **t1_rail: lightning lit the cockpit instead of the sky.** The flash is a fog
+  colour of 200 200 200, which GL clamps to white; unclamped it made near
+  surfaces glow. And as vanilla clears to the fog's colour in every frame, the
+  sky, which is nothing but that, has to flash too.
+
+One difference is kept: near the end of t1_rail's ride the train passes a
+tunnel that is one brush model 6144 units long. rdsp-vanilla shows it almost
+gone in the fog, most of all in its middle; with `r_drawfog 0` it is as bright
+as here. That fits GL fog worked out per vertex, both ends being far away
+(deduced, not proven in the driver); here it is worked out per pixel.
+
+What else remains is timing: some scripts start two or three frames apart, and
+vanilla now and then leaves a single black frame at the end of a cutscene.

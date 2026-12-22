@@ -93,12 +93,13 @@ extern cvar_t *r_DynamicGlow, *r_DynamicGlowPasses, *r_DynamicGlowDelta, *r_Dyna
 // torso" section for the actual fixes). Kept anyway on its own merits.
 #define MAX_VK_WORLD_DESCRIPTOR_SETS 65536
 #define VK_FRAMES_IN_FLIGHT 2
-#define UI_VERTEX_BUFFER_CAPACITY 4096u // quads per frame
+#define UI_VERTEX_BUFFER_CAPACITY 16384u // quads per frame (a full console at 1080p: 16080 characters)
 // Fan-expanded triangle-list vertices per frame across every queued
 // RE_AddPolyToScene poly (see VK_DrawScenePolys, tr_model.cpp) - not a
 // "polys per frame" count like rd-vanilla's MAX_POLYS/MAX_POLYVERTS
-// (tr_local.h in rd-vanilla), a generous scratch-buffer size instead.
-#define POLY_VERTEX_BUFFER_CAPACITY 16384u
+// (tr_local.h in rd-vanilla), a generous scratch-buffer size instead:
+// room for MAX_REFENTITIES sprites and MAX_POLYS polys, several times over.
+#define POLY_VERTEX_BUFFER_CAPACITY 131072u
 // Fan-expanded triangle-list vertices per frame across every weather
 // particle actually drawn this frame (tr_weather.cpp) - sized generously
 // against real preset particle counts (rd-vanilla/tr_WorldEffects.cpp: the
@@ -113,7 +114,7 @@ extern cvar_t *r_DynamicGlow, *r_DynamicGlowPasses, *r_DynamicGlowDelta, *r_Dyna
 #define SPRITE_VERTEX_BUFFER_CAPACITY ( 32768u * 6u )
 // Per-cloud particle count cap - real presets top out at 2000 (rain/
 // heavyrain/acidrain); generous headroom above that for any future preset,
-// same spirit as MAX_SCENE_ENTITIES/MAX_SCENE_POLYS elsewhere in this
+// same spirit as MAX_SCENE_POLYS elsewhere in this
 // renderer (a sane bound, not a measured hard engine limit).
 #define MAX_WEATHER_PARTICLES_PER_CLOUD 4096
 // Fan-expanded triangle-list vertices per frame across every static
@@ -734,7 +735,8 @@ qboolean RE_GetLighting( const vec3_t origin, vec3_t ambientLight, vec3_t direct
 void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd );
 // The blended surfaces and fading entities VK_DrawGhoul2Entities left out:
 // after the world's blended surfaces.
-void VK_DrawLateModelDraws( const float *mvp, const refdef_t *fd );
+enum vkLateModels_t { LATE_BLENDED, LATE_FADING, LATE_POST, LATE_COUNT };
+void VK_DrawLateModelDraws( vkLateModels_t group, const float *mvp, const refdef_t *fd );
 // RF_DISTORTION entities, deferred by VK_DrawGhoul2Entities: last in a scene.
 // Disintegrating characters' burning shell, before the distortion entities.
 void VK_DrawBurningEntities( void );

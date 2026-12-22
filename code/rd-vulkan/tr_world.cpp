@@ -5565,8 +5565,9 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	{
 		VK_DrawGhoul2Entities( mvp, fd );
 		VK_DrawStencilShadows( mvp );
-		VK_DrawLateModelDraws( mvp, fd );
+		VK_DrawLateModelDraws( LATE_BLENDED, mvp, fd );
 		VK_DrawScenePolys( mvp, fd );
+		VK_DrawLateModelDraws( LATE_POST, mvp, fd );
 		VK_DrawBurningEntities();
 		VK_DrawDistortionEntities( mvp, fd, viewport, scissor );
 		VK_DrawDistortionFill( fd, viewport, scissor );
@@ -6554,7 +6555,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		VK_DrawScenePolys( mvp, fd );
 		return;
 	}
-	VK_DrawLateModelDraws( mvp, fd );
+	VK_DrawLateModelDraws( LATE_BLENDED, mvp, fd );
 
 	// Runtime polys (RE_AddPolyToScene) and sprite/oriented-quad entities -
 	// world-space so they use the same mvp directly (no per-entity model
@@ -6570,6 +6571,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	// depth buffer already holds, which is exactly what their own depth-
 	// tested-but-not-depth-writing draw state needs already present.
 	VK_DrawWorldFlares( mvp, fd );
+	VK_DrawLateModelDraws( LATE_POST, mvp, fd );
 
 	// World weather/particle effects (tr_weather.cpp) - same call-site
 	// convention as rd-vanilla's real RE_RenderWorldEffects (tr_scene.cpp:
@@ -6997,11 +6999,18 @@ void VK_GetWorldFogColor( float outColor[3] )
 
 void VK_SetWorldFogColor( const float color[3] )
 {
-	if ( s_globalFogIndex < 0 )
+	if ( s_globalFogIndex < 0 || (size_t)s_globalFogIndex >= s_worldFogs.size() )
 	{
 		return;
 	}
-	s_worldFogs[s_globalFogIndex].color[0] = color[0];
-	s_worldFogs[s_globalFogIndex].color[1] = color[1];
-	s_worldFogs[s_globalFogIndex].color[2] = color[2];
+	// t1_rail's lightning asks for 200 200 200, and GL clamps its fog colour.
+	// rd-vanilla also clears every frame to the fog's colour, so the sky
+	// flashes where that is all there is of it.
+	for ( int k = 0; k < 3; k++ )
+	{
+		const float c = std::max( 0.0f, std::min( color[k], 1.0f ) );
+		s_worldFogs[s_globalFogIndex].color[k] = c;
+		s_skyClearColor[k] = c;
+		vk.clearColor[k] = c;
+	}
 }
