@@ -15,14 +15,14 @@
   "sp_charmenu": {
     "downsample": 4,
     "limits": {
-      "blob": 68,
-      "frac16": 0.00225,
+      "blob": 12,
+      "frac16": 0.002,
       "mean": 0.5
     },
     "noise": {
-      "blob": 27,
-      "frac16": 0.0009,
-      "mean": 0.033133333333333334
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.012766666666666667
     }
   },
   "sp_hoth2_cave": {
@@ -87,7 +87,20 @@
     "noise": {
       "blob": 0,
       "frac16": 0.0,
-      "mean": 0.039466666666666664
+      "mean": 0.0212
+    }
+  },
+  "sp_t1_fatal_lights": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
     }
   },
   "sp_t2_rancor_canyon": {
@@ -234,6 +247,19 @@
     }
   },
   "sp_t2_rancor_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_bounty_lights": {
     "downsample": 4,
     "limits": {
       "blob": 12,
