@@ -377,6 +377,14 @@ add_library(${SPGame} SHARED ${SPGameFiles})
 # Hide symbols not explicitly marked public.
 set_property(TARGET ${SPGame} APPEND PROPERTY COMPILE_OPTIONS ${OPENJK_VISIBILITY_FLAGS})
 
+# The engine unloads this library at every level change, and the game counts on
+# its static data starting over with it (cg_main.cpp's MiscEnts, for one). glibc
+# never unloads a library that has a "unique" symbol, and GCC makes one of every
+# inline variable, such as std::piecewise_construct.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT WIN32)
+	target_compile_options(${SPGame} PRIVATE -fno-gnu-unique)
+endif()
+
 if(NOT MSVC)
 	# remove "lib" prefix for .so/.dylib files
 	set_target_properties(${SPGame} PROPERTIES PREFIX "")
