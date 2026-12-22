@@ -964,6 +964,10 @@ void VK_StageTexMatrix( const vkShaderStage_t &stage, float timeSeconds, const f
 // (R_FindImageFile's mipmap = !shader.noMipMaps); VK_FindImage consults
 // this. Keys are lowercased and extension-less, like VK_IsNoMipImage's.
 static std::unordered_set<std::string> s_noMipImages;
+// Likewise for `nopicmip` (and `nomipmaps`, which implies it): images
+// r_picmip doesn't scale down (R_FindImageFile's allowPicmip =
+// !shader.noPicMip).
+static std::unordered_set<std::string> s_noPicMipImages;
 
 static std::string VK_NoMipImageKey( const char *name )
 {
@@ -978,9 +982,10 @@ static std::string VK_NoMipImageKey( const char *name )
 	return key;
 }
 
-static void VK_RecordNoMipShaderImages( const char *shaderName, const char *bodyStart, const char *bodyEnd )
+static void VK_RecordNoMipShaderImages( std::unordered_set<std::string> &set, const char *shaderName,
+	const char *bodyStart, const char *bodyEnd )
 {
-	s_noMipImages.insert( VK_NoMipImageKey( shaderName ) );
+	set.insert( VK_NoMipImageKey( shaderName ) );
 	std::string body( bodyStart, bodyEnd > bodyStart ? (size_t)( bodyEnd - bodyStart ) : 0 );
 	const char *q = body.c_str();
 	for ( ;; )
@@ -995,7 +1000,7 @@ static void VK_RecordNoMipShaderImages( const char *shaderName, const char *body
 			const char *img = COM_ParseExt( &q, qfalse );
 			if ( img[0] && img[0] != '$' )
 			{
-				s_noMipImages.insert( VK_NoMipImageKey( img ) );
+				set.insert( VK_NoMipImageKey( img ) );
 			}
 		}
 		else if ( !Q_stricmp( tok, "animMap" ) || !Q_stricmp( tok, "clampanimmap" ) || !Q_stricmp( tok, "oneshotanimmap" ) )
@@ -1008,7 +1013,7 @@ static void VK_RecordNoMipShaderImages( const char *shaderName, const char *body
 				{
 					break;
 				}
-				s_noMipImages.insert( VK_NoMipImageKey( img ) );
+				set.insert( VK_NoMipImageKey( img ) );
 			}
 		}
 	}
@@ -1017,6 +1022,11 @@ static void VK_RecordNoMipShaderImages( const char *shaderName, const char *body
 bool VK_IsNoMipImage( const char *name )
 {
 	return name && s_noMipImages.count( VK_NoMipImageKey( name ) ) > 0;
+}
+
+bool VK_IsNoPicMipImage( const char *name )
+{
+	return name && s_noPicMipImages.count( VK_NoMipImageKey( name ) ) > 0;
 }
 
 static void ParseShaderFile( const char *text )
@@ -1044,6 +1054,7 @@ static void ParseShaderFile( const char *text )
 
 		const char *bodyStart = p;
 		bool noMipMaps = false;
+		bool noPicMip = false;
 		int depth = 1;
 		bool inFirstStage = false;
 		bool sawFirstStage = false;
@@ -1126,6 +1137,13 @@ static void ParseShaderFile( const char *text )
 			if ( depth == 1 && !Q_stricmp( tok, "nomipmaps" ) )
 			{
 				noMipMaps = true;
+				noPicMip = true;
+				continue;
+			}
+
+			if ( depth == 1 && !Q_stricmp( tok, "nopicmip" ) )
+			{
+				noPicMip = true;
 				continue;
 			}
 
@@ -1502,7 +1520,11 @@ static void ParseShaderFile( const char *text )
 		}
 		if ( noMipMaps )
 		{
-			VK_RecordNoMipShaderImages( name.c_str(), bodyStart, p );
+			VK_RecordNoMipShaderImages( s_noMipImages, name.c_str(), bodyStart, p );
+		}
+		if ( noPicMip )
+		{
+			VK_RecordNoMipShaderImages( s_noPicMipImages, name.c_str(), bodyStart, p );
 		}
 	}
 

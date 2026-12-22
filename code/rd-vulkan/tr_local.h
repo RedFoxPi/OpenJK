@@ -60,6 +60,7 @@ extern cvar_t *r_lodbias;
 extern cvar_t *r_ghoul2AnimDebug;
 extern cvar_t *r_mapOverBrightBits;
 extern cvar_t *r_dynamiclight;
+extern cvar_t *r_picmip;
 extern cvar_t *r_lodCurveError;
 extern cvar_t *r_DynamicGlow, *r_DynamicGlowPasses, *r_DynamicGlowDelta, *r_DynamicGlowIntensity,
 	*r_DynamicGlowSoft, *r_DynamicGlowWidth, *r_DynamicGlowHeight;
@@ -978,6 +979,7 @@ VkPipeline VK_GetStencilFillPipeline( bool blend, VkBlendFactor src, VkBlendFact
 extern float vk_distortionAlpha, vk_distortionStretch;
 extern qboolean vk_distortionPrePost, vk_distortionNegate;
 VkPipeline VK_GetShadowFinishPipeline( void );
+VkPipeline VK_GetProjectionShadowPipeline( void );
 VkPipeline VK_GetDissolvePipeline( bool imagePass );
 VkPipeline VK_GetGlowPipeline( int mode );
 VkPipelineLayout VK_GetGlowBlurLayout( void );
@@ -1090,6 +1092,7 @@ bool VK_SetTempGlobalFogColor( vec3_t color );
 image_t *VK_FindImage( const char *name, bool allowMipmap = true );
 // A `nomipmaps` shader uses this image (tr_shader.cpp).
 bool VK_IsNoMipImage( const char *name );
+bool VK_IsNoPicMipImage( const char *name );
 image_t *VK_CreateSolidImage( const char *name, byte r, byte g, byte b, byte a );
 // opaqueAlpha: sampled with alpha 1 (a view swizzle) - for screen copies,
 // as vanilla's GL framebuffer has no alpha channel (sdl_window.cpp asks for

@@ -142,6 +142,19 @@
       "mean": 0.0
     }
   },
+  "sp_t2_rancor_projshadows": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
   "sp_t2_rancor_protect": {
     "downsample": 4,
     "limits": {
@@ -208,6 +221,19 @@
     }
   },
   "sp_t3_rift_forcesight": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_rift_picmip": {
     "downsample": 4,
     "limits": {
       "blob": 12,

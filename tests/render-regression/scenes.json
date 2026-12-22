@@ -229,6 +229,22 @@
       "notes": "Inside t2_rancor's black fog tunnel (textures/fogs/fog_black), looking through a wide window into the lit room beyond: the fog volume's own surface is drawn as fog only (WorldSurfaceBatch::fogOnly), which fogs the room seen through it, as vanilla's fog pass on that surface does."
     },
     {
+      "id": "sp_t2_rancor_projshadows",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_shadows": 3, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 120},
+      "notes": "Projected shadows (cg_shadows 3): each opaque surface of the player and the distant NPC flattened onto the floor along the entity's light direction, drawn black (rd-vanilla's projectionShadow)."
+    },
+    {
+      "id": "sp_t3_rift_picmip",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "r_picmip": 2},
+      "notes": "r_picmip 2: world and model textures halved twice before upload, 2D and nopicmip/nomipmaps shaders' images not."
+    },
+    {
       "id": "mp_ctf1_spawn",
       "binary": "mp",
       "map": "ctf1",

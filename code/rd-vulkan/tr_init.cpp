@@ -39,6 +39,7 @@ cvar_t *r_lodbias = nullptr;
 cvar_t *r_ghoul2AnimDebug = nullptr;
 cvar_t *r_mapOverBrightBits = nullptr;
 cvar_t *r_dynamiclight = nullptr;
+cvar_t *r_picmip = nullptr;
 cvar_t *r_DynamicGlow = nullptr;
 cvar_t *r_lodCurveError = nullptr;
 cvar_t *r_DynamicGlowPasses = nullptr;
@@ -1540,7 +1541,7 @@ static std::unordered_map<uint32_t, VkPipeline> s_polyStagePipelines;
 static VkPipeline VK_BuildPolyPipeline( const VkPipelineColorBlendAttachmentState &blendAttachment,
 	const VkPipelineDepthStencilStateCreateInfo *depthStencilOverride = nullptr,
 	VkShaderModule vertModule = VK_NULL_HANDLE, VkShaderModule fragModule = VK_NULL_HANDLE,
-	VkPipelineLayout layout = VK_NULL_HANDLE )
+	VkPipelineLayout layout = VK_NULL_HANDLE, bool polygonOffset = false )
 {
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
@@ -1579,6 +1580,14 @@ static VkPipeline VK_BuildPolyPipeline( const VkPipelineColorBlendAttachmentStat
 	raster.cullMode = VK_CULL_MODE_NONE;
 	raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
 	raster.lineWidth = 1.0f;
+	if ( polygonOffset )
+	{
+		// As the world pipelines' polygonOffset (vanilla's
+		// qglPolygonOffset( -1, -2 )).
+		raster.depthBiasEnable = VK_TRUE;
+		raster.depthBiasSlopeFactor = -1.0f;
+		raster.depthBiasConstantFactor = -2.0f;
+	}
 
 	VkPipelineMultisampleStateCreateInfo multisample = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
 	multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -1763,6 +1772,29 @@ VkPipeline VK_GetGlowPipeline( int mode )
 	{
 		pipeline = VK_BuildPolyPipeline( blendAttachment, &ds );
 	}
+	s_polyStagePipelines[key] = pipeline;
+	return pipeline;
+}
+
+// Projected shadows (cg_shadows 3, rd-vanilla's projectionShadow shader):
+// the flattened models drawn opaque black (blendFunc GL_ONE GL_ZERO, a
+// black colour), depth tested and written, with polygonOffset.
+VkPipeline VK_GetProjectionShadowPipeline( void )
+{
+	const uint32_t key = 0x40000030u;
+	auto it = s_polyStagePipelines.find( key );
+	if ( it != s_polyStagePipelines.end() )
+	{
+		return it->second;
+	}
+	VkPipelineColorBlendAttachmentState blendAttachment = {};
+	blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+	ds.depthTestEnable = VK_TRUE;
+	ds.depthWriteEnable = VK_TRUE;
+	ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	VkPipeline pipeline = VK_BuildPolyPipeline( blendAttachment, &ds, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, true );
 	s_polyStagePipelines[key] = pipeline;
 	return pipeline;
 }
@@ -1973,6 +2005,9 @@ void R_Init( void )
 	// rd-vanilla's switch for dynamic lights (RE_RenderScene drops the
 	// scene's dlights when it is 0).
 	r_dynamiclight = ri.Cvar_Get( "r_dynamiclight", "1", CVAR_ARCHIVE );
+	// rd-vanilla's: halve 3D textures this many times (tr_image.cpp).
+	r_picmip = ri.Cvar_Get( "r_picmip", "0", CVAR_ARCHIVE | CVAR_LATCH );
+	ri.Cvar_CheckRange( r_picmip, 0, 16, qtrue );
 	// Dynamic glow, rd-vanilla's cvars and defaults (off by default).
 	r_DynamicGlow = ri.Cvar_Get( "r_DynamicGlow", "0", CVAR_ARCHIVE_ND );
 	r_lodCurveError = ri.Cvar_Get( "r_lodCurveError", "250", CVAR_ARCHIVE_ND );

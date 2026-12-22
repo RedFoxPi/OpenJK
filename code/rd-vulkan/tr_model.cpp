@@ -3716,10 +3716,83 @@ void VK_DrawDistortionEntities( const float *mvp, const refdef_t *fd, const VkVi
 // ---------------------------------------------------------------------------
 static std::vector<PolyVertex> s_shadowVerts;
 
-static bool VK_StencilShadowsOn( void )
+static cvar_t *VK_ShadowsCvar( void )
 {
 	static cvar_t *cg_shadows = ri.Cvar_Get( "cg_shadows", "1", 0 );	// vanilla's r_shadows
-	return vk.depthHasStencil && cg_shadows->integer == 2;
+	return cg_shadows;
+}
+
+static bool VK_StencilShadowsOn( void )
+{
+	return vk.depthHasStencil && VK_ShadowsCvar()->integer == 2;
+}
+
+// ---------------------------------------------------------------------------
+// Projected shadows (cg_shadows 3): rd-vanilla's projectionShadow surfaces
+// (R_AddGhoulSurfaces adds one per opaque surface of an entity with
+// RF_SHADOW_PLANE) and RB_ProjectionShadowDeform: each vertex, in the
+// model's space, slides along the entity's light direction (also in its
+// space) down onto its shadowPlane, and the flattened surface is drawn
+// solid black. The light is steepened to at least 0.5 against the ground
+// so the shadow stays short. Drawn with the scene's other shadows
+// (VK_DrawStencilShadows).
+// ---------------------------------------------------------------------------
+static std::vector<PolyVertex> s_projShadowVerts;
+
+static bool VK_ProjectionShadowsOn( void )
+{
+	return VK_ShadowsCvar()->integer == 3;
+}
+
+static void VK_AddGhoul2ProjectionShadow( const Ghoul2DrawLod &drawLod, const WorldVertex *verts,
+	const std::vector<char> &visibleSurfaces, const refEntity_t &ent, const float localLightDir[3] )
+{
+	// The entity's light direction in its own space (vanilla's
+	// ent->lightDir, which R_SetupEntityLighting stores model-relative).
+	vec3_t lightDir = { localLightDir[0], localLightDir[1], localLightDir[2] };
+	// World up in the model's space, and the origin's height over the plane.
+	const vec3_t ground = { ent.axis[0][2], ent.axis[1][2], ent.axis[2][2] };
+	const float groundDist = ent.origin[2] - ent.shadowPlane;
+	float d = DotProduct( lightDir, ground );
+	if ( d < 0.5f )
+	{
+		VectorMA( lightDir, 0.5f - d, ground, lightDir );
+		d = DotProduct( lightDir, ground );
+	}
+	d = 1.0f / d;
+	const vec3_t light = { lightDir[0] * d, lightDir[1] * d, lightDir[2] * d };
+	for ( const GhoulSurfaceDraw &surface : drawLod.surfaces )
+	{
+		if ( !surface.shadowCaster || surface.surfIndex < 0 || surface.surfIndex >= (int)visibleSurfaces.size()
+			|| !visibleSurfaces[surface.surfIndex] || surface.firstIndex + surface.indexCount > drawLod.cpuIndices.size() )
+		{
+			continue;
+		}
+		for ( uint32_t t = 0; t < surface.indexCount; t++ )
+		{
+			const float *xyz = verts[drawLod.cpuIndices[surface.firstIndex + t]].pos;
+			const float h = DotProduct( xyz, ground ) + groundDist;
+			const float p[3] = { xyz[0] - light[0] * h, xyz[1] - light[1] * h, xyz[2] - light[2] * h };
+			PolyVertex v = {};
+			for ( int k = 0; k < 3; k++ )
+			{
+				v.pos[k] = ent.origin[k] + p[0] * ent.axis[0][k] + p[1] * ent.axis[1][k] + p[2] * ent.axis[2][k];
+			}
+			// rgbGen wave square 0 0 0 0: black.
+			v.color[3] = 1.0f;
+			s_projShadowVerts.push_back( v );
+		}
+	}
+}
+
+// rd-vanilla's bInShadowRange: an entity farther along the view than
+// r_shadowRange casts no shadow (unless it's the personal model).
+static bool VK_InShadowRange( const refdef_t *fd, const refEntity_t &ent )
+{
+	static cvar_t *r_shadowRange = ri.Cvar_Get( "r_shadowRange", "1000", CVAR_ARCHIVE_ND );
+	vec3_t d;
+	VectorSubtract( ent.origin, fd->vieworg, d );
+	return DotProduct( d, fd->viewaxis[0] ) < r_shadowRange->value;
 }
 
 static void VK_AddGhoul2ShadowVolume( const Ghoul2DrawLod &drawLod, const WorldVertex *verts, const std::vector<char> &visibleSurfaces,
@@ -3781,8 +3854,33 @@ static void VK_AddGhoul2ShadowVolume( const Ghoul2DrawLod &drawLod, const WorldV
 	}
 }
 
+static void VK_DrawProjectionShadows( const float *mvp )
+{
+	if ( s_projShadowVerts.empty() || !vk.frameActive )
+	{
+		s_projShadowVerts.clear();
+		return;
+	}
+	VkCommandBuffer cmd = vk.activeCommandBuffer;
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceSize offset = 0;
+	const VkDeviceSize bytes = sizeof( PolyVertex ) * s_projShadowVerts.size();
+	byte *dst = VK_AllocGoreStream( bytes, &buffer, &offset );
+	memcpy( dst, s_projShadowVerts.data(), bytes );
+	vkPolyPushConstants_t push;
+	VK_PolyPushIdentity( push, mvp );
+	vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetProjectionShadowPipeline() );
+	vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.polyPipelineLayout, 0, 1, &vk.whiteImage->descriptorSet, 0, nullptr );
+	vkCmdBindVertexBuffers( cmd, 0, 1, &buffer, &offset );
+	vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( push ), &push );
+	vkCmdDraw( cmd, (uint32_t)s_projShadowVerts.size(), 1, 0, 0 );
+	vk.lastBoundPipeline = VK_NULL_HANDLE;
+	s_projShadowVerts.clear();
+}
+
 void VK_DrawStencilShadows( const float *mvp )
 {
+	VK_DrawProjectionShadows( mvp );
 	if ( s_shadowVerts.empty() || !vk.frameActive )
 	{
 		s_shadowVerts.clear();
@@ -4454,14 +4552,18 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 		// Stencil shadows are cast even by a personal model (the player's
 		// own body in first person), which is otherwise not drawn - as
 		// vanilla's R_AddGhoulSurfaces adds the shadow surfaces regardless.
-		const bool castShadow = VK_StencilShadowsOn() && ( ent.renderfx & RF_SHADOW_PLANE )
+		const bool inShadowRange = personalModel || VK_InShadowRange( fd, ent );
+		const bool castShadow = VK_StencilShadowsOn() && inShadowRange && ( ent.renderfx & RF_SHADOW_PLANE )
 			&& !( ent.renderfx & ( RF_NOSHADOW | RF_DEPTHHACK ) );
-		if ( personalModel && !castShadow )
+		// Projected shadows likewise, depth-hacked models too.
+		const bool castProjection = !vk.glowPass && VK_ProjectionShadowsOn() && inShadowRange && ( ent.renderfx & RF_SHADOW_PLANE )
+			&& !( ent.renderfx & RF_NOSHADOW );
+		if ( personalModel && !castShadow && !castProjection )
 		{
 			continue;
 		}
 		float shadowLightDir[3] = { 0.0f, 0.0f, 1.0f };
-		if ( castShadow )
+		if ( castShadow || castProjection )
 		{
 			vkWorldPushConstants_t unused = {};
 			VK_SetEntityLightingPush( fd, ent, unused, shadowLightDir );
@@ -4532,6 +4634,10 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 			if ( castShadow )
 			{
 				VK_AddGhoul2ShadowVolume( drawLod, skinSlot.verts, visibleSurfaces, ent, shadowLightDir );
+			}
+			if ( castProjection )
+			{
+				VK_AddGhoul2ProjectionShadow( drawLod, skinSlot.verts, visibleSurfaces, ent, shadowLightDir );
 			}
 			if ( personalModel )
 			{

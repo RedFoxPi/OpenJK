@@ -7177,6 +7177,83 @@ darker than vanilla, 4.31 brighter without the fog surfaces. New reference scene
 `R_MarkFragments` work (the player's blob shadow is drawn now, without
 fog - open point 16), with or without this change.
 
+## Projected shadows (`cg_shadows 3`) and `r_shadowRange`
+
+Vanilla's third shadow mode: `R_AddGhoulSurfaces` adds a second copy of
+every opaque surface of an `RF_SHADOW_PLANE` entity (without
+`RF_NOSHADOW`) with the `projectionShadow` shader, and
+`RB_ProjectionShadowDeform` flattens it. Each vertex, in the model's space,
+slides along the entity's light direction onto the entity's `shadowPlane`.
+The light is first steepened so its dot product with the ground is at
+least 0.5, which keeps the shadow short. The shader draws it solid black,
+opaque, with polygon offset.
+
+rd-vulkan does the same on the CPU from the skinned vertices the stencil
+shadows already use (`VK_AddGhoul2ProjectionShadow`). One detail matters:
+vanilla's `ent->lightDir` is in the model's space
+(`R_SetupEntityLighting` stores it model-relative), and so is the light
+direction `VK_SetEntityLightingPush` returns. A first version turned it
+into world space before projecting, and the shadow went the wrong way,
+under the player's feet. The flattened triangles go to world space and are
+drawn with one opaque pipeline: depth tested and written, depth bias -1/-2
+(vanilla's polygon offset). That happens before the stencil volumes, in
+`VK_DrawStencilShadows`. As in vanilla, a personal model and a depth-hacked
+model cast one too.
+
+**`r_shadowRange`** (vanilla's `bInShadowRange`, default 1000): an entity
+farther along the view direction than this casts no shadow in either mode,
+unless it's the personal model. rd-vulkan didn't have it; stencil shadows
+now use it too.
+
+**Verified** with `cg_shadows 3` against vanilla:
+- t2_rancor: whole frame 0.97 (1.20 while none were drawn). Zoomed in,
+  the player's and the distant NPC's shadows have the same shape and
+  direction as vanilla's.
+- t3_rift: 0.97.
+- `cg_shadows 2` (stencil) on t2_rancor: unchanged, 0.91.
+
+New reference scene `sp_t2_rancor_projshadows`. The same view with
+`cg_shadows 1` fails it (frac16 0.0099/0.0020, blob 231/12).
+
+## `r_picmip`
+
+rd-vulkan ignored `r_picmip`. Vanilla (`Upload32`) halves an image
+`r_picmip` times before upload. This applies to mipmapped images whose
+shader doesn't say `nomipmaps` or `nopicmip`. 2D pics are never mipmapped,
+so they keep their size. Each halving is the 2x2 average of `R_MipMap`.
+
+rd-vulkan now does the same in `VK_FindImage`, with the box filter it
+already uses for mip levels. The shader parser records the images of
+`nopicmip` shaders in a second set, next to the `nomipmaps` one
+(`VK_IsNoPicMipImage`). The cvar matches vanilla's: archived, latched
+(it takes effect on `vid_restart`), range 0 to 16.
+
+**Verified** with `r_picmip 2` against vanilla:
+
+| map | picmip 2 vs 0, vanilla | picmip 2 vs 0, rd-vulkan | vanilla vs rd-vulkan, picmip 0 | vanilla vs rd-vulkan, picmip 2 |
+|---|---|---|---|---|
+| t3_rift | 3.69 | 3.22 | 1.31 | 1.62 |
+| t2_rancor | 1.38 | 1.07 | 0.90 | 1.01 |
+
+The blur is spread the same way over the frame in both. In rd-vulkan the
+change from picmip 0 to 2 is about 12% smaller, but its frames look
+equally blurred. New reference scene `sp_t3_rift_picmip`. The same view at
+`r_picmip 0` fails it (mean 1.72/0.50).
+
+## Log output: the same warnings as vanilla
+
+Every SP reference scene was run in both renderers and their console
+logs compared. rd-vulkan prints no warnings beyond vanilla's:
+- **Missing skins:** the same four skins as vanilla's `RE_RegisterSkin`,
+  the same number of times over the 26 scenes (13, 3, 3 and 1).
+- **Images:** vanilla warns once that it can't find an image for
+  `gfx/hud/forcegem_icon*`; rd-vulkan says nothing there.
+- **`r_vkValidation`:** the line about the validation layer appears only
+  because the harness turns it on.
+
+The "no drawable surfaces" messages and repeated failed model loads of open
+point 5 are gone (see "Failed model loads cached").
+
 ## Game divergence: what's left
 
 The same method as for the explosion (see "Explosion edge"): log every
@@ -7366,10 +7443,8 @@ been done since, see their sections above):
    lights". Fog volumes fog them as in vanilla, and lights on inline
    models are checked.)
 4. (Fixed: t3_rift's crystals - see "Single-stage shaders on models".)
-5. **Log noise:** "no drawable surfaces" for some `model.glm` loads with
-   skin 0, and failed model loads aren't negatively cached. (Failed loads
-   are cached now; the message no longer appears on the test maps - see
-   "Failed model loads cached".)
+5. (Fixed: log noise. The warnings are now the same as vanilla's on every
+   reference scene - see "Log output: the same warnings as vanilla".)
 6. (Done: static MD3 surfaces with one shader draw as one draw call - see
    "Static MD3 draws merged". Instancing would gain little now. Done
    before: PVS culling, see "Sky portals and PVS"; the frame no longer goes
@@ -7436,9 +7511,10 @@ the same).
   EXP2/gradient-texture falloff curve rd-vanilla's real fog uses (a linear
   distance ramp approximates it instead, same simplification as the base
   global-fog work).
-- Shadows: blob shadows (`cg_shadows 1`, cgame's marks) and stencil
-  shadows (`cg_shadows 2`, see "Stencil shadows") are drawn. Projected
-  shadows (`cg_shadows 3`) aren't.
+- (Done: all three shadow modes are drawn now. These are blob shadows
+  (`cg_shadows 1`, cgame's marks), stencil shadows (`cg_shadows 2`, see
+  "Stencil shadows") and projected shadows (`cg_shadows 3`, see
+  "Projected shadows").)
 - (Done since: PVS culling of world surfaces - see "Sky portals and PVS".)
   BSP visibility (PVS) culling. (Back-face culling for world geometry *is*
   implemented now - see "Back-face culling for world geometry" above; the

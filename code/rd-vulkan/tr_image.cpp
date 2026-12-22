@@ -278,10 +278,29 @@ image_t *VK_FindImage( const char *name, bool allowMipmap )
 		return nullptr;
 	}
 
+	const bool mipmap = allowMipmap && !VK_IsNoMipImage( name );
+	// r_picmip, as rd-vanilla's Upload32: a mipmapped image (world, model
+	// and effect textures - not 2D pics, a `nomipmaps` or `nopicmip`
+	// shader's maps) is halved r_picmip times before upload, with the same
+	// 2x2 average as its mipmaps.
+	const byte *data = pic;
+	std::vector<byte> scaled, next;
+	if ( mipmap && r_picmip->integer > 0 && !VK_IsNoPicMipImage( name ) )
+	{
+		for ( int i = 0; i < r_picmip->integer && ( width > 1 || height > 1 ); i++ )
+		{
+			VK_MipMapLevel( data, width, height, next );
+			scaled.swap( next );
+			data = scaled.data();
+			width = std::max( width >> 1, 1 );
+			height = std::max( height >> 1, 1 );
+		}
+	}
+
 	image_t *img = new image_t();
 	img->name = name;
 	img->blendMode = VK_GetShaderBlendMode( name );
-	VK_UploadImage( img, pic, width, height, allowMipmap && !VK_IsNoMipImage( name ) );
+	VK_UploadImage( img, data, width, height, mipmap );
 	R_Free( pic );
 
 	qhandle_t handle = (qhandle_t)vk.images.size();
