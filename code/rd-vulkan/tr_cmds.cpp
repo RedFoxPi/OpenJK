@@ -24,7 +24,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include <SDL.h>
 #include <SDL_vulkan.h>
 #include <vector>
+#include <string>
 #include <chrono>
+#include <time.h>
 
 // ============================================================================
 // 2D draw path - the only thing this first pass of rd-vulkan actually draws.
@@ -413,6 +415,10 @@ void RE_BeginFrame( stereoFrame_t stereoFrame )
 	vk.lastBoundPipeline = VK_NULL_HANDLE;
 }
 
+static bool s_lastFrameValid = false;
+static bool VK_LastFrameWanted( void );
+static void VK_WritePendingScreenshots( void );
+
 void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 {
 	if ( frontEndMsec ) *frontEndMsec = 0;
@@ -435,8 +441,15 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 	vkCmdEndRenderPass( frame.commandBuffer );
 
 	// The render pass finalLayout is TRANSFER_SRC_OPTIMAL (see VK_CreateRenderPass) so the
-	// screenshot readback below and the present-layout transition can both use it directly.
-	VK_CopySwapchainImageToReadback( frame.commandBuffer, swapImage );
+	// copy below and the present-layout transition can both use it directly.
+	if ( VK_LastFrameWanted() )
+	{
+		VK_CopySwapchainImageToReadback( frame.commandBuffer, swapImage );
+	}
+	else
+	{
+		s_lastFrameValid = false; // an older frame isn't the last one
+	}
 
 	VkImageMemoryBarrier presentBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
 	presentBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -479,7 +492,6 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 		ri.Printf( PRINT_WARNING, "rd-vulkan: vkQueuePresentKHR returned %d\n", (int)presentResult );
 	}
 
-	// The readback copy above needs to finish before its memory is read back on the CPU.
 	// No vkQueueWaitIdle here: the next frame is recorded while the GPU
 	// renders this one (VK_FRAMES_IN_FLIGHT; RE_BeginFrame waits on that
 	// frame slot's fence). Waiting here serialized CPU and GPU every frame.
@@ -493,18 +505,26 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 		s_frameStats.endUs += VK_ElapsedUs( endStart );
 		s_frameStats.frames++;
 	}
+	VK_WritePendingScreenshots();
 }
 
 // ============================================================================
 // Screenshot readback
 //
-// Every EndFrame() copies the just-rendered frame into s_lastFrameImage, a
-// device-local image (VK_CopySwapchainImageToReadback): on a GPU that's a
-// copy within video memory. Only when a screenshot or GetScreenShot asks
-// for pixels is that image copied into s_readbackImage, host-visible and
-// linear, and read (VK_FetchLastFrame). Like rd-vanilla's RB_ReadPixels,
-// that's the last frame drawn, at the moment of the request; the frame
-// doesn't cross into host memory otherwise.
+// A presented image belongs to the presentation engine, so whatever may be
+// asked for after a frame has to be copied before it is presented. Doing
+// that for every frame cost 0.5 ms of a 1920x1080 one on an Intel HD 620,
+// so EndFrame() copies only the frames somebody can ask for
+// (VK_LastFrameWanted):
+// - a screenshot command was given: the next frame drawn is written, as the
+//   last one is gone;
+// - the frame shows a video: when a video in the game ends, the screen
+//   dissolves from its last picture (RE_InitDissolve);
+// - r_keepLastFrame 1: every frame. A screenshot is then the last frame
+//   drawn, written at once, as in rd-vanilla. The capture scripts need it:
+//   they run "screenshot_png" and "quit" in the same frame.
+// The copy goes into s_lastFrameImage, device-local; only a request copies
+// that into s_readbackImage, host-visible and linear (VK_FetchLastFrame).
 // ============================================================================
 
 static VkImage s_readbackImage = VK_NULL_HANDLE;
@@ -514,7 +534,6 @@ static VkSubresourceLayout s_readbackLayout = {};
 static bool s_readbackIsBGRA = true;
 static VkImage s_lastFrameImage = VK_NULL_HANDLE;
 static VkDeviceMemory s_lastFrameMemory = VK_NULL_HANDLE;
-static bool s_lastFrameValid = false;
 
 static void VK_CreateReadbackImage( void )
 {
@@ -631,14 +650,14 @@ void VK_CopySwapchainImageToReadback( VkCommandBuffer cmd, VkImage swapImage )
 }
 
 // The last frame drawn into the host-visible s_readbackImage, for reading
-// with VK_ReadbackPixelRGB. False before any frame was drawn.
+// with VK_ReadbackPixelRGB. False if it wasn't kept (VK_LastFrameWanted).
 static bool VK_FetchLastFrame( void )
 {
-	vkQueueWaitIdle( vk.graphicsQueue );
 	if ( !s_lastFrameValid || !s_readbackMapped )
 	{
 		return false;
 	}
+	vkQueueWaitIdle( vk.graphicsQueue );
 	VkCommandBuffer cmd = VK_BeginOneShotCommands();
 
 	VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
@@ -732,59 +751,197 @@ static void VK_ReadbackPixelRGB( uint32_t x, uint32_t y, byte out[3] )
 	}
 }
 
-static void R_ScreenshotFilename( char *buf, int bufSize, const char *ext )
+// Screenshot commands, as rd-vanilla's tr_init.cpp: "screenshot" (JPEG),
+// "screenshot_png" and "screenshot_tga", each with an optional file name,
+// "silent" or "levelshot".
+enum screenshotType_t { SCREENSHOT_JPG, SCREENSHOT_PNG, SCREENSHOT_TGA, SCREENSHOT_LEVEL };
+struct PendingScreenshot
 {
-	Com_sprintf( buf, bufSize, "screenshots/vkshot%s", ext );
+	std::string name;
+	screenshotType_t type;
+	bool silent;
+};
+static std::vector<PendingScreenshot> s_pendingScreenshots;
+
+static bool VK_LastFrameWanted( void )
+{
+	static cvar_t *r_keepLastFrame = ri.Cvar_Get( "r_keepLastFrame", "0", 0 );
+	const bool video = vk.videoDrawn;
+	vk.videoDrawn = false;
+	return video || r_keepLastFrame->integer || !s_pendingScreenshots.empty();
+}
+
+// An uncompressed TGA from RGB rows, bottom row first.
+static void R_WriteTGA( const char *name, const byte *rgb, int w, int h )
+{
+	std::vector<byte> file( 18 + (size_t)w * h * 3, 0 );
+	file[2] = 2; // uncompressed type
+	file[12] = w & 255;
+	file[13] = w >> 8;
+	file[14] = h & 255;
+	file[15] = h >> 8;
+	file[16] = 24; // pixel size
+	for ( size_t i = 0; i < (size_t)w * h * 3; i += 3 )
+	{
+		file[18 + i] = rgb[i + 2];
+		file[19 + i] = rgb[i + 1];
+		file[20 + i] = rgb[i];
+	}
+	ri.FS_WriteFile( name, file.data(), (int)file.size() );
+}
+
+// The last frame into a file. False if it wasn't kept.
+static bool R_WriteScreenshot( const PendingScreenshot &shot )
+{
+	if ( !VK_FetchLastFrame() )
+	{
+		return false;
+	}
+	const uint32_t w = vk.swapchainExtent.width, h = vk.swapchainExtent.height;
+	// Bottom row first, GL's order, which the file writers expect.
+	std::vector<byte> rgb( (size_t)w * h * 3 );
+	for ( uint32_t y = 0; y < h; y++ )
+	{
+		for ( uint32_t x = 0; x < w; x++ )
+		{
+			VK_ReadbackPixelRGB( x, h - 1 - y, &rgb[( (size_t)y * w + x ) * 3] );
+		}
+	}
+
+	switch ( shot.type )
+	{
+	case SCREENSHOT_JPG:
+	{
+		cvar_t *r_screenshotJpegQuality = ri.Cvar_Get( "r_screenshotJpegQuality", "95", CVAR_ARCHIVE_ND );
+		RE_SaveJPG( shot.name.c_str(), Com_Clampi( 10, 100, r_screenshotJpegQuality->integer ), w, h, rgb.data(), 0 );
+		break;
+	}
+	case SCREENSHOT_PNG:
+		RE_SavePNG( shot.name.c_str(), rgb.data(), w, h, 3 );
+		break;
+	case SCREENSHOT_TGA:
+		R_WriteTGA( shot.name.c_str(), rgb.data(), w, h );
+		break;
+	case SCREENSHOT_LEVEL:
+	{
+		// R_LevelShot: 256x256, the average of 4x3 samples per pixel.
+		const int size = 256;
+		const float xScale = w / ( 4.0f * size ), yScale = h / ( 3.0f * size );
+		std::vector<byte> level( size * size * 3 );
+		for ( int y = 0; y < size; y++ )
+		{
+			for ( int x = 0; x < size; x++ )
+			{
+				int sum[3] = { 0, 0, 0 };
+				for ( int s = 0; s < 12; s++ )
+				{
+					const byte *src = &rgb[3 * ( (size_t)w * (int)( ( y * 3 + s / 4 ) * yScale ) + (int)( ( x * 4 + s % 4 ) * xScale ) )];
+					sum[0] += src[0];
+					sum[1] += src[1];
+					sum[2] += src[2];
+				}
+				for ( int c = 0; c < 3; c++ )
+				{
+					level[( y * size + x ) * 3 + c] = (byte)( sum[c] / 12 );
+				}
+			}
+		}
+		R_WriteTGA( shot.name.c_str(), level.data(), size, size );
+		break;
+	}
+	}
+	if ( !shot.silent )
+	{
+		Com_Printf( "Wrote %s\n", shot.name.c_str() );
+	}
+	return true;
+}
+
+static void VK_WritePendingScreenshots( void )
+{
+	if ( s_pendingScreenshots.empty() )
+	{
+		return;
+	}
+	// Emptied first: an error while writing must not repeat every frame.
+	std::vector<PendingScreenshot> shots;
+	shots.swap( s_pendingScreenshots );
+	for ( const PendingScreenshot &shot : shots )
+	{
+		if ( !R_WriteScreenshot( shot ) )
+		{
+			Com_Printf( "ScreenShot: couldn't read the frame for %s\n", shot.name.c_str() );
+		}
+	}
+}
+
+static void R_ScreenShot( screenshotType_t type, const char *ext )
+{
+	PendingScreenshot shot;
+	shot.type = type;
+	shot.silent = !strcmp( ri.Cmd_Argv( 1 ), "silent" );
+	if ( !strcmp( ri.Cmd_Argv( 1 ), "levelshot" ) )
+	{
+		const char *map = VK_GetWorldBaseName();
+		if ( !map[0] )
+		{
+			Com_Printf( "ScreenShot: no map is loaded\n" );
+			return;
+		}
+		shot.type = SCREENSHOT_LEVEL;
+		shot.name = std::string( "levelshots/" ) + map + ".tga";
+	}
+	else if ( ri.Cmd_Argc() == 2 && !shot.silent )
+	{
+		shot.name = std::string( "screenshots/" ) + ri.Cmd_Argv( 1 ) + ext;
+	}
+	else
+	{
+		time_t rawtime;
+		char timeStr[32] = { 0 };
+		time( &rawtime );
+		strftime( timeStr, sizeof( timeStr ), "%Y-%m-%d_%H-%M-%S", localtime( &rawtime ) );
+		shot.name = std::string( "screenshots/shot" ) + timeStr + ext;
+		if ( ri.FS_FileExists( shot.name.c_str() ) )
+		{
+			Com_Printf( "ScreenShot: Couldn't create a file\n" );
+			return;
+		}
+	}
+	// At once if the last frame was kept, otherwise with the next frame.
+	if ( !R_WriteScreenshot( shot ) )
+	{
+		s_pendingScreenshots.push_back( shot );
+	}
+}
+
+void R_ScreenShot_f( void )
+{
+	R_ScreenShot( SCREENSHOT_JPG, ".jpg" );
 }
 
 void R_ScreenShotPNG_f( void )
 {
-	if ( !VK_FetchLastFrame() )
-	{
-		Com_Printf( "ScreenShot: no frame has been rendered yet\n" );
-		return;
-	}
-
-	char checkname[MAX_OSPATH] = { 0 };
-	qboolean silent = qfalse;
-
-	if ( !strcmp( ri.Cmd_Argv( 1 ), "silent" ) )
-		silent = qtrue;
-
-	if ( ri.Cmd_Argc() == 2 && !silent )
-	{
-		Com_sprintf( checkname, sizeof( checkname ), "screenshots/%s.png", ri.Cmd_Argv( 1 ) );
-	}
-	else
-	{
-		R_ScreenshotFilename( checkname, sizeof( checkname ), ".png" );
-	}
-
-	uint32_t w = vk.swapchainExtent.width, h = vk.swapchainExtent.height;
-	std::vector<byte> rgb( (size_t)w * h * 3 );
-
-	// RE_SavePNG expects row 0 = bottom of the image (it flips internally,
-	// matching GL's bottom-up screen readback convention), so feed it rows
-	// in that order even though our source is top-down.
-	for ( uint32_t y = 0; y < h; y++ )
-	{
-		uint32_t srcY = h - 1 - y;
-		for ( uint32_t x = 0; x < w; x++ )
-		{
-			VK_ReadbackPixelRGB( x, srcY, &rgb[(size_t)(y * w + x) * 3] );
-		}
-	}
-
-	RE_SavePNG( checkname, rgb.data(), w, h, 3 );
-
-	if ( !silent )
-		Com_Printf( "Wrote %s\n", checkname );
+	R_ScreenShot( SCREENSHOT_PNG, ".png" );
 }
 
+void R_ScreenShotTGA_f( void )
+{
+	R_ScreenShot( SCREENSHOT_TGA, ".tga" );
+}
+
+// The client keeps this picture for Jedi Outcast's savegames and for a cgame
+// call Jedi Academy doesn't use; here nothing ever shows it. Black unless
+// the last frame was kept.
 void RE_GetScreenShot( byte *buffer, int w, int h )
 {
-	if ( w <= 0 || h <= 0 || !VK_FetchLastFrame() )
+	if ( w <= 0 || h <= 0 )
 	{
+		return;
+	}
+	if ( !VK_FetchLastFrame() )
+	{
+		memset( buffer, 0, (size_t)w * h * 3 );
 		return;
 	}
 

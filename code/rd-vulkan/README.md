@@ -6435,21 +6435,36 @@ That looked like a missing body in rd-vulkan. `capture.py` now sets
 
 ## Screenshot readback on demand
 
-Every frame was copied into a host-visible, linear image so that
-`screenshot`/`screenshot_png` and `GetScreenShot` (save thumbnails, the
-loading screen) could read it at any moment. On a discrete GPU that's the
-whole frame over PCIe every frame - 2 MB at 800x600, 33 MB at 4K.
+A presented image belongs to the presentation engine, so a frame that may
+be read later has to be copied before it is shown. rd-vulkan did that for
+every frame (first into host memory, later within video memory). At
+1920x1080 on an Intel HD 620 the copy still cost 0.4 to 0.6 ms a frame.
 
-Now the per-frame copy goes into a device-local image (a copy within video
-memory), and only a request copies that image into the host-visible one
-and waits for it (`VK_FetchLastFrame`, tr_cmds.cpp). The semantics are
-unchanged and match rd-vanilla's `RB_ReadPixels`: the last frame drawn, at
-the moment of the request. That matters for scripts such as the capture
-harness, which runs `screenshot_png` and `quit` in the same frame.
+Now only the frames somebody can ask for are copied (`VK_LastFrameWanted`,
+tr_cmds.cpp):
+- **A screenshot command was given.** The next frame drawn is written; in
+  vanilla it is the last one drawn.
+- **The frame shows a video.** When a video in the game ends, the screen
+  dissolves from its last picture (`RE_InitDissolve`).
+- **`r_keepLastFrame 1`** (default 0): every frame, and screenshots are
+  written at once. The capture scripts set it, as they run `screenshot_png`
+  and `quit` in the same frame.
 
-**Verified:** the 14 reference scenes pass (they're captured through this
-path), and save/load gives the same picture and save file as before. The
-gain can't be measured here: lavapipe's "video memory" is host memory.
+Two users of the last frame get nothing without `r_keepLastFrame`:
+- `GetScreenShot` returns black. In Jedi Academy nothing shows its picture:
+  the savegame pictures are Jedi Outcast code (`JK2_MODE`).
+- `endscreendissolve`, which a level script can trigger at any time, skips
+  the dissolve. None of the game's 1038 script files uses it; a mod could.
+
+The screenshot commands are vanilla's now: `screenshot` (JPEG,
+`r_screenshotJpegQuality`) and `screenshot_tga` were missing, `levelshot`
+too, and unnamed screenshots overwrote one file instead of being named by
+date and time.
+
+**Verified:** every command writes the same kind of file as vanilla, with
+the same picture (mean difference 0.28 to 0.83 on t2_rancor); the dissolve
+after a video in the game still starts from the video's last picture; no
+validation messages.
 
 ## Sky portals and PVS
 

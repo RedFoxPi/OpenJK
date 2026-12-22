@@ -556,6 +556,7 @@ typedef struct
 	uint32_t currentSwapchainImage = 0;
 	VkCommandBuffer activeCommandBuffer = VK_NULL_HANDLE;
 	bool frameActive = false;
+	bool videoDrawn = false; // this frame shows a video (RE_DrawStretchRaw)
 
 	float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 	float drawColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -1153,7 +1154,10 @@ void RE_SetColor( const float *rgba );
 void RE_BeginFrame( stereoFrame_t stereoFrame );
 void RE_EndFrame( int *frontEndMsec, int *backEndMsec );
 void RE_GetScreenShot( byte *buffer, int w, int h );
+void R_ScreenShot_f( void );
 void R_ScreenShotPNG_f( void );
+void R_ScreenShotTGA_f( void );
+const char *VK_GetWorldBaseName( void ); // "yavin1"; empty without a map
 void VK_DestroyReadbackImage( void );
 // Real swapchain recreation - see this function's own comment (tr_init.cpp)
 // for the exact frozen-rendering bug it fixes and RE_BeginFrame's own

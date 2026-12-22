@@ -3429,9 +3429,17 @@ static bool VK_ProjectSky( const float eye[3], const float planes[6][4], int fir
 	return any;
 }
 
+static char s_worldBaseName[MAX_QPATH];
+
+const char *VK_GetWorldBaseName( void )
+{
+	return s_worldBaseName;
+}
+
 void RE_LoadWorldMap( const char *name )
 {
 	VK_ShutdownWorld();
+	COM_StripExtension( COM_SkipPath( const_cast<char *>( name ) ), s_worldBaseName, sizeof( s_worldBaseName ) );
 
 	void *buffer = nullptr;
 	long len = ri.FS_ReadFile( name, &buffer );

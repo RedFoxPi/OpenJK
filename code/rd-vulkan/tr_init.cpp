@@ -2508,6 +2508,7 @@ void RE_DrawStretchRaw( int x, int y, int w, int h, int cols, int rows, const by
 	{
 		return;
 	}
+	vk.videoDrawn = true; // see VK_LastFrameWanted
 	RE_UploadCinematic( cols, rows, data, client, dirty );
 	const qhandle_t handle = VK_GetScratchHandle( client );
 	float savedColor[4];
@@ -2673,7 +2674,9 @@ bool R_SetTempGlobalFogColor( vec3_t color ) { return VK_SetTempGlobalFogColor( 
 // it's implemented but unverified against this renderer's own test maps.
 void RE_SetRangedFog( float dist ) { VK_SetRangedFog( dist ); }
 
+void R_ScreenShot_f( void );
 void R_ScreenShotPNG_f( void );
+void R_ScreenShotTGA_f( void );
 
 // ============================================================================
 // Ghoul2 - every G2API_* entry point, and TheGhoul2InfoArray, is rd-vanilla's
@@ -2701,7 +2704,9 @@ typedef struct
 } consoleCommand_t;
 
 static consoleCommand_t commands[] = {
+	{ "screenshot", R_ScreenShot_f },
 	{ "screenshot_png", R_ScreenShotPNG_f },
+	{ "screenshot_tga", R_ScreenShotTGA_f },
 };
 static const size_t numCommands = ARRAY_LEN( commands );
 

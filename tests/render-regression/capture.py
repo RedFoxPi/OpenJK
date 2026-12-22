@@ -84,6 +84,10 @@ def build_args(scene: dict, basepath: Path, homepath: Path, renderer: str | None
         # rd-vulkan's Khronos validation layer, if installed (off by
         # default, it costs half the frame rate); other renderers ignore it.
         "+set", "r_vkValidation", "1",
+        # rd-vulkan keeps a copy of the last frame only when asked to;
+        # without it, the screenshot would be written with a next frame,
+        # which "quit" right after it never lets happen.
+        "+set", "r_keepLastFrame", "1",
         "+set", "cg_draw2D", "0" if scene.get("map") else "1",
         # Same game rand() seed every run (server/sv_game.cpp) - AI, idle
         # animations and weather would otherwise differ between captures.
