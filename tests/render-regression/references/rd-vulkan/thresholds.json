@@ -77,6 +77,19 @@
       "mean": 0.0
     }
   },
+  "sp_kor2_tomb": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
   "sp_menu": {
     "downsample": 8,
     "limits": {
@@ -88,6 +101,19 @@
       "blob": 0,
       "frac16": 0.0,
       "mean": 0.0212
+    }
+  },
+  "sp_t1_fatal_generator": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
     }
   },
   "sp_t1_fatal_lights": {
@@ -416,6 +442,19 @@
     }
   },
   "sp_yavin1b_portal": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_yavin2_ruins": {
     "downsample": 4,
     "limits": {
       "blob": 12,

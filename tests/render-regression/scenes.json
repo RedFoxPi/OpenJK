@@ -36,6 +36,33 @@
       "notes": "Jungle/temple exterior. Vegetation (alpha-tested foliage), large outdoor sky, likely water."
     },
     {
+      "id": "sp_yavin2_ruins",
+      "binary": "sp",
+      "map": "yavin2",
+      "wait_ms": 1500,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0},
+      "script": ["exitview", "waittime 1500", "timescale 1", "seta skippingCinematic 0", "waittime 500", "notarget", "god", "noclip", "setviewpos 482 5600 87 -158", "waittime 1500"],
+      "notes": "Jungle ruins in the rain: a sky portal behind solid surfaces, tree models with bark and alpha-tested leaves, grass surface sprites, rain."
+    },
+    {
+      "id": "sp_kor2_tomb",
+      "binary": "sp",
+      "map": "kor2",
+      "wait_ms": 1500,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0},
+      "script": ["exitview", "waittime 1500", "timescale 1", "seta skippingCinematic 0", "waittime 500", "notarget", "god", "noclip", "setviewpos 6972 5912 -3787 -96", "waittime 1500"],
+      "notes": "Korriban: sand, wreck models and large vertex-lit walls."
+    },
+    {
+      "id": "sp_t1_fatal_generator",
+      "binary": "sp",
+      "map": "t1_fatal",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0},
+      "script": ["exitview", "waittime 4000", "exitview", "waittime 4000", "timescale 1", "seta skippingCinematic 0", "waittime 1000", "notarget", "god", "noclip", "setviewpos 424 32 4289 180", "waittime 1500"],
+      "notes": "An animated MD3 model 2.75 times its size: vertex animation, and directed light and highlights that grow with the scale; walls whose two stages share one vertex colour."
+    },
+    {
       "id": "sp_vjun1_spawn",
       "binary": "sp",
       "map": "vjun1",

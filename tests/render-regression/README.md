@@ -139,7 +139,7 @@ failure in a single scene can still be a capture flake (a view that
 hadn't fully settled once). Re-run `check` before investigating; a real
 regression fails again, in the same place.
 
-**Scenes for newer rd-vulkan features** (33 SP scenes now): a sky portal
+**Scenes for newer rd-vulkan features** (36 SP scenes now): a sky portal
 (`sp_yavin1b_portal`), the force push refraction (`sp_t3_rift_push`),
 stencil shadows (`sp_t2_rancor_shadows`), the character menu's 3D model
 (`sp_charmenu`), save and load in one run (`sp_t3_rift_saveload`), three
@@ -166,6 +166,10 @@ the build before the fix, which drew it invisible, fails it (blob 30/12).
 Fog volume surfaces (`sp_t2_rancor_fogtunnel`, inside t2_rancor's black
 fog tunnel looking through a window): the build that skips them fails it
 (mean 2.88/0.50, blob 273/12).
+Two more maps (`sp_yavin2_ruins`, `sp_kor2_tomb`) and an animated, enlarged MD3
+(`sp_t1_fatal_generator`: vertex animation, and light that grows with a model's
+scale). These wait for the maps' opening cutscenes to be skipped, which makes
+them the slowest scenes: 1.5 to 2 minutes each on lavapipe with three running.
 Projected shadows (`sp_t2_rancor_projshadows`, `cg_shadows 3`): the same
 view with `cg_shadows 1` fails it (frac16 0.0099/0.0020, blob 231/12).
 `r_picmip` (`sp_t3_rift_picmip`, `r_picmip 2`): the same view at 0 fails
