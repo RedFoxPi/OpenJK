@@ -8047,3 +8047,36 @@ Speed trail and cloaking are level or closer, debris is the same. No validation
 messages. At 1080p yavin1 went from 7.76 to 7.27 ms (vanilla 7.72), presumably as models
 now hide blended surfaces behind them; t2_rancor (2.70, 2.64) and t3_bounty
 (4.38, 4.40) didn't change.
+
+## Several light styles in one pass
+
+A wall with several light styles took a pass for its lightmap, one for each
+further style that's lit, and one for the texture. That made t3_bounty slower
+than vanilla. Now such a wall is one pass (`world_styles.vert/frag`): the
+texture times the sum of up to four lightmaps, each in its style's current
+colour.
+
+- **Which walls:** a plain `$lightmap` stage, then a texture multiplied onto it,
+  or no shader script (`VK_SumsLightStyles`): 910 of t3_bounty's 977 such
+  surfaces, 557 of kor2's 604. The others keep their passes. With the texture
+  first, vanilla adds the further styles after it, which is another picture.
+- **Same result:** each lightmap's share is rounded to 8 bits and the sum
+  clamped, as the framebuffer does between passes.
+- **Data:** the further lightmaps are descriptor set 1. Their coordinates come
+  from the vertex copies `VK_PlaceStyledSurfaces` makes anyway, bound as vertex
+  bindings 1-3. The colours are push constants (`turb`, `ambientPacked`).
+- **Fog:** hardware fog fades each of vanilla's stages in its own colour; a fog
+  volume's is laid over the finished surface. rd-vulkan's separate passes did
+  the first for both, so these walls stayed grey through the light
+  amplification goggles, where vanilla's are orange. Shaders still drawn in
+  several passes that multiply (the "others" above, two multiplied images)
+  still have that fault.
+
+**Verified:** 14 views on t3_bounty, t1_fatal, kor2, t3_stamp and kor1 differ
+from the separate passes by at most 2 of 255; lights switched by `use <target>`
+match vanilla in each state (0.01 - 0.12); a saber's light on these walls
+0.05 - 0.25. Through the goggles, mean difference to vanilla on t3_bounty 36.67
+before, 0.71 now, t1_fatal 41.57 and 0.70. No validation messages. At 1920x1080
+(Intel HD 620, median ms per frame, before / after / vanilla): t3_bounty
+4.35 / 3.06 / 4.23, kor2 6.02 / 5.96 / 6.06, t2_rancor (no such walls)
+2.71 / 2.70 / 9.26.

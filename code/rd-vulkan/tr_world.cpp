@@ -41,6 +41,7 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "../server/exe_headers.h"
 
 #include "tr_local.h"
+#include <array>
 #include <algorithm>
 #include <map>
 #include <tuple>
@@ -225,6 +226,10 @@ struct WorldSurfaceBatch
 	// further on). -1 and 0 for everything else.
 	int lightStyle = -1;
 	int styleLayer = 0;
+	// Several light styles summed in one pass (VK_SumsLightStyles): the
+	// lightmaps of the further styles, and those styles (-1: none).
+	VkDescriptorSet styleSet = VK_NULL_HANDLE;
+	int sumStyles[MAXLIGHTMAPS - 1] = { -1, -1, -1 };
 	// LUMP_MODELS index of the surface's inline model; 0 = the world.
 	// Inline model batches aren't drawn by the world pass but per entity
 	// (VK_DrawBrushEntities), in the entity's frame.
@@ -453,6 +458,8 @@ static std::vector<WorldSpriteGroup> s_spriteGroups;
 // usage by each shader's stage count. Cleared with the pool
 // (VK_ShutdownWorld).
 static std::map<std::tuple<image_t *, image_t *, bool>, VkDescriptorSet> s_stageDescriptorSets;
+// The same for WorldSurfaceBatch::styleSet, by its lightmaps.
+static std::map<std::array<image_t *, MAXLIGHTMAPS - 1>, VkDescriptorSet> s_styleDescriptorSets;
 
 static VkBuffer s_worldVertexBuffer = VK_NULL_HANDLE;
 static VkDeviceMemory s_worldVertexBufferMemory = VK_NULL_HANDLE;
@@ -702,6 +709,7 @@ void VK_ShutdownWorld( void )
 	// vkFreeDescriptorSets calls aren't valid on it anyway).
 	if ( vk.worldDescriptorPool ) vkResetDescriptorPool( vk.device, vk.worldDescriptorPool, 0 );
 	s_stageDescriptorSets.clear();
+	s_styleDescriptorSets.clear();
 	s_spriteGroups.clear();
 	s_deformGroups.clear();
 	s_styledVertices.clear();
@@ -1996,6 +2004,12 @@ static int VK_StageFogOverride( const WorldStagePass &pass, int index, bool next
 	return 0;
 }
 
+static image_t *VK_StyleLightmap( const dsurface_t &surf, int k )
+{
+	const int num = surf.lightmapStyles[k] < LS_UNUSED ? surf.lightmapNum[k] : -1;
+	return num >= 0 && (size_t)num < s_lightmapImages.size() ? s_lightmapImages[num] : s_whiteLightmap;
+}
+
 // rd-vanilla's FinishShader for a surface with several light styles: after
 // the shader's (first) lightmap stage, one more per further style, added on
 // top in the style's current colour (CGEN_LIGHTMAPSTYLE). A style without a
@@ -2025,8 +2039,7 @@ static void VK_AddLightStylePasses( const dsurface_t &surf, std::vector<WorldSta
 			pass.index = -1;
 			pass.styleLayer = k;
 			pass.lightStyle = surf.lightmapStyles[k];
-			const int num = surf.lightmapNum[k];
-			pass.styleImage = num >= 0 && (size_t)num < s_lightmapImages.size() ? s_lightmapImages[num] : s_whiteLightmap;
+			pass.styleImage = VK_StyleLightmap( surf, k );
 			passes.insert( passes.begin() + p + k, pass );
 		}
 		return;
@@ -2073,6 +2086,58 @@ static bool VK_CollapsesWithLightmap( const std::vector<WorldStagePass> &passes 
 	}
 	// Waves would have to be equal too; no shader has a pair of them.
 	return a.rgbGen != STAGECOLOR_WAVE && a.alphaGen != STAGECOLOR_WAVE;
+}
+
+// Whether a surface with several light styles can be drawn in one pass,
+// texture * sum of its lightmaps (world_styles.frag), in place of a stage per
+// style (VK_AddLightStylePasses): a plain lightmap, then a texture multiplied
+// onto it. The passes are the shader's own. The other way round vanilla adds
+// the further styles after the texture, which is another picture.
+static bool VK_SumsLightStyles( const char *shaderName, const std::vector<WorldStagePass> &passes )
+{
+	if ( !VK_CollapsesWithLightmap( passes ) || VK_GetShaderDeforms( shaderName ) )
+	{
+		return false;
+	}
+	const vkShaderStage_t &lightmap = *passes[0].stage, &image = *passes[1].stage;
+	return lightmap.mapType == STAGEMAP_LIGHTMAP && !passes[0].blend && image.srcBlend == VK_BLEND_FACTOR_DST_COLOR &&
+		lightmap.rgbGen == STAGECOLOR_IDENTITY && image.alphaFunc == 0 && !image.glow && passes[1].frames.size() == 1 &&
+		!image.tcGenEnvironment && !image.tcGenLightmap && image.turbAmplitude == 0.0f;
+}
+
+static VkDescriptorSet VK_GetStyleDescriptorSet( const dsurface_t &surf )
+{
+	std::array<image_t *, MAXLIGHTMAPS - 1> images;
+	for ( int k = 1; k < MAXLIGHTMAPS; k++ )
+	{
+		images[k - 1] = VK_StyleLightmap( surf, k );
+	}
+	VkDescriptorSet &set = s_styleDescriptorSets[images];
+	if ( set )
+	{
+		return set;
+	}
+	VkDescriptorSetAllocateInfo alloc = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	alloc.descriptorPool = vk.worldDescriptorPool;
+	alloc.descriptorSetCount = 1;
+	alloc.pSetLayouts = &vk.styleDescriptorSetLayout;
+	VK_Check( vkAllocateDescriptorSets( vk.device, &alloc, &set ), "vkAllocateDescriptorSets (light styles)" );
+	VkDescriptorImageInfo infos[MAXLIGHTMAPS - 1] = {};
+	VkWriteDescriptorSet writes[MAXLIGHTMAPS - 1] = {};
+	for ( int k = 0; k < MAXLIGHTMAPS - 1; k++ )
+	{
+		infos[k].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		infos[k].imageView = images[k]->view;
+		infos[k].sampler = images[k]->mipLevels > 1 ? vk.worldSampler : vk.worldSamplerNoMip;
+		writes[k] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+		writes[k].dstSet = set;
+		writes[k].dstBinding = k;
+		writes[k].descriptorCount = 1;
+		writes[k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writes[k].pImageInfo = &infos[k];
+	}
+	vkUpdateDescriptorSets( vk.device, MAXLIGHTMAPS - 1, writes, 0, nullptr );
+	return set;
 }
 
 static VkDescriptorSet VK_GetStageDescriptorSet( image_t *diffuse, image_t *lightmap, bool clamp )
@@ -2918,10 +2983,11 @@ static image_t *VK_WorldDlightImage( const std::vector<WorldStagePass> &passes, 
 // WorldSurfaceBatch's multi-stage fields. lightmap is the surface's own
 // lightmap image (s_whiteLightmap without one). lightStyles: it has more
 // than one light style, so vanilla has a stage for each of them between the
-// lightmap and the image, and collapses nothing.
+// lightmap and the image, and collapses nothing. summed: that surface when
+// VK_SumsLightStyles, the passes being without those stages; else null.
 static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, const char *shaderName, int groupId,
 	uint32_t firstIndex, uint32_t indexCount, const float mins[3], const float maxs[3], int fogIndex, image_t *lightmap,
-	bool lightStyles )
+	bool lightStyles, const dsurface_t *summed )
 {
 	const bool twoSided = VK_GetShaderTwoSided( shaderName );
 	const bool polygonOffset = VK_GetShaderPolygonOffset( shaderName );
@@ -2932,7 +2998,7 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		( first.stage->srcBlend == VK_BLEND_FACTOR_ONE && first.stage->dstBlend == VK_BLEND_FACTOR_ONE ) ? BLEND_ADDITIVE : BLEND_ALPHA;
 	const bool groupDepthWrite = first.blend && first.stage->depthWrite;
 
-	const bool collapse = !lightStyles && VK_CollapsesWithLightmap( passes );
+	const bool collapse = summed || ( !lightStyles && VK_CollapsesWithLightmap( passes ) );
 	for ( size_t k = collapse ? 1 : 0; k < passes.size(); k++ )
 	{
 		// The collapsed pair (drawn at k == 1) blends and is fogged as its
@@ -2970,6 +3036,15 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		b.pipeline = VK_GetWorldStagePipeline( pass.blend, pass.stage->srcBlend, pass.stage->dstBlend,
 			!pass.blend || pass.stage->depthWrite, !twoSided,
 			polygonOffset, false, st.alphaFunc != 0 );
+		if ( collapsed && summed )
+		{
+			b.pipeline = VK_GetWorldStylesPipeline( !twoSided, polygonOffset );
+			b.styleSet = VK_GetStyleDescriptorSet( *summed );
+			for ( int s = 1; s < MAXLIGHTMAPS && summed->lightmapStyles[s] < LS_UNUSED; s++ )
+			{
+				b.sumStyles[s - 1] = summed->lightmapStyles[s];
+			}
+		}
 		b.stage = &st;
 		b.groupId = groupId;
 		b.stageIndex = (int)k;
@@ -3012,6 +3087,7 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		}
 
 		const bool nextIsLightmap = k + 1 < passes.size() && passes[k + 1].stage->mapType == STAGEMAP_LIGHTMAP;
+		// (0 for a sum of light styles: world_styles.frag knows its parts' colours.)
 		b.fogOverride = VK_StageFogOverride( pass, collapsed ? 0 : (int)k, !collapsed && nextIsLightmap );
 
 		// The shared world.frag computes texture * lightmap * colour: a
@@ -3209,12 +3285,12 @@ static void VK_GroupWorldSurfacesByState( std::vector<uint32_t> &indexes )
 	struct BatchStateKey
 	{
 		VkPipeline pipeline;
-		VkDescriptorSet descriptorSet, firstAnimFrame;
+		VkDescriptorSet descriptorSet, firstAnimFrame, styleSet;
 		const vkShaderStage_t *stage;
 		size_t animFrameCount;
 		float animFreq, scrollS, scrollT, scaleS, scaleT, turb[3], stageColor[4];
 		uint32_t stageFlags;
-		int blendMode, alphaFunc, fogIndex, fogOverride, deformGroup, bmodel, stageIndex, lightStyle, styleLayer;
+		int blendMode, alphaFunc, fogIndex, fogOverride, deformGroup, bmodel, stageIndex, lightStyle, styleLayer, sumStyles[MAXLIGHTMAPS - 1];
 		uint8_t vertexLit, envMap, depthWrite, twoSided, rgbWave, alphaWave, forceSight, pad;
 	};
 	std::vector<int> groupOrder;							// groupIds in first-appearance order
@@ -3238,6 +3314,8 @@ static void VK_GroupWorldSurfacesByState( std::vector<uint32_t> &indexes )
 		// Relit ones share one copy.
 		k.deformGroup = b.deformGroup < 0 ? -1 : s_deformGroups[b.deformGroup].styled ? -2 : b.groupId;
 		k.lightStyle = b.lightStyle; k.styleLayer = b.styleLayer;
+		k.styleSet = b.styleSet;
+		memcpy( k.sumStyles, b.sumStyles, sizeof( k.sumStyles ) );
 		k.bmodel = b.bmodel; k.stageIndex = b.stageIndex;
 		k.vertexLit = b.vertexLit; k.envMap = b.envMap; k.depthWrite = b.depthWrite; k.twoSided = b.twoSided;
 		k.rgbWave = b.rgbWave; k.alphaWave = b.alphaWave; k.forceSight = b.forceSight;
@@ -4038,10 +4116,12 @@ void RE_LoadWorldMap( const char *name )
 			}
 			scriptStages = &implicit;
 		}
+		bool sumStyles = false;
 		if ( scriptStages )
 		{
 			VK_BuildWorldStagePasses( *scriptStages, lightmapNum, stagePasses );
-			if ( multiStyle && lightmapNum >= 0 )
+			sumStyles = multiStyle && lightmapNum >= 0 && VK_SumsLightStyles( shaders[surf.shaderNum].shader, stagePasses );
+			if ( multiStyle && lightmapNum >= 0 && !sumStyles )
 			{
 				VK_AddLightStylePasses( surf, stagePasses );
 			}
@@ -4448,7 +4528,7 @@ void RE_LoadWorldMap( const char *name )
 		{
 			VK_AddWorldStageBatches( stagePasses, shaders[surf.shaderNum].shader, i, firstIndex,
 				(uint32_t)( cpuIndexes.size() - firstIndex ), mins, maxs, fogIndex, lightmap,
-				surf.lightmapStyles[1] < LS_UNUSED );
+				surf.lightmapStyles[1] < LS_UNUSED, sumStyles ? &surf : nullptr );
 			if ( !surfaceModel[i] )
 			{
 				VK_BuildWorldSurfaceSprites( *scriptStages, cpuVerts, cpuIndexes, firstIndex, fogIndex );
@@ -5438,7 +5518,8 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			pending.bridge += batch.indexCount;
 		}
 	};
-	VkDescriptorSet boundSet = VK_NULL_HANDLE;
+	// boundStyleSet: set 1 and vertex bindings 1-3 (WorldSurfaceBatch::styleSet).
+	VkDescriptorSet boundSet = VK_NULL_HANDLE, boundStyleSet = VK_NULL_HANDLE;
 	auto flushPending = [&]()
 	{
 		if ( pending.count )
@@ -5637,6 +5718,21 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			next.fogColor[0] = next.fogColor[1] = next.fogColor[2] = next.fogColor[3] = 0.0f;
 			next.fogStart[0] = 0.0f;
 		}
+		if ( batch.styleSet )
+		{
+			// world_styles.frag: the further styles' current colours.
+			uint32_t colors[MAXLIGHTMAPS - 1] = {};
+			for ( int k = 0; k < MAXLIGHTMAPS - 1; k++ )
+			{
+				if ( batch.sumStyles[k] >= 0 )
+				{
+					const byte *c = s_styleColors[batch.sumStyles[k]];
+					colors[k] = c[0] | ( c[1] << 8 ) | ( c[2] << 16 );
+				}
+			}
+			memcpy( next.turb, colors, sizeof( next.turb ) );
+			next.ambientPacked = colors[2];
+		}
 		// animMap: frame = floor(time * freq) mod frame count, like
 		// rd-vanilla's R_BindAnimatedImage.
 		VkDescriptorSet set = batch.descriptorSet;
@@ -5672,7 +5768,8 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		// rd-vanilla's batching of consecutive same-shader surfaces into one
 		// tess buffer; driver cost is per draw call, and t2_rancor issued
 		// ~12000 of them per frame.
-		if ( pending.count && pipeline == vk.lastBoundPipeline && set == boundSet && deformed == deformBufferBound &&
+		if ( pending.count && pipeline == vk.lastBoundPipeline && set == boundSet &&
+			( !batch.styleSet || batch.styleSet == boundStyleSet ) && deformed == deformBufferBound &&
 			vertexOffset == pending.vertexOffset && memcmp( &next, &worldPush, sizeof( next ) ) == 0 && extendPending() )
 		{
 			pending.stateGroup = batch.stateGroup;
@@ -5696,6 +5793,22 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
 				0, 1, &set, 0, nullptr );
 			boundSet = set;
+		}
+		if ( batch.styleSet && batch.styleSet != boundStyleSet )
+		{
+			if ( !boundStyleSet )
+			{
+				const VkBuffer buffers[MAXLIGHTMAPS - 1] = { s_worldVertexBuffer, s_worldVertexBuffer, s_worldVertexBuffer };
+				VkDeviceSize offsets[MAXLIGHTMAPS - 1];
+				for ( int k = 0; k < MAXLIGHTMAPS - 1; k++ )
+				{
+					offsets[k] = (VkDeviceSize)( k + 1 ) * s_styleLayerSize * sizeof( WorldVertex );
+				}
+				vkCmdBindVertexBuffers( cmd, 1, MAXLIGHTMAPS - 1, buffers, offsets );
+			}
+			vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
+				1, 1, &batch.styleSet, 0, nullptr );
+			boundStyleSet = batch.styleSet;
 		}
 		if ( deformed != deformBufferBound )
 		{
@@ -6062,7 +6175,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
 		vkCmdBindIndexBuffer( cmd, s_worldIndexBuffer, 0, VK_INDEX_TYPE_UINT32 );
 		deformBufferBound = false;
-		boundSet = VK_NULL_HANDLE;
+		boundSet = boundStyleSet = VK_NULL_HANDLE;
 		memset( &worldPush, 0xff, sizeof( worldPush ) );
 	};
 
@@ -6140,7 +6253,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		{
 			VK_DrawWorldSurfaceSprites( cmd, fd, frustumPlanes, viewPush, worldPush );
 		}
-		boundSet = VK_NULL_HANDLE;
+		boundSet = boundStyleSet = VK_NULL_HANDLE;
 		drawBrushEntities( false );
 		if ( vk.glowPass )
 		{
@@ -6156,7 +6269,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
 		vkCmdBindIndexBuffer( cmd, s_worldIndexBuffer, 0, VK_INDEX_TYPE_UINT32 );
 		deformBufferBound = false;
-		boundSet = VK_NULL_HANDLE;
+		boundSet = boundStyleSet = VK_NULL_HANDLE;
 		memset( &worldPush, 0xff, sizeof( worldPush ) );
 	};
 

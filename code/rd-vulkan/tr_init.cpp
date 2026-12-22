@@ -1103,6 +1103,8 @@ static void VK_CreateUiPipeline( void )
 #include "world_vert_spv.h"
 #include "dlight_vert_spv.h"
 #include "dlight_frag_spv.h"
+#include "world_styles_vert_spv.h"
+#include "world_styles_frag_spv.h"
 #include "world_frag_spv.h"
 
 static void VK_CreateWorldPipeline( void )
@@ -1126,6 +1128,16 @@ static void VK_CreateWorldPipeline( void )
 	dslInfo.bindingCount = 2;
 	dslInfo.pBindings = bindings;
 	VK_Check( vkCreateDescriptorSetLayout( vk.device, &dslInfo, nullptr, &vk.worldDescriptorSetLayout ), "vkCreateDescriptorSetLayout (world)" );
+
+	VkDescriptorSetLayoutBinding styleBindings[MAXLIGHTMAPS - 1];
+	for ( int k = 0; k < MAXLIGHTMAPS - 1; k++ )
+	{
+		styleBindings[k] = bindings[0];
+		styleBindings[k].binding = k;
+	}
+	dslInfo.bindingCount = MAXLIGHTMAPS - 1;
+	dslInfo.pBindings = styleBindings;
+	VK_Check( vkCreateDescriptorSetLayout( vk.device, &dslInfo, nullptr, &vk.styleDescriptorSetLayout ), "vkCreateDescriptorSetLayout (light styles)" );
 
 	// maxSets is MAX_VK_WORLD_DESCRIPTOR_SETS, NOT MAX_VK_IMAGES - see that
 	// constant's own comment (tr_local.h) for why reusing the UI pool's
@@ -1186,8 +1198,9 @@ static void VK_CreateWorldPipeline( void )
 	pushRange.size = sizeof( vkWorldPushConstants_t );
 
 	VkPipelineLayoutCreateInfo plInfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-	plInfo.setLayoutCount = 1;
-	plInfo.pSetLayouts = &vk.worldDescriptorSetLayout;
+	const VkDescriptorSetLayout setLayouts[2] = { vk.worldDescriptorSetLayout, vk.styleDescriptorSetLayout };
+	plInfo.setLayoutCount = 2;
+	plInfo.pSetLayouts = setLayouts;
 	plInfo.pushConstantRangeCount = 1;
 	plInfo.pPushConstantRanges = &pushRange;
 	VK_Check( vkCreatePipelineLayout( vk.device, &plInfo, nullptr, &vk.worldPipelineLayout ), "vkCreatePipelineLayout (world)" );
@@ -1403,6 +1416,8 @@ static void VK_CreateWorldPipeline( void )
 	vk.worldFragModule = fragModule;
 	vk.dlightVertModule = VK_CreateShaderModule( dlight_vert_spv, sizeof( dlight_vert_spv ) );
 	vk.dlightFragModule = VK_CreateShaderModule( dlight_frag_spv, sizeof( dlight_frag_spv ) );
+	vk.stylesVertModule = VK_CreateShaderModule( world_styles_vert_spv, sizeof( world_styles_vert_spv ) );
+	vk.stylesFragModule = VK_CreateShaderModule( world_styles_frag_spv, sizeof( world_styles_frag_spv ) );
 }
 
 VkPipeline VK_WorldPipelineFor( VkPipeline pipeline, int alphaFunc )
@@ -1425,7 +1440,7 @@ VkPipeline VK_WorldPipelineFor( VkPipeline pipeline, int alphaFunc )
 static std::unordered_map<uint32_t, VkPipeline> s_worldStagePipelines;
 
 static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
-	bool polygonOffset, bool dlight, bool stencilMark, bool alphaTest );
+	bool polygonOffset, bool dlight, bool stencilMark, bool alphaTest, bool styles = false );
 
 // The cloak's distortion marker surfaces (customShader 2, vanilla's
 // tr.distortionShader with stencil): no colour, depth tested but not
@@ -1464,38 +1479,63 @@ VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFacto
 	return pipeline;
 }
 
+VkPipeline VK_GetWorldStylesPipeline( bool culled, bool polygonOffset )
+{
+	// Bit 6: in no key above.
+	const uint32_t key = 64u | ( culled ? 4u : 0u ) | ( polygonOffset ? 8u : 0u );
+	auto it = s_worldStagePipelines.find( key );
+	if ( it != s_worldStagePipelines.end() )
+	{
+		return it->second;
+	}
+	VkPipeline pipeline = VK_BuildWorldStagePipeline( false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, true, culled, polygonOffset,
+		false, false, false, true );
+	s_worldStagePipelines[key] = pipeline;
+	return pipeline;
+}
+
 static VkPipeline VK_BuildWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
-	bool polygonOffset, bool dlight, bool stencilMark, bool alphaTest )
+	bool polygonOffset, bool dlight, bool stencilMark, bool alphaTest, bool styles )
 {
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	stages[0].module = dlight ? vk.dlightVertModule : vk.worldVertModule;
+	stages[0].module = dlight ? vk.dlightVertModule : styles ? vk.stylesVertModule : vk.worldVertModule;
 	stages[0].pName = "main";
 	stages[1] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-	stages[1].module = dlight ? vk.dlightFragModule : vk.worldFragModule;
+	stages[1].module = dlight ? vk.dlightFragModule : styles ? vk.stylesFragModule : vk.worldFragModule;
 	stages[1].pName = "main";
 	const VkBool32 alphaTestValue = VK_FALSE;
 	const VkSpecializationMapEntry alphaTestEntry = { 0, 0, sizeof( alphaTestValue ) };
 	const VkSpecializationInfo noAlphaTest = { 1, &alphaTestEntry, sizeof( alphaTestValue ), &alphaTestValue };
-	if ( !alphaTest && !dlight )
+	if ( !alphaTest && !dlight && !styles )
 	{
 		stages[1].pSpecializationInfo = &noAlphaTest;
 	}
 
-	VkVertexInputBindingDescription binding = { 0, sizeof( WorldVertex ), VK_VERTEX_INPUT_RATE_VERTEX };
-	VkVertexInputAttributeDescription attrs[5] = {
+	// Light styles: bindings 1-3 are the same buffer at the vertices' copies
+	// with the further lightmaps' coordinates.
+	const VkVertexInputBindingDescription binding[MAXLIGHTMAPS] = {
+		{ 0, sizeof( WorldVertex ), VK_VERTEX_INPUT_RATE_VERTEX },
+		{ 1, sizeof( WorldVertex ), VK_VERTEX_INPUT_RATE_VERTEX },
+		{ 2, sizeof( WorldVertex ), VK_VERTEX_INPUT_RATE_VERTEX },
+		{ 3, sizeof( WorldVertex ), VK_VERTEX_INPUT_RATE_VERTEX },
+	};
+	VkVertexInputAttributeDescription attrs[8] = {
 		{ 0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof( WorldVertex, pos ) },
 		{ 1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof( WorldVertex, uv ) },
 		{ 2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof( WorldVertex, lightmapUV ) },
 		{ 3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof( WorldVertex, color ) },
 		{ 4, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof( WorldVertex, normal ) },
+		{ 5, 1, VK_FORMAT_R32G32_SFLOAT, offsetof( WorldVertex, lightmapUV ) },
+		{ 6, 2, VK_FORMAT_R32G32_SFLOAT, offsetof( WorldVertex, lightmapUV ) },
+		{ 7, 3, VK_FORMAT_R32G32_SFLOAT, offsetof( WorldVertex, lightmapUV ) },
 	};
 	VkPipelineVertexInputStateCreateInfo vertexInput = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-	vertexInput.vertexBindingDescriptionCount = 1;
-	vertexInput.pVertexBindingDescriptions = &binding;
-	vertexInput.vertexAttributeDescriptionCount = 5;
+	vertexInput.vertexBindingDescriptionCount = styles ? MAXLIGHTMAPS : 1;
+	vertexInput.pVertexBindingDescriptions = binding;
+	vertexInput.vertexAttributeDescriptionCount = styles ? 8 : 5;
 	vertexInput.pVertexAttributeDescriptions = attrs;
 
 	VkPipelineInputAssemblyStateCreateInfo inputAssembly = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
@@ -2169,6 +2209,10 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	if ( vk.dlightFragModule ) vkDestroyShaderModule( vk.device, vk.dlightFragModule, nullptr );
 	vk.dlightVertModule = VK_NULL_HANDLE;
 	vk.dlightFragModule = VK_NULL_HANDLE;
+	if ( vk.stylesVertModule ) vkDestroyShaderModule( vk.device, vk.stylesVertModule, nullptr );
+	if ( vk.stylesFragModule ) vkDestroyShaderModule( vk.device, vk.stylesFragModule, nullptr );
+	vk.stylesVertModule = VK_NULL_HANDLE;
+	vk.stylesFragModule = VK_NULL_HANDLE;
 	if ( vk.worldPipelineAlphaCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAlphaCulled, nullptr );
 	if ( vk.worldPipelineAdditiveCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAdditiveCulled, nullptr );
 	if ( vk.worldPipelineAlphaDepthWriteCulled ) vkDestroyPipeline( vk.device, vk.worldPipelineAlphaDepthWriteCulled, nullptr );
@@ -2188,6 +2232,8 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	if ( vk.ghoul2DescriptorPool ) vkDestroyDescriptorPool( vk.device, vk.ghoul2DescriptorPool, nullptr );
 	if ( vk.worldDescriptorPool ) vkDestroyDescriptorPool( vk.device, vk.worldDescriptorPool, nullptr );
 	if ( vk.worldDescriptorSetLayout ) vkDestroyDescriptorSetLayout( vk.device, vk.worldDescriptorSetLayout, nullptr );
+	if ( vk.styleDescriptorSetLayout ) vkDestroyDescriptorSetLayout( vk.device, vk.styleDescriptorSetLayout, nullptr );
+	vk.styleDescriptorSetLayout = VK_NULL_HANDLE;
 
 	if ( vk.polyPipeline ) vkDestroyPipeline( vk.device, vk.polyPipeline, nullptr );
 	if ( vk.polyPipelineAdditive ) vkDestroyPipeline( vk.device, vk.polyPipelineAdditive, nullptr );

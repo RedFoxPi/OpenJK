@@ -303,6 +303,8 @@ struct vkWorldPushConstants_t
 	uint32_t ambientPacked;
 	uint32_t directedPacked;
 };
+// (A wall with several light styles in one pass, world_styles.vert/frag, has
+// their colours in turb and ambientPacked.)
 static_assert( sizeof( vkWorldPushConstants_t ) == 144, "must match world.vert/world.frag's push_constant block" );
 
 typedef struct
@@ -466,6 +468,11 @@ typedef struct
 	// (VK_GetWorldStagePipeline's dlight variant).
 	VkShaderModule dlightVertModule = VK_NULL_HANDLE;
 	VkShaderModule dlightFragModule = VK_NULL_HANDLE;
+	VkShaderModule stylesVertModule = VK_NULL_HANDLE;
+	VkShaderModule stylesFragModule = VK_NULL_HANDLE;
+	// worldPipelineLayout's set 1: a wall's lightmaps for its further light
+	// styles, read by the world_styles shaders only.
+	VkDescriptorSetLayout styleDescriptorSetLayout = VK_NULL_HANDLE;
 	VkSampler worldSampler = VK_NULL_HANDLE;
 	// Real `clampmap` addressing - see VK_GetShaderClampMap's own comment
 	// (tr_shader.cpp) and VK_BuildWorldDescriptorSet (tr_world.cpp), the
@@ -1035,6 +1042,8 @@ void VK_StageTexMatrix( const vkShaderStage_t &stage, float timeSeconds, const f
 // A world pipeline for one shader stage's blend/depth/cull state, created
 // on first use and cached (tr_init.cpp). dlight: dlight.vert/frag with
 // depth-equal testing instead (the world dlight pass, tr_world.cpp).
+// Opaque walls with several light styles in one pass (world_styles.vert/frag).
+VkPipeline VK_GetWorldStylesPipeline( bool culled, bool polygonOffset );
 VkPipeline VK_GetWorldStagePipeline( bool blend, VkBlendFactor src, VkBlendFactor dst, bool depthWrite, bool culled,
 	bool polygonOffset = false, bool dlight = false, bool alphaTest = true );
 // The version of one of the fixed world pipelines (vk.worldPipeline and its
