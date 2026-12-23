@@ -7376,6 +7376,12 @@ twice vanilla's time. Changes, in the order of their gain on yavin1:
   half the size of vanilla's DXT5 with the same colour blocks.
 - **Depth pre-pass** (`r_depthPrepass`, default 1; 10.25 to 9.35 ms): the
   solid surfaces' depth first, then only the nearest surface is shaded.
+  The push constants are sent again after it. They should still be valid,
+  but Mesa 25.2.8's lavapipe no longer hands constants pushed before a
+  pipeline without a fragment stage to the fragment shaders after it, and
+  walls and floors came out black (academy1's opening: mean 62.88 from its
+  reference, 0.58 with the second push; 23 of the 36 reference scenes
+  passed there, now 32). Newer Mesa and the Intel driver were fine.
 - **Sky after the solid surfaces**, at the farthest depth, instead of
   before them. Surfaces that blend with what is behind them
   (`WorldSurfaceBatch::needsBackdrop`) still find it drawn.

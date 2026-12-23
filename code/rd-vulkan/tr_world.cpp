@@ -6455,6 +6455,10 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			}
 			flushDepth();
 		}
+		// Push the constants again for the passes below. They should still be
+		// valid, but after draws without a fragment stage Mesa 25.2's lavapipe
+		// no longer hands them to the fragment shader: the walls came out black.
+		memset( &worldPush, 0xff, sizeof( worldPush ) );
 	}
 
 	// Everything else solid once the opaque world surfaces are down: surface
