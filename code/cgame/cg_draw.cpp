@@ -4023,6 +4023,14 @@ static void CG_Draw2D( void )
 	}
 	CG_SaberClashFlare();
 
+	const playerBotState_t botState = G_PlayerBotState();
+	if ( botState != PLAYERBOT_OFF )
+	{
+		//above the health display
+		cgi_R_Font_DrawString( 8, 340, botState == PLAYERBOT_ON ? "AI mode" : "AI mode: your turn",
+			colorTable[CT_LTGOLD1], cgs.media.qhFontSmall, -1, 1.0f );
+	}
+
 	float y = 0;
 	if (cg_drawSnapshot.integer) {
 		y=CG_DrawSnapshot(y);

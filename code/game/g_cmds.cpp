@@ -1503,6 +1503,10 @@ void ClientCommand( int clientNum ) {
 			cg.saberAnimLevelPending = ent->client->ps.saberAnimLevel = setStyle;
 		}
 	}
+	else if (Q_stricmp (cmd, "playerbot") == 0)
+	{
+		Cmd_PlayerBot_f( ent );
+	}
 	else if (Q_stricmp (cmd, "taunt") == 0)
 	{
 		ent = G_GetSelfForPlayerCmd();

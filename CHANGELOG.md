@@ -36,6 +36,7 @@ Key: [-] removed, [+] added, [\*] modified
 
 ## Singleplayer only
 
+* [+] Add AI mode: the `playerbot` command (key `B` by default) lets the game play your character, see `docs/ai-mode.md`.
 * [+] Now searches for jagamex86.dll (or equivalent) in the mod's folder, too, meaning SP Code mods are possible.
 * [+] NPCs support alternate saber colours
 * [\*] Fallback location for jagame mod bin is now `OpenJK` instead of `base`

@@ -1624,7 +1624,6 @@ static qboolean CanUseInfrontOfPartOfLevel(gentity_t* ent )	//originally from VV
 	return qfalse;
 }
 
-#define USE_DISTANCE	64.0f
 extern qboolean eweb_can_be_used( gentity_t *self, gentity_t *other, gentity_t *activator );
 qboolean CanUseInfrontOf(gentity_t *ent)
 {

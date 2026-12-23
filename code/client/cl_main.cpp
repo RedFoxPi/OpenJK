@@ -1330,6 +1330,14 @@ void CL_Init( void ) {
 
 	CL_StartHunkUsers();
 
+#ifndef JK2_MODE
+	// the key for AI mode isn't in the game's default.cfg
+	if ( Key_GetKey( "playerbot" ) == -1 && !VALIDSTRING( Key_GetBinding( A_CAP_B ) ) )
+	{
+		Key_SetBinding( A_CAP_B, "playerbot" );
+	}
+#endif
+
 	SCR_Init ();
 
 	Cbuf_Execute ();

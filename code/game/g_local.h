@@ -700,6 +700,23 @@ qboolean GameAllowedToSaveHere(void);
 
 extern qboolean G_ActivateBehavior( gentity_t *ent, int bset );
 
+#define	USE_DISTANCE	64.0f	// reach of the use button
+
+//
+// g_playerbot.cpp
+//
+typedef enum
+{
+	PLAYERBOT_OFF,
+	PLAYERBOT_ON,
+	PLAYERBOT_WAITING	// switched on, but the player is in control (cutscenes, vehicles, ...)
+} playerBotState_t;
+
+void				G_PlayerBotInit( void );
+void				G_PlayerBotThink( gentity_t *self, usercmd_t *cmd );
+playerBotState_t	G_PlayerBotState( void );
+void				Cmd_PlayerBot_f( gentity_t *ent );
+
 //Timing information
 void		TIMER_Clear( void );
 void		TIMER_Clear( int idx );

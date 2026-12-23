@@ -86,6 +86,7 @@ set(SPGameGameFiles
 	"${SPDir}/game/g_navnew.cpp"
 	"${SPDir}/game/g_object.cpp"
 	"${SPDir}/game/g_objectives.cpp"
+	"${SPDir}/game/g_playerbot.cpp"
 	"${SPDir}/game/g_rail.cpp"
 	"${SPDir}/game/g_ref.cpp"
 	"${SPDir}/game/g_roff.cpp"

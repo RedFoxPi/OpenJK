@@ -64,6 +64,7 @@ extern vec3_t		playerMaxs;
 ////////////////////////////////////////////////////////////////////////////////////////
 #include "b_local.h"
 #include "g_navigator.h"
+#include <queue>
 #if !defined(RAGL_GRAPH_VS_INC)
 	#include "../Ragl/graph_vs.h"
 #endif
@@ -600,10 +601,15 @@ public:
 						if (owner)
 						{
 							// Check To See If The Owner Is Inactive Or Locked, Or Unavailable To The NPC
+							// (Or To The Player In AI Mode, Who Has Triggers Of Their Own And Has To Find
+							// The Switch For Doors That Are Only Opened By Name)
 							//----------------------------------------------------------------------------
+							const bool	forPlayer = (mActor && !mActor->s.number);
+							const int	notForActor = (forPlayer)?(16 /*NPCONLY*/):(1 /*PLAYERONLY*/);
 							if ((owner->svFlags & SVF_INACTIVE) ||
 								(owner==ent && (owner->spawnflags & (MOVER_PLAYER_USE|MOVER_FORCE_ACTIVATE|MOVER_LOCKED))) ||
-								(owner!=ent && (owner->spawnflags & (1 /*PLAYERONLY*/|4 /*USE_BOTTON*/))))
+								(owner==ent && forPlayer && ent->targetname) ||
+								(owner!=ent && (owner->spawnflags & (notForActor|4 /*USE_BOTTON*/))))
 							{
 								return false;
 							}
@@ -3194,6 +3200,80 @@ float			NAV::EstimateCostToGoal(TNodeHandle Start, TNodeHandle Goal)
 		return (Distance(GetNodePosition(Start), GetNodePosition(Goal)));
 	}
 	return 0.0f;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////
+//
+////////////////////////////////////////////////////////////////////////////////////////
+NAV::TNodeHandle		NAV::EdgeStart(TNodeHandle edge)
+{
+	return mGraph.get_edge(abs(edge)).mNodeA;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////
+// Dijkstra over the whole graph, with the same edge rules A* uses for this actor
+////////////////////////////////////////////////////////////////////////////////////////
+int				NAV::CostsToAllNodes(gentity_t* actor, TNodeHandle start, float* costs, int maxCosts)
+{
+	int	numHandles = 0;
+	for (int i=0; i<maxCosts; i++)
+	{
+		costs[i] = COST_NO_NODE;
+	}
+	for (TGraph::TNodes::iterator nodeIter=mGraph.nodes_begin(); nodeIter!=mGraph.nodes_end(); nodeIter++)
+	{
+		int	handle = nodeIter.index();
+		if (handle>=maxCosts)
+		{
+			return 0;
+		}
+		costs[handle] = COST_NO_WAY;
+		numHandles = Max(numHandles, handle + 1);
+	}
+	if (start==WAYPOINT_NONE)
+	{
+		return numHandles;
+	}
+
+	typedef std::pair<float, TNodeHandle>	TOpenNode;
+	std::priority_queue<TOpenNode, std::vector<TOpenNode>, std::greater<TOpenNode> >	open;
+
+	// Convert Edges To Points
+	//------------------------
+	if (start<0)
+	{
+		CWayEdge&	edge = mGraph.get_edge(abs(start));
+		open.push(TOpenNode(Distance(actor->currentOrigin, GetNodePosition(edge.mNodeA)), edge.mNodeA));
+		open.push(TOpenNode(Distance(actor->currentOrigin, GetNodePosition(edge.mNodeB)), edge.mNodeB));
+	}
+	else
+	{
+		open.push(TOpenNode(Distance(actor->currentOrigin, GetNodePosition(start)), start));
+	}
+
+	mUser.SetActor(actor);
+	while (!open.empty())
+	{
+		TOpenNode	at = open.top();
+		open.pop();
+		if (costs[at.second]>=0.0f)
+		{
+			continue;	// Already Reached On A Shorter Way
+		}
+		costs[at.second] = at.first;
+
+		TGraph::TNodeNeighbors&	neighbors = mGraph.get_node_neighbors(at.second);
+		for (int i=0; i<neighbors.size(); i++)
+		{
+			CWayEdge&	edge = mGraph.get_edge(neighbors[i].mEdge);
+			if (costs[neighbors[i].mNode]<0.0f && mUser.is_valid(edge, neighbors[i].mNode))
+			{
+				open.push(TOpenNode(at.first + edge.mDistance, neighbors[i].mNode));
+			}
+		}
+	}
+	mUser.ClearActor();
+	return numHandles;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////

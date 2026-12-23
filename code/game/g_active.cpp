@@ -5554,6 +5554,8 @@ void ClientThink( int clientNum, usercmd_t *ucmd ) {
 
 	if ( ent->s.number<MAX_CLIENTS )
 	{
+		G_PlayerBotThink( ent, ucmd );
+
 		if ( ent->client->ps.viewEntity > 0 && ent->client->ps.viewEntity < ENTITYNUM_WORLD )
 		{//you're controlling another NPC
 			gentity_t *controlled = &g_entities[ent->client->ps.viewEntity];

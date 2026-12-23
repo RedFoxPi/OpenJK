@@ -662,8 +662,9 @@ void CG_PredictPlayerState( void ) {
 		}
 		*/
 
-		// non-predicting local movement will grab the latest angles
-		CG_InterpolatePlayerState( qtrue );
+		// non-predicting local movement will grab the latest angles,
+		// in AI mode they come from the game like everything else
+		CG_InterpolatePlayerState( (qboolean)(G_PlayerBotState() != PLAYERBOT_ON) );
 		return;
 	}
 

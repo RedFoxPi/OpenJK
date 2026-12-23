@@ -121,6 +121,19 @@ namespace NAV
 	bool			InSafeRadius(CVec3 at, TNodeHandle atNode, TNodeHandle targetNode=0);
 
 	////////////////////////////////////////////////////////////////////////////////////
+	// Travel Cost From The Given Node To All Others
+	//
+	// Fills costs[handle] for every node, negative where the actor has no way to go right
+	// now (locked doors etc. are respected).  Returns the number of handles in use, or 0
+	// if there is no nav data or the array is too small.
+	////////////////////////////////////////////////////////////////////////////////////
+	const float		COST_NO_WAY = -1.0f;
+	const float		COST_NO_NODE = -2.0f;			// This Handle Isn't In Use
+
+	int				CostsToAllNodes(gentity_t* actor, TNodeHandle start, float* costs, int maxCosts);
+	TNodeHandle		EdgeStart(TNodeHandle edge);	// "Edges" are the negative handles GetNearestNode may return
+
+	////////////////////////////////////////////////////////////////////////////////////
 	// Finding A Path
 	////////////////////////////////////////////////////////////////////////////////////
 	bool			GoTo(gentity_t* actor, TNodeHandle target, float MaxDangerLevel=1.0f);

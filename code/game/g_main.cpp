@@ -184,6 +184,7 @@ cvar_t	*com_buildScript;
 cvar_t	*g_skippingcin;
 cvar_t	*g_AIsurrender;
 cvar_t	*g_numEntities;
+cvar_t	*g_playerBot;
 //cvar_t	*g_iscensored;
 
 cvar_t	*g_saberAutoBlocking;
@@ -676,6 +677,7 @@ void G_InitCvars( void ) {
 
 	g_AIsurrender = gi.cvar( "g_AIsurrender", "0", CVAR_CHEAT );
 	g_numEntities = gi.cvar( "g_numEntities", "0", 0 );
+	g_playerBot = gi.cvar( "g_playerBot", "0", 0 );//AI mode, toggled with the playerbot command
 
 	gi.cvar( "newTotalSecrets", "0", CVAR_ROM );
 	gi.cvar_set("newTotalSecrets", "0");//used to carry over the count from SP_target_secret to ClientBegin
@@ -783,6 +785,7 @@ void InitGame(  const char *mapname, const char *spawntarget, int checkSum, cons
 	NPC_InitGame();
 
 	TIMER_Clear();
+	G_PlayerBotInit();
 	Rail_Reset();
 	Troop_Reset();
 	Pilot_Reset();
