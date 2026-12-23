@@ -1907,9 +1907,9 @@ per-bone fix above with the real `fixedtime` cvar: identical crash, same
 assertion, same line. That hypothesis is now closed; the real cause is
 still unknown and still out of scope for this write-up.
 
-**A permanent debug tool, added on user request rather than another
-one-off temporary print**: comparing screenshots alone couldn't settle
-whether a visible pose difference was a genuine animation bug or just an
+**A debug tool, added on user request rather than another one-off temporary
+print** (removed again once both renderers shared the same Ghoul2 code):
+comparing screenshots alone couldn't settle whether a visible pose difference was a genuine animation bug or just an
 unrelated camera-timing artifact (both this write-up and its readers kept
 having to re-derive the answer from scratch each time). `r_ghoul2animdebug`
 (new cvar, flags `0` - **not** `CVAR_CHEAT`, see below) turns on a `G2ANIM`

@@ -46,18 +46,6 @@ extern cvar_t *com_buildScript;
 // clamped rather than used as raw as rd-vanilla's own "2 - r_lodbias"
 // formula does.
 extern cvar_t *r_lodbias;
-// Permanent debug tool, not a one-off: prints one line per animated Ghoul2
-// bone-track per drawn entity, at a fixed real-time rate, in a format
-// identical to rd-vanilla's own "r_ghoul2animdebug" (tr_ghoul2.cpp) so the
-// two renderers' logs can be directly diffed/grepped against each other by
-// entity position and bone name - see tr_model.cpp's VK_DrawGhoul2Entities
-// for the exact fields. Added after repeated one-off temporary
-// instrumentation (added, used to find a real bug, then deleted) during
-// the character-animation investigation (README.md) turned out to be
-// needed more than once - a permanent, symmetrical tool in both renderers
-// answers "what is this NPC's animation state doing over time in each
-// renderer" directly, without re-deriving throwaway prints each time.
-extern cvar_t *r_ghoul2AnimDebug;
 extern cvar_t *r_mapOverBrightBits;
 extern cvar_t *r_dynamiclight;
 extern cvar_t *r_picmip;

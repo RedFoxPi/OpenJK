@@ -36,7 +36,6 @@ cvar_t *r_verbose = nullptr;
 cvar_t *se_language = nullptr;
 cvar_t *com_buildScript = nullptr;
 cvar_t *r_lodbias = nullptr;
-cvar_t *r_ghoul2AnimDebug = nullptr;
 cvar_t *r_mapOverBrightBits = nullptr;
 cvar_t *r_intensity = nullptr;
 cvar_t *r_dynamiclight = nullptr;
@@ -2192,10 +2191,6 @@ void R_Init( void )
 	// Same name/default/flags as rd-vanilla's real registration (tr_init.cpp)
 	// - only RT_ELECTRICITY (tr_model.cpp) reads it in this renderer so far.
 	r_lodbias = ri.Cvar_Get( "r_lodbias", "0", CVAR_ARCHIVE_ND );
-	// Same name/flags as rd-vanilla's own registration (tr_init.cpp) - see
-	// tr_local.h's comment for why this exists in both renderers with a
-	// matching name and output format.
-	r_ghoul2AnimDebug = ri.Cvar_Get( "r_ghoul2animdebug", "0", 0 );
 	// Same name/default/flags as rd-vanilla's registration (tr_init.cpp).
 	// Read by VK_ColorShiftLightingBytes (tr_world.cpp) when a map loads.
 	r_mapOverBrightBits = ri.Cvar_Get( "r_mapOverBrightBits", "0", CVAR_ARCHIVE_ND | CVAR_LATCH );

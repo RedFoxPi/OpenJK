@@ -9,7 +9,7 @@
 // rd-vulkan's draw path (tr_model.cpp, VK_DrawGhoul2Entities). Lives in this
 // TU because it needs what tr_ghoul2.cpp keeps file-local: CBoneCache,
 // RootMatrix, G2_Sort_Models, G2_ComputeLOD, R_GCullModel,
-// HackadelicOnClient, R_DebugLogGhoul2Anim.
+// HackadelicOnClient.
 //
 // Per scene rd-vulkan calls G2Core_SetView (g2core_shim.cpp); per entity
 // G2Core_BeginEntity, which does what R_AddGhoulSurfaces does before
@@ -66,7 +66,6 @@ bool G2Core_BeginEntity( const refEntity_t &refEnt, int *outCurrentTime, bool *o
 	trRefEntity_t ent;
 	memset( &ent, 0, sizeof( ent ) );
 	ent.e = refEnt;
-	R_DebugLogGhoul2Anim( &ent, ghoul2, currentTime );
 
 	if ( R_GCullModel( &ent ) == CULL_OUT )
 	{
