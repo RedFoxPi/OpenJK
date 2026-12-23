@@ -389,6 +389,17 @@ void CL_Vid_Restart_f( void ) {
 
 	CL_InitRef();
 
+	// The new renderer's Ghoul2 clock starts at 0, and the server time base
+	// is only set again at the next server frame. Until then G2API_GetTime
+	// returns 0 (it drops a client time more than 200 ms past the server's),
+	// so an animation the restarted cgame starts or a model drawn in those
+	// frames used time 0: the player stayed in a different animation frame
+	// for good. Hand the new renderer the server's current time at once.
+	if ( com_sv_running->integer )
+	{
+		re.G2API_SetTime( sv.time, G2T_SV_TIME );
+	}
+
 	CL_StartHunkUsers();
 
 	// unpause so the cgame definately gets a snapshot and renders a frame

@@ -42,18 +42,28 @@ void SetMiscModelModels( char *modelNameString, gentity_t *ent, qboolean damage_
 	if ( damage_model )
 	{
 		len = strlen( modelNameString ) - 4; // extract the extension
+		// The base name and a "_d1.md3"/"_c1.md3" suffix must fit: names
+		// shorter than an extension or too long overflowed damageModel.
+		if ( len < 0 )
+		{
+			len = 0;
+		}
+		if ( len > (int)sizeof( damageModel ) - 8 )
+		{
+			len = sizeof( damageModel ) - 8;
+		}
 
 		//Dead/damaged model
-		strncpy( damageModel, modelNameString, len );
+		memcpy( damageModel, modelNameString, len );
 		damageModel[len] = 0;
-		strncpy( chunkModel, damageModel, sizeof(chunkModel));
-		strcat( damageModel, "_d1.md3" );
+		Q_strncpyz( chunkModel, damageModel, sizeof(chunkModel));
+		Q_strcat( damageModel, sizeof(damageModel), "_d1.md3" );
 		ent->s.modelindex2 = G_ModelIndex( damageModel );
 
 		ent->spawnflags |= 4; // deadsolid
 
 		//Chunk model
-		strcat( chunkModel, "_c1.md3" );
+		Q_strcat( chunkModel, sizeof(chunkModel), "_c1.md3" );
 		ent->s.modelindex3 = G_ModelIndex( chunkModel );
 	}
 }

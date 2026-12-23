@@ -1,0 +1,17 @@
+{
+  "renderer": "rd-vulkan",
+  "device": null,
+  "runs": 2,
+  "commit": "f3585c80",
+  "date": "2026-12-22",
+  "metric": {
+    "downsample": 4,
+    "pixel_threshold": 16,
+    "noise_factor": 2.5,
+    "floors": {
+      "mean": 0.5,
+      "frac16": 0.002,
+      "blob": 12
+    }
+  }
+}

@@ -610,9 +610,16 @@ void RE_GetBModelVerts( int bmodelIndex, vec3_t *verts, vec3_t normal )
 	{
 		surfs = bmodel->firstSurface + i;
 		face = ( srfSurfaceFace_t *)surfs->data;
+		// Only real faces with at least 4 points: anything else was read past
+		// its points (points[] is declared [1] and allocated numPoints long).
+		if ( face->surfaceType != SF_FACE || face->numPoints < 4 )
+		{
+			continue;
+		}
+		float (*points)[VERTEXSIZE] = face->points;
 
 		// It seems that the safest way to handle this is by finding the area of the faces
-		dist = GetQuadArea( face->points[0], face->points[1], face->points[2], face->points[3] );
+		dist = GetQuadArea( points[0], points[1], points[2], points[3] );
 
 		// Check against the highest max
 		if ( dist > maxDist[0] )

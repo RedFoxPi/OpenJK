@@ -1,0 +1,470 @@
+{
+  "sp_academy1_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_charmenu": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.012766666666666667
+    }
+  },
+  "sp_hoth2_cave": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_hoth2_cloak": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_hoth2_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_kor1_intro": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_kor2_tomb": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_menu": {
+    "downsample": 8,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0212
+    }
+  },
+  "sp_t1_fatal_generator": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t1_fatal_lights": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_canyon": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_demp2": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_disintegrate": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_dismember": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_dismember_gore": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_fogtunnel": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_projshadows": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_protect": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_pull": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_remote": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_shadows": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t2_rancor_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_bounty_lights": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_rift_explosion": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_rift_forcesight": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_rift_picmip": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_rift_push": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_rift_saber": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_rift_saber_glow": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_rift_saveload": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_rift_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_t3_rift_vidrestart": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_vjun1_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_yavin1_spawn": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_yavin1b_portal": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  },
+  "sp_yavin2_ruins": {
+    "downsample": 4,
+    "limits": {
+      "blob": 12,
+      "frac16": 0.002,
+      "mean": 0.5
+    },
+    "noise": {
+      "blob": 0,
+      "frac16": 0.0,
+      "mean": 0.0
+    }
+  }
+}

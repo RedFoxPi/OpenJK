@@ -155,8 +155,8 @@ static char *GetToken(char **text, bool allowLineBreaks, bool readUntilEOL = fal
 		}
 	}
 
-	if (token[0] == '\"')
-	{	// remove start quote
+	if (length && token[0] == '\"')
+	{	// remove start quote (with length 0, token[0] is the previous token's)
 		length--;
 		memmove(token, token+1, length);
 

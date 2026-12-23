@@ -1,5 +1,5 @@
 {
-  "//": "Starter scene set for the render-regression harness. Each scene loads a distinct combination of engine/renderer features so that broad code paths get exercised (and can be run under ASan/UBSan for bug-finding, or diffed pixel-for-pixel between two renderer implementations later). 'binary' selects which engine executable+renderer to use: 'sp' = openjk_sp.x86_64 + rdsp-vanilla, 'mp' = openjk.x86_64 + rd-vanilla. Requires the user's own legally-owned game assets; this manifest contains no copyrighted content, only map identifiers.",
+  "//": "Starter scene set for the render-regression harness. Each scene loads a distinct combination of engine/renderer features so that broad code paths get exercised (and can be run under ASan/UBSan for bug-finding, or diffed pixel-for-pixel between two renderer implementations later). 'binary' only selects which engine executable to use - 'sp' = openjk_sp.x86_64, 'mp' = openjk.x86_64; the renderer .so each loads is whatever capture.py's --renderer flag says (rdsp-vanilla/rd-vanilla by default if omitted - see capture.py's own --renderer help for why that's not actually a safe default to rely on). Requires the user's own legally-owned game assets; this manifest contains no copyrighted content, only map identifiers.",
 
   "scenes": [
     {
@@ -7,49 +7,330 @@
       "binary": "sp",
       "map": null,
       "wait_frames": 60,
-      "notes": "SP main menu. No map load. Exercises 2D/UI rendering, font rendering, menu shaders - independent of any BSP/world content."
+      "extra_set": {"fixedtime": 16},
+      "reference_downsample": 8,
+      "notes": "SP main menu. No map load. Exercises 2D/UI rendering, font rendering, menu shaders - independent of any BSP/world content. fixedtime makes the 60 frames always 960 ms of menu time, which pins the menu items' own animation (the highlight pulse on NEW failed the scene now and then in full runs). The cursor glow and the star-field video still run on wall-clock time (2D shader time is ri.Milliseconds in vanilla too, and cinematics use Sys_Milliseconds), so the reference check compares 8x8 blocks: a different cursor-glow phase stays under the limits there (blob 5), a missing NEW label does not (blob 32)."
     },
     {
       "id": "sp_academy1_spawn",
       "binary": "sp",
       "map": "academy1",
-      "wait_frames": 300,
+      "wait_ms": 4800,
+      "extra_set": {"fixedtime": 16},
       "notes": "Indoor/outdoor academy courtyard (opening tutorial level). Static architectural geometry, a skeletal (Ghoul2) NPC model, sky portal, basic lighting."
     },
     {
       "id": "sp_hoth2_spawn",
       "binary": "sp",
       "map": "hoth2",
-      "wait_frames": 300,
+      "wait_ms": 4800,
+      "extra_set": {"fixedtime": 16},
       "notes": "Snow/ice exterior level. Different lighting/fog profile and outdoor terrain geometry from academy1."
     },
     {
       "id": "sp_yavin1_spawn",
       "binary": "sp",
       "map": "yavin1",
-      "wait_frames": 300,
+      "wait_ms": 4800,
+      "extra_set": {"fixedtime": 16},
       "notes": "Jungle/temple exterior. Vegetation (alpha-tested foliage), large outdoor sky, likely water."
+    },
+    {
+      "id": "sp_yavin2_ruins",
+      "binary": "sp",
+      "map": "yavin2",
+      "wait_ms": 1500,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0},
+      "script": ["exitview", "waittime 1500", "timescale 1", "seta skippingCinematic 0", "waittime 500", "notarget", "god", "noclip", "setviewpos 482 5600 87 -158", "waittime 1500"],
+      "notes": "Jungle ruins in the rain: a sky portal behind solid surfaces, tree models with bark and alpha-tested leaves, grass surface sprites, rain."
+    },
+    {
+      "id": "sp_kor2_tomb",
+      "binary": "sp",
+      "map": "kor2",
+      "wait_ms": 1500,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0},
+      "script": ["exitview", "waittime 1500", "timescale 1", "seta skippingCinematic 0", "waittime 500", "notarget", "god", "noclip", "setviewpos 6972 5912 -3787 -96", "waittime 1500"],
+      "notes": "Korriban: sand, wreck models and large vertex-lit walls."
+    },
+    {
+      "id": "sp_t1_fatal_generator",
+      "binary": "sp",
+      "map": "t1_fatal",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0},
+      "script": ["exitview", "waittime 4000", "exitview", "waittime 4000", "timescale 1", "seta skippingCinematic 0", "waittime 1000", "notarget", "god", "noclip", "setviewpos 424 32 4289 180", "waittime 1500"],
+      "notes": "An animated MD3 model 2.75 times its size: vertex animation, and directed light and highlights that grow with the scale; walls whose two stages share one vertex colour."
     },
     {
       "id": "sp_vjun1_spawn",
       "binary": "sp",
       "map": "vjun1",
-      "wait_frames": 300,
+      "wait_ms": 4800,
+      "extra_set": {"fixedtime": 16},
       "notes": "Dark atmospheric Imperial facility. Exercises dynamic/colored lighting, fog, and any rain/atmospheric particle effects distinct from the daylight outdoor levels."
+    },
+    {
+      "id": "sp_t2_rancor_spawn",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16},
+      "notes": "Heavy BSP (20k draw batches): rotating fan (BSP inline model, func_rotating), multi-stage shaders, light shafts, Ghoul2 player."
+    },
+    {
+      "id": "sp_t2_rancor_canyon",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0},
+      "commands": ["helpusobi 1", "setviewpos -958 -1006 500 0", "waittime 3000"],
+      "notes": "Outdoor canyon: the skybox above the cliffs (textures/skies/NarKreeta, whose skyParms farbox is textures/skies/korb), surface-sprite grass and bushes."
+    },
+    {
+      "id": "sp_t2_rancor_protect",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 6000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1},
+      "commands": ["helpusobi 1", "setForceAll 3", "force_protect", "waittime 700"],
+      "notes": "Force protect shell: entity customShader with deformVertexes wave, additive stages, rgbGen entity tint, tcGen environment."
+    },
+    {
+      "id": "sp_t3_rift_spawn",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16},
+      "commands": ["helpusobi 1", "setviewpos 2261 6820 2900 270", "waittime 1500"],
+      "notes": "Deformed cobwebs (world deformVertexes), BSP inline model rock, additive env-mapped crystals, forcesight surfaces hidden."
+    },
+    {
+      "id": "sp_t3_rift_forcesight",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16},
+      "commands": ["setviewpos 2261 6820 2900 270", "helpusobi 1", "setForceAll 3", "force_sight", "waittime 2000"],
+      "notes": "Force sight on: surfaceparm forcesight symbols drawn, with polygonOffset on an inline model in front of the wall."
+    },
+    {
+      "id": "sp_t3_rift_saber",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 60, "cg_thirdPersonPitchOffset": 30},
+      "commands": ["helpusobi 1", "setviewpos 2261 6820 2900 270", "give all", "weapon 1", "waittime 5000"],
+      "notes": "Lit saber in the player's hand: the blade placed from the hand-bolted saber model's *blade1 tag, its glow shader (one stage mapping yellow_glow2, not the same-named yellow_glow.tga), and its dynamic light on the floor and the player."
+    },
+    {
+      "id": "sp_t3_rift_explosion",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 90, "cg_thirdPersonRange": 140, "con_notifytime": 0},
+      "commands": ["helpusobi 1", "setviewpos 2261 6820 2900 270", "waittime 1500", "fx play env/med_explode", "waittime 1100"],
+      "notes": "An explosion effect (fx play env/med_explode): FX particles whose shader is script-only and multi-stage (gfx/exp/explosion1 and friends: two additive, cross-fading oneshotanimMap stages), drawn stage by stage; sparks; the effect's dynamic light on the rock."
+    },
+    {
+      "id": "sp_hoth2_cave",
+      "binary": "sp",
+      "map": "hoth2",
+      "wait_ms": 5000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0},
+      "commands": ["helpusobi 1", "setviewpos -5310 10330 1110 90", "waittime 2000"],
+      "notes": "Global fog (EXP2 curve) over misc_model_static MD3 props with rgbGen const, item pickups (MD3 hModel), NPCs in fog."
+    },
+    {
+      "id": "sp_kor1_intro",
+      "binary": "sp",
+      "map": "kor1",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16},
+      "notes": "Opening cutscene: NPCs with attached saber hilts (Ghoul2 bolt-ons on the *default skeleton), light grid lighting indoors."
+    },
+    {
+      "id": "sp_yavin1b_portal",
+      "binary": "sp",
+      "map": "yavin1b",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16},
+      "notes": "Sky portal (RDF_SKYBOXPORTAL): the planet above the trees is the misc_skyportal camera's scene, drawn first, with the real scene's sky left out. Needs PVS culling to keep the portal view to its sky room."
+    },
+    {
+      "id": "sp_t3_rift_push",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 120, "con_notifytime": 0},
+      "script": ["give all", "waittime 1500", "force_throw", "waittime 100"],
+      "notes": "Force push refraction 100 ms after the push (RF_DISTORTION): a half sphere at the hand drawn with a copy of the screen around it (mid-frame screen copy, resumed render pass), and entity shader time (e.shaderTime). con_notifytime 0: the screenshot comes 100 ms after the script runs, while its \"execing\" console line would still show."
+    },
+    {
+      "id": "sp_t2_rancor_pull",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0, "con_notifytime": 0},
+      "script": ["give all", "setForceAll 3", "waittime 1500", "weapon 2", "waittime 1000", "force_pull", "waittime 300"],
+      "notes": "Force pull in first person: the refraction bubble faded by the entity's alpha (RF_ALPHA_FADE) instead of its shader's blendFunc."
+    },
+    {
+      "id": "sp_t2_rancor_disintegrate",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0, "con_notifytime": 0, "d_npcfreeze": 1},
+      "script": ["give all", "notarget", "npc spawn stormtrooper", "waittime 500", "weapon 4", "waittime 1200", "+altattack", "waittime 100", "-altattack", "waittime 500", "+attack", "waittime 2500", "-attack", "waittime 600"],
+      "notes": "A stormtrooper killed by the disruptor's sniper shot, half burnt (RF_DISINTEGRATE1/2)."
+    },
+    {
+      "id": "sp_t2_rancor_demp2",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0, "con_notifytime": 0},
+      "script": ["give all", "waittime 1000", "weapon 7", "waittime 1200", "+lookdown", "waittime 250", "-lookdown", "+altattack", "waittime 2500", "-altattack", "waittime 900"],
+      "notes": "The DEMP2 alternate fire's shell, bright at its rim and clear in the middle (RF_VOLUMETRIC)."
+    },
+    {
+      "id": "sp_t3_bounty_lights",
+      "binary": "sp",
+      "map": "t3_bounty",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0, "con_notifytime": 0},
+      "script": ["notarget", "noclip", "cam_disable", "waittime 500", "cam_disable", "waittime 100", "setviewpos 519 1908 462 90", "waittime 600", "use bomb2_Lightson", "waittime 300"],
+      "notes": "Vertex-lit walls with several light styles, after switching one of the lights on: their colours are summed from the styles again."
+    },
+    {
+      "id": "sp_t1_fatal_lights",
+      "binary": "sp",
+      "map": "t1_fatal",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 0, "con_notifytime": 0},
+      "script": ["notarget", "noclip", "cam_disable", "waittime 500", "cam_disable", "waittime 100", "setviewpos 204 -2442 4630 180", "waittime 600", "waittime 300"],
+      "notes": "Lightmapped walls with a second light style: its lightmap added on top of the first one's."
+    },
+    {
+      "id": "sp_t2_rancor_shadows",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_shadows": 2, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 120},
+      "notes": "Stencil shadows (cg_shadows 2): shadow volumes of the player and the distant NPC, darkened through the stencil."
+    },
+    {
+      "id": "sp_charmenu",
+      "binary": "sp",
+      "map": null,
+      "wait_frames": 60,
+      "extra_set": {"fixedtime": 16},
+      "commands": ["uimenu characterMenu", "wait 120"],
+      "notes": "Character creation menu without a map: the UI's 3D player model is an RDF_NOWORLDMODEL scene drawn over the menu (per-scene depth clear)."
+    },
+    {
+      "id": "sp_t3_rift_saveload",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 120},
+      "script": ["waittime 1500", "save rr_saveload", "waittime 1500", "load rr_saveload", "waittime 4000"],
+      "notes": "Save and load in one run: the Ghoul2 instances go through G2API_SaveGhoul2Models/LoadGhoul2Models (vanilla's format) and the player is drawn after the load."
+    },
+    {
+      "id": "sp_t3_rift_vidrestart",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 120},
+      "script": ["vid_restart", "wait 30", "vid_restart", "wait 30", "vid_restart", "wait 200"],
+      "notes": "Three vid_restarts in a row: Ghoul2 instances saved and restored across the renderer restart, MD3 handles replayed, frame counter kept."
+    },
+    {
+      "id": "sp_t2_rancor_dismember",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 160, "g_dismemberment": 3, "g_saberMoreRealistic": 2, "cg_g2Marks": 0},
+      "script": ["give all", "weapon 1", "waittime 1500", "npc spawn stormtrooper", "waittime 300", "d_npcfreeze 1", "+forward", "waittime 800", "-forward", "+attack", "waittime 2500", "-attack", "waittime 1500"],
+      "notes": "Scripted saber attack on a frozen stormtrooper, gore marks off: Ghoul2 collision, dismemberment, ragdoll. Matches vanilla's outcome."
+    },
+    {
+      "id": "sp_t2_rancor_dismember_gore",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 160, "g_dismemberment": 3, "g_saberMoreRealistic": 2},
+      "script": ["give all", "weapon 1", "waittime 1500", "npc spawn stormtrooper", "waittime 300", "d_npcfreeze 1", "+forward", "waittime 800", "-forward", "+attack", "waittime 2500", "-attack", "waittime 1500"],
+      "notes": "The same attack with gore marks on (the default): skin gore is drawn. The fight's outcome differs from vanilla's (rd-vulkan README, open point 12); this guards rd-vulkan's own result."
+    },
+    {
+      "id": "sp_hoth2_cloak",
+      "binary": "sp",
+      "map": "hoth2",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "con_notifytime": 0, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 200},
+      "script": ["notarget", "npc spawn shadowtrooper", "waittime 3500"],
+      "notes": "Cloak refraction: a shadowtrooper cloaks when it spawns (customShader 2, vanilla's distortion marker) - its surfaces mark the stencil, then the centre of the screen is copied and drawn stretched where it's marked. notarget keeps it from attacking (which uncloaks it)."
+    },
+    {
+      "id": "sp_t3_rift_saber_glow",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 4000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonAngle": 60, "cg_thirdPersonPitchOffset": 30, "r_DynamicGlow": 1},
+      "commands": ["helpusobi 1", "setviewpos 2261 6820 2900 270", "give all", "weapon 1", "waittime 5000"],
+      "notes": "Dynamic glow (r_DynamicGlow 1, off by default): the scene again with only glow stages, blurred and added - here the ignited saber's halo."
+    },
+    {
+      "id": "sp_t2_rancor_remote",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "con_notifytime": 0, "cg_thirdperson": 1, "cg_thirdPersonAngle": 50, "cg_thirdPersonRange": 100},
+      "script": ["notarget", "npc spawn remote_sp", "waittime 1500"],
+      "notes": "The training remote (yavin2's saber training): a non-Ghoul2 character, models/players/remote_sp/lower.md3. cgame registers lower.mdr first and falls back to the .md3 only if that returns 0; rd-vulkan used to return a fake handle for missing models, and the remote was invisible."
+    },
+    {
+      "id": "sp_t2_rancor_fogtunnel",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 2000,
+      "extra_set": {"fixedtime": 16, "cg_thirdperson": 1, "cg_thirdPersonRange": 40, "con_notifytime": 0},
+      "commands": ["helpusobi 1", "setviewpos -3847 3700 1140 0", "waittime 3500"],
+      "notes": "Inside t2_rancor's black fog tunnel (textures/fogs/fog_black), looking through a wide window into the lit room beyond: the fog volume's own surface is drawn as fog only (WorldSurfaceBatch::fogOnly), which fogs the room seen through it, as vanilla's fog pass on that surface does."
+    },
+    {
+      "id": "sp_t2_rancor_projshadows",
+      "binary": "sp",
+      "map": "t2_rancor",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "cg_shadows": 3, "cg_thirdperson": 1, "cg_thirdPersonAngle": 160, "cg_thirdPersonRange": 120},
+      "notes": "Projected shadows (cg_shadows 3): each opaque surface of the player and the distant NPC flattened onto the floor along the entity's light direction, drawn black (rd-vanilla's projectionShadow)."
+    },
+    {
+      "id": "sp_t3_rift_picmip",
+      "binary": "sp",
+      "map": "t3_rift",
+      "wait_ms": 3000,
+      "extra_set": {"fixedtime": 16, "r_picmip": 2},
+      "notes": "r_picmip 2: world and model textures halved twice before upload, 2D and nopicmip/nomipmaps shaders' images not."
     },
     {
       "id": "mp_ctf1_spawn",
       "binary": "mp",
       "map": "ctf1",
       "wait_frames": 300,
-      "notes": "MP renderer coverage (codemp/rd-vanilla is a separate code copy from code/rd-vanilla/SP - needs its own exercising). CTF map, open outdoor + structure geometry."
+      "extra_set": {"fixedtime": 16},
+      "notes": "MP renderer coverage (codemp/rd-vanilla is a separate code copy from code/rd-vanilla/SP - needs its own exercising). CTF map, open outdoor + structure geometry. Still wait_frames, not wait_ms: 'waituntiltime'/'waittime' (qcommon/cmd.cpp) were only added to code/qcommon (the SP tree) so far - codemp/qcommon is a separate copy that doesn't have them yet, and +waittime here would just be an unrecognized command with no wait at all, not a working substitute. Port the same fix to codemp/qcommon before switching this to wait_ms."
     },
     {
       "id": "mp_duel1_spawn",
       "binary": "mp",
       "map": "duel1",
       "wait_frames": 300,
-      "notes": "MP renderer, second/different map for broader MP-side geometry and shader coverage."
+      "extra_set": {"fixedtime": 16},
+      "notes": "MP renderer, second/different map for broader MP-side geometry and shader coverage. Still wait_frames - see mp_ctf1_spawn's notes."
     }
   ]
 }
