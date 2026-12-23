@@ -59,7 +59,8 @@ If you have the Mac App Store Version of Jedi Academy, follow these steps to get
 
 **AI mode (single player)**
 
-Press `B` to let the game play your character, and again to take over. See [docs/ai-mode.md](docs/ai-mode.md).
+Press `B` to let the game play your character, and again to take over. You can change the key
+under Controls > Other. See [docs/ai-mode.md](docs/ai-mode.md).
 
 
 ## For Developers

@@ -1027,6 +1027,61 @@ qboolean MenuParse_fadeCycle( itemDef_t *item)
 	return qtrue;
 }
 
+#ifndef JK2_MODE
+/*
+===============
+Item_AddPlayerBotKey
+
+The game's controls menus have no row for the key of AI mode. Adds one below the key
+for the 3rd person view, on the page "Other", as a copy of that row.
+===============
+*/
+static void Item_AddPlayerBotKey( const itemDef_t *item )
+{
+	menuDef_t *menu = (menuDef_t *)item->parent;
+
+	for ( int i = 0; i < menu->itemCount; i++ )
+	{
+		if ( menu->items[i]->cvar && !Q_stricmp( menu->items[i]->cvar, "playerbot" ) )
+		{//this menu has its own
+			return;
+		}
+	}
+	if ( menu->itemCount >= MAX_MENUITEMS )
+	{
+		return;
+	}
+	itemDef_t *newItem = (itemDef_t *)UI_Alloc( sizeof( itemDef_t ) );
+	if ( !newItem )
+	{
+		return;
+	}
+
+	*newItem = *item;
+	newItem->window.name = (char *)String_Alloc( "playerbotkey" );
+	newItem->window.rectClient.y += item->window.rectClient.h;
+	newItem->text = (char *)String_Alloc( "AI Mode:" );
+	newItem->descText = String_Alloc( "Lets the game play your character, press again to take over" );
+	newItem->cvar = String_Alloc( "playerbot" );
+	newItem->typeData = NULL;
+	Item_ValidateTypeData( newItem );
+
+	//each menu has its own way to highlight the row under the mouse
+	if ( item->mouseEnter && strstr( item->mouseEnter, "button_glow" ) )
+	{
+		const rectDef_t *rect = &newItem->window.rectClient;
+		newItem->mouseEnter = String_Alloc( va( "show button_glow setitemrect button_glow %d %d %d %d show keybindstatus",
+			(int)rect->x, (int)rect->y - 2, (int)rect->w, (int)rect->h + 6 ) );
+	}
+	else if ( item->mouseEnter && strstr( item->mouseEnter, "highlight4" ) )
+	{
+		newItem->mouseEnter = String_Alloc( "show highlight5 show keybindstatus" );
+		newItem->mouseExit = String_Alloc( "hide highlight5 hide keybindstatus" );
+	}
+	menu->items[menu->itemCount++] = newItem;
+}
+#endif
+
 /*
 ===============
 Item_ApplyHacks
@@ -1110,6 +1165,13 @@ static void Item_ApplyHacks( itemDef_t *item ) {
 			Com_Printf( "Extended subtitles field to contain all voiceovers option.\n");
 		}
 	}
+
+#ifndef JK2_MODE
+	if ( item->type == ITEM_TYPE_BIND && item->parent && item->cvar && !Q_stricmp( item->cvar, "cg_thirdperson !" ) )
+	{
+		Item_AddPlayerBotKey( item );
+	}
+#endif
 
 #ifdef JK2_MODE
 	if ( item->type == ITEM_TYPE_MULTI && item->window.name && !Q_stricmp( item->window.name, "video_mode") && item->cvar && !Q_stricmp( item->cvar, "r_ext_texture_filter_anisotropic" ) ) {
@@ -5523,6 +5585,7 @@ static const char *g_bindCommands[] = {
 	"load quik",
 #else
 	"load quick",
+	"playerbot",
 #endif
 	"saberAttackCycle",
 #ifdef JK2_MODE

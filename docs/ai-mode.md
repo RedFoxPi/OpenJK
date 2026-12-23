@@ -5,16 +5,13 @@ switches and looks for the way on. You can switch it on and off at any time.
 
 | | |
 |---|---|
-| Key | `B`, if neither `B` nor `playerbot` is bound yet. Any other key: `bind <key> playerbot` in the console |
+| Key | `B` by default, change it under Controls > Other > "AI Mode". If you already use `B` for something else, no key is set |
 | Command | `playerbot` toggles, `playerbot on` and `playerbot off` set it |
 | State | cvar `g_playerBot`, survives level changes and loading, off when the game starts |
 
 While it is on, "AI mode" is shown above the health display. "AI mode: your turn" means it
 is on but leaves the controls to you: on vehicles, at emplaced guns, while looking through
 a scope, and when you are dead. It also waits during cutscenes.
-
-"Restore defaults" in the controls menu also clears this key. It comes back with the next
-start of the game.
 
 ## What it does
 
@@ -50,5 +47,9 @@ player's `usercmd_t`. Everything after that runs as if a person had pressed the 
   player's own Force jump level.
 * NPCs are kept from falling by clip brushes the player walks through, so
   `Bot_KeepOffLedges` checks the ground ahead of every step.
+
+The menu row for the key isn't in the game's menu files. `Item_AddPlayerBotKey`
+(`code/ui/ui_shared.cpp`) adds it when a controls menu is loaded, as a copy of the row for
+the 3rd person view.
 
 With `developer 1` the bot prints every goal it chooses.

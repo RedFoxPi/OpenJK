@@ -1331,10 +1331,15 @@ void CL_Init( void ) {
 	CL_StartHunkUsers();
 
 #ifndef JK2_MODE
-	// the key for AI mode isn't in the game's default.cfg
-	if ( Key_GetKey( "playerbot" ) == -1 && !VALIDSTRING( Key_GetBinding( A_CAP_B ) ) )
+	// The key for AI mode isn't in the game's default.cfg. Set it once, after that it's up to
+	// the player like any other key.
+	if ( !Cvar_Get( "cl_playerBotKeySet", "0", CVAR_ARCHIVE_ND|CVAR_NORESTART )->integer )
 	{
-		Key_SetBinding( A_CAP_B, "playerbot" );
+		if ( Key_GetKey( "playerbot" ) == -1 && !VALIDSTRING( Key_GetBinding( A_CAP_B ) ) )
+		{
+			Key_SetBinding( A_CAP_B, "playerbot" );
+		}
+		Cvar_Set( "cl_playerBotKeySet", "1" );
 	}
 #endif
 
