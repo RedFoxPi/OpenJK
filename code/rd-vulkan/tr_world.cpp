@@ -247,6 +247,11 @@ struct WorldSurfaceBatch
 	// fog-only surfaces (RB_FogPass with FP_LE). What lies behind it is
 	// fogged through it.
 	bool fogOnly = false;
+	// The stage's colour is halved for the overbright bits
+	// (vkShaderStage_t::identityLight; waves are when evaluated).
+	bool identityLight = false;
+	image_t *lightmap = nullptr;	// its lightmap, if this draws one (r_lightmap)
+	bool curve = false;	// r_nocurves
 	// A surface whose later stages multiply (VK_MultipliesOnto) can't be
 	// fogged stage by stage in a fog volume: its stages (foggedLast) leave
 	// that out, and a last batch (fogPass) draws it over them.
@@ -284,6 +289,7 @@ struct PvsView
 	std::vector<char> surfaces;	// per BSP surface; empty: no visibility data
 	std::vector<VisibleBatch> batches;
 	bool batchesDirty = true;
+	int leafs = 0;	// for r_speeds
 };
 static const int NUM_PVS_VIEWS = 4;
 static PvsView s_pvsViews[NUM_PVS_VIEWS];
@@ -807,13 +813,11 @@ void VK_UploadDeviceLocalBuffer( const void *data, VkDeviceSize size, VkBufferUs
 // the same data vanilla applies it to (lightmap texels and vertex colours)
 // at load time: shift by r_mapOverBrightBits - tr.overbrightBits, then scale
 // the colour back down by its largest channel instead of clipping to white.
-// tr.overbrightBits is taken as 0: vanilla forces it to 0 without hardware
-// gamma or when windowed, and r_overBrightBits defaults to 0 anyway. With
-// the default r_mapOverBrightBits 0 this changes nothing - see README.md's
+// With the default r_mapOverBrightBits 0 this changes nothing - see README.md's
 // "World lightmaps were drawn at twice vanilla's brightness".
 static void VK_ColorShiftLightingBytes( const byte in[3], byte out[3] )
 {
-	int shift = r_mapOverBrightBits ? r_mapOverBrightBits->integer : 0;
+	int shift = ( r_mapOverBrightBits ? r_mapOverBrightBits->integer : 0 ) - vk.overbrightBits;
 	if ( shift < 0 )
 	{
 		shift = 0;
@@ -834,6 +838,21 @@ static void VK_ColorShiftLightingBytes( const byte in[3], byte out[3] )
 	out[2] = (byte)b;
 }
 
+// r_lightmap 2: a lightmap texel as a colour for its brightness, rd-vanilla's
+// HSVtoRGB( intensity, 1, 0.5 ).
+static void VK_LightmapIntensityColor( const byte rgb[3], byte out[3] )
+{
+	const float intensity = 0.33f * rgb[0] + 0.685f * rgb[1] + 0.063f * rgb[2];
+	const float h = ( intensity > 255.0f ? 1.0f : intensity / 255.0f ) * 5.0f;
+	const int i = (int)h;
+	const float f = h - i, v = 0.5f, q = v * ( 1.0f - f ), t = v * f;
+	const float colors[6][3] = { { v, t, 0 }, { q, v, 0 }, { 0, v, t }, { 0, q, v }, { t, 0, v }, { v, 0, q } };
+	for ( int c = 0; c < 3; c++ )
+	{
+		out[c] = (byte)( colors[i][c] * 255.0f );
+	}
+}
+
 static void VK_LoadLightmaps( const byte *lumpData, int lumpLen )
 {
 	const int imageSize = LIGHTMAP_WIDTH * LIGHTMAP_HEIGHT * 3;
@@ -845,7 +864,14 @@ static void VK_LoadLightmaps( const byte *lumpData, int lumpLen )
 		const byte *rgb = lumpData + (size_t)i * imageSize;
 		for ( int p = 0; p < LIGHTMAP_WIDTH * LIGHTMAP_HEIGHT; p++ )
 		{
-			VK_ColorShiftLightingBytes( rgb + (size_t)p * 3, &rgba[(size_t)p * 4] );
+			if ( r_lightmap->integer == 2 )
+			{
+				VK_LightmapIntensityColor( rgb + (size_t)p * 3, &rgba[(size_t)p * 4] );
+			}
+			else
+			{
+				VK_ColorShiftLightingBytes( rgb + (size_t)p * 3, &rgba[(size_t)p * 4] );
+			}
 			rgba[(size_t)p * 4 + 3] = 255;
 		}
 
@@ -1375,7 +1401,8 @@ void VK_SetRangedFog( float dist )
 // rather than the global fog (they use different curves, world.frag).
 static float VK_FogPushDistance( int fogIndex, float opaqueDist )
 {
-	return fogIndex == s_globalFogIndex ? opaqueDist : -opaqueDist;
+	// r_drawfog 1: the global fog too is a pass over the surface.
+	return fogIndex == s_globalFogIndex && r_drawfog->integer != 1 ? opaqueDist : -opaqueDist;
 }
 
 static float VK_ComputeRangedFogStart( int fogIndex, float opaqueDist );
@@ -1384,6 +1411,10 @@ static float VK_ComputeRangedFogStart( int fogIndex, float opaqueDist );
 // and fogStart.x. False for no fog.
 static bool VK_SurfaceFogPush( int fogIndex, float color[3], float &pushDistance, float &start )
 {
+	if ( !r_drawfog->integer )
+	{
+		return false;
+	}
 	if ( s_laGoggles )
 	{
 		VectorCopy( s_laGogglesFog.color, color );
@@ -1398,7 +1429,8 @@ static bool VK_SurfaceFogPush( int fogIndex, float color[3], float &pushDistance
 	const WorldFogEntry &fog = s_worldFogs[fogIndex];
 	VectorCopy( fog.color, color );
 	pushDistance = VK_FogPushDistance( fogIndex, fog.opaqueDist );
-	start = VK_ComputeRangedFogStart( fogIndex, fog.opaqueDist );
+	// (Ranged fog is GL fog: not with r_drawfog 1.)
+	start = r_drawfog->integer == 1 ? 0.0f : VK_ComputeRangedFogStart( fogIndex, fog.opaqueDist );
 	return true;
 }
 
@@ -2195,7 +2227,8 @@ bool VK_StagesShareColor( const vkShaderStage_t &a, const vkShaderStage_t &b )
 		return x.func == y.func && x.base == y.base && x.amp == y.amp && x.phase == y.phase && x.freq == y.freq;
 	};
 	return ( a.rgbGen != STAGECOLOR_WAVE || sameWave( a.rgbWave, b.rgbWave ) ) &&
-		( a.alphaGen != STAGECOLOR_WAVE || sameWave( a.alphaWave, b.alphaWave ) );
+		( a.alphaGen != STAGECOLOR_WAVE || sameWave( a.alphaWave, b.alphaWave ) ) &&
+		( !vk.overbrightBits || a.identityLight == b.identityLight );
 }
 
 // Whether a surface with several light styles can be drawn in one pass,
@@ -2212,7 +2245,8 @@ static bool VK_SumsLightStyles( const char *shaderName, const std::vector<WorldS
 	const vkShaderStage_t &lightmap = *passes[0].stage, &image = *passes[1].stage;
 	return lightmap.mapType == STAGEMAP_LIGHTMAP && !passes[0].blend && image.srcBlend == VK_BLEND_FACTOR_DST_COLOR &&
 		lightmap.rgbGen == STAGECOLOR_IDENTITY && image.alphaFunc == 0 && !image.glow && passes[1].frames.size() == 1 &&
-		!image.tcGenEnvironment && !image.tcGenLightmap && image.turbAmplitude == 0.0f;
+		!image.tcGenEnvironment && !image.tcGenLightmap && image.turbAmplitude == 0.0f &&
+		!( vk.overbrightBits && ( lightmap.identityLight || image.identityLight ) );
 }
 
 static VkDescriptorSet VK_GetStyleDescriptorSet( const dsurface_t &surf )
@@ -2499,7 +2533,7 @@ static bool VK_AABBOutsideFrustum( const float mins[3], const float maxs[3], con
 static void VK_DrawWorldSurfaceSprites( VkCommandBuffer cmd, const refdef_t *fd, const float planes[6][4],
 	const vkWorldPushConstants_t &viewPush, vkWorldPushConstants_t &worldPush )
 {
-	if ( s_spriteGroups.empty() || !vk.spriteVertexBufferMapped )
+	if ( s_spriteGroups.empty() || !vk.spriteVertexBufferMapped || !r_surfaceSprites->integer || !r_drawworld->integer )
 	{
 		return;
 	}
@@ -2695,7 +2729,7 @@ static void VK_DrawWorldSurfaceSprites( VkCommandBuffer cmd, const refdef_t *fd,
 		push.fogStart[1] = push.fogStart[2] = 0.0f;
 		push.uvScale[3] = (float)group.stage->alphaFunc;
 		push.turb[0] = push.turb[1] = 0.0f;
-		push.lightDirPacked = s_laGoggles ? ( 64u << 24 ) : 0;	// vertex colour and alpha
+		push.lightDirPacked = s_laGoggles || r_fullbright->integer ? ( 64u << 24 ) : 0;	// vertex colour and alpha
 		push.ambientPacked = 0;
 		push.directedPacked = 0;
 		if ( !VK_SurfaceFogPush( group.fogIndex, push.fogColor, push.fogColor[3], push.fogStart[0] ) )
@@ -2718,6 +2752,8 @@ static void VK_DrawWorldSurfaceSprites( VkCommandBuffer cmd, const refdef_t *fd,
 		const VkDeviceSize offset = (VkDeviceSize)first * sizeof( WorldVertex );
 		vkCmdBindVertexBuffers( cmd, 0, 1, &vk.spriteVertexBuffer, &offset );
 		vkCmdDraw( cmd, count, 1, 0, 0 );
+		VK_DebugBuffers( vk.spriteVertexBuffer, offset, VK_NULL_HANDLE );
+		VK_DebugDraw( DEBUG_VERTEX_WORLD, push.mvp, 0, count );
 		drewAny = true;
 	}
 	if ( drewAny )
@@ -3027,6 +3063,11 @@ void VK_ApplyVertexDeforms( const std::vector<vkDeform_t> &deforms, WorldVertex 
 // (which also makes them a step darker at full light: 255 * c >> 8).
 static void VK_FinalVertexColor( const StyledVertex &v, float out[4] )
 {
+	if ( r_fullbright->integer )
+	{
+		out[0] = out[1] = out[2] = 1.0f;
+		return;
+	}
 	uint32_t sum[3] = { 0, 0, 0 };
 	for ( int k = 0; k < MAXLIGHTMAPS && v.styles[k] < LS_UNUSED; k++ )
 	{
@@ -3210,6 +3251,8 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		}
 		else if ( !pass.exactVertex )
 		{
+			b.identityLight = vk.overbrightBits && st.rgbGen != STAGECOLOR_WAVE &&
+				( st.identityLight || ( collapsed && passes[0].stage->identityLight ) );
 			if ( st.rgbGen != STAGECOLOR_VERTEX )
 			{
 				b.stageFlags |= 1u;
@@ -3255,9 +3298,11 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 			b.lightStyle = pass.lightStyle;
 			b.styleLayer = pass.styleLayer;
 			b.stageFlags = 3u;
+			b.lightmap = pass.styleImage;
 		}
 		else if ( st.mapType == STAGEMAP_LIGHTMAP )
 		{
+			b.lightmap = lightmap;
 			b.descriptorSet = VK_GetStageDescriptorSet( s_whiteLightmap, lightmap, false );
 		}
 		else if ( st.mapType == STAGEMAP_WHITE )
@@ -3274,6 +3319,7 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 				b.animFrames.push_back( VK_GetStageDescriptorSet( frame, collapsed ? lightmap : s_whiteLightmap, clamp ) );
 			}
 			b.descriptorSet = b.animFrames[0];
+			b.lightmap = collapsed ? lightmap : nullptr;
 			if ( b.animFrames.size() > 1 )
 			{
 				b.animFreq = st.animFreq;
@@ -3282,6 +3328,10 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 			{
 				b.animFrames.clear();
 			}
+		}
+		if ( b.lightmap == s_whiteLightmap )
+		{
+			b.lightmap = nullptr;	// lit by its vertices
 		}
 		b.foggedLast = foggedLast;
 		b.fogFade = fades ? VK_StageFogFade( st ) : -1;
@@ -3293,6 +3343,7 @@ static void VK_AddWorldStageBatches( const std::vector<WorldStagePass> &passes, 
 		WorldSurfaceBatch b = s_worldSurfaces[firstBatch];
 		b.foggedLast = false;
 		b.fogPass = true;
+		b.lightmap = nullptr;
 		b.needsBackdrop = true;	// it blends
 		b.pipeline = VK_FogPassPipeline( !twoSided, polygonOffset, b.alphaFunc != 0 );
 		b.styleSet = VK_NULL_HANDLE;
@@ -3461,7 +3512,7 @@ static void VK_GroupWorldSurfacesByState( std::vector<uint32_t> &indexes )
 		float animFreq, scrollS, scrollT, scaleS, scaleT, turb[3], stageColor[4];
 		uint32_t stageFlags;
 		int blendMode, alphaFunc, fogIndex, fogOverride, deformGroup, bmodel, stageIndex, lightStyle, styleLayer, fogFade, sumStyles[MAXLIGHTMAPS - 1];
-		uint8_t vertexLit, envMap, depthWrite, twoSided, rgbWave, alphaWave, forceSight, foggedLast, fogPass;
+		uint8_t vertexLit, envMap, depthWrite, twoSided, rgbWave, alphaWave, forceSight, foggedLast, fogPass, identityLight;
 	};
 	std::vector<int> groupOrder;							// groupIds in first-appearance order
 	std::unordered_map<int, std::string> groupKeys;
@@ -3490,6 +3541,7 @@ static void VK_GroupWorldSurfacesByState( std::vector<uint32_t> &indexes )
 		k.vertexLit = b.vertexLit; k.envMap = b.envMap; k.depthWrite = b.depthWrite; k.twoSided = b.twoSided;
 		k.rgbWave = b.rgbWave; k.alphaWave = b.alphaWave; k.forceSight = b.forceSight;
 		k.foggedLast = b.foggedLast; k.fogPass = b.fogPass; k.fogFade = b.fogFade;
+		k.identityLight = b.identityLight;
 		auto it = groupKeys.find( b.groupId );
 		if ( it == groupKeys.end() )
 		{
@@ -3694,12 +3746,27 @@ qboolean R_inPVS( vec3_t p1, vec3_t p2 )
 
 static void VK_MarkVisibleSurfaces( const refdef_t *fd )
 {
-	if ( s_pvsViews[s_pvsView].surfaces.empty() )
+	if ( s_pvsViews[s_pvsView].surfaces.empty() || r_lockpvs->integer )
 	{
 		return;
 	}
 	const int leaf = VK_PointInLeaf( fd->vieworg );
-	const int cluster = ( leaf >= 0 && leaf < (int)s_visLeafs.size() ) ? s_visLeafs[leaf].cluster : -1;
+	int cluster = ( leaf >= 0 && leaf < (int)s_visLeafs.size() ) ? s_visLeafs[leaf].cluster : -1;
+	vk_pc.viewCluster = cluster;
+	static int s_shownCluster = -2;
+	if ( !r_showcluster->integer )
+	{
+		s_shownCluster = -2;
+	}
+	else if ( cluster != s_shownCluster )
+	{
+		s_shownCluster = cluster;
+		ri.Printf( PRINT_ALL, "cluster:%i  area:%i\n", cluster, leaf >= 0 && leaf < (int)s_visLeafs.size() ? s_visLeafs[leaf].area : -1 );
+	}
+	if ( r_novis->integer )
+	{
+		cluster = -1;	// all of it
+	}
 	for ( int i = 0; i < NUM_PVS_VIEWS; i++ )
 	{
 		if ( s_pvsViews[i].cluster == cluster && !memcmp( s_pvsViews[i].areamask, fd->areamask, sizeof( fd->areamask ) ) )
@@ -3712,6 +3779,7 @@ static void VK_MarkVisibleSurfaces( const refdef_t *fd )
 	s_pvsNextView = ( s_pvsNextView + 1 ) % NUM_PVS_VIEWS;
 	PvsView &view = s_pvsViews[s_pvsView];
 	view.cluster = cluster;
+	view.leafs = 0;
 	view.batchesDirty = true;
 	memcpy( view.areamask, fd->areamask, sizeof( view.areamask ) );
 	if ( cluster < 0 || cluster >= s_visNumClusters || s_visData.empty() )
@@ -3731,6 +3799,7 @@ static void VK_MarkVisibleSurfaces( const refdef_t *fd )
 		{
 			continue;	// door closed
 		}
+		view.leafs++;
 		for ( int i = 0; i < l.numLeafSurfaces; i++ )
 		{
 			const int index = l.firstLeafSurface + i;
@@ -4014,6 +4083,21 @@ void RE_LoadWorldMap( const char *name )
 
 	const dshader_t *shaders = (const dshader_t *)lumpData( LUMP_SHADERS );
 	int numShaders = lumpCount( LUMP_SHADERS, sizeof( dshader_t ) );
+	std::vector<dshader_t> singleShader;
+	if ( r_singleShader->integer )
+	{
+		// rd-vanilla's default shader on everything but the sky.
+		singleShader.assign( shaders, shaders + numShaders );
+		for ( dshader_t &shader : singleShader )
+		{
+			if ( !( shader.surfaceFlags & SURF_SKY ) )
+			{
+				Q_strncpyz( shader.shader, VK_DefaultImage()->name.c_str(), sizeof( shader.shader ) );
+				shader.contentFlags &= ~CONTENTS_FOG;
+			}
+		}
+		shaders = singleShader.data();
+	}
 
 	const drawVert_t *verts = (const drawVert_t *)lumpData( LUMP_DRAWVERTS );
 	int numVerts = lumpCount( LUMP_DRAWVERTS, sizeof( drawVert_t ) );
@@ -4254,7 +4338,7 @@ void RE_LoadWorldMap( const char *name )
 			continue;
 		}
 
-		int lightmapNum = surf.lightmapNum[0];
+		int lightmapNum = r_singleShader->integer ? -1 : surf.lightmapNum[0];	// -1: none
 		// A shader with a script definition is drawn stage by stage
 		// (README.md's "Multi-stage shaders for world geometry"); one with
 		// none, or whose stages can't be drawn at all, keeps the
@@ -4417,13 +4501,16 @@ void RE_LoadWorldMap( const char *name )
 		// real colour automatically as long as it's written here first.
 		// Multi-stage surfaces always get their real vertex colour: each
 		// stage picks vertex colour or its own constant (stageFlags).
-		if ( lightmapNum < 0 || multiStage )
+		if ( ( lightmapNum < 0 || multiStage ) && !r_singleShader->integer )
 		{
 			for ( int v = 0; v < surf.numVerts; v++ )
 			{
 				const byte *c = verts[surf.firstVert + v].color[0];
-				byte shifted[3];
-				VK_ColorShiftLightingBytes( c, shifted );
+				byte shifted[3] = { 255, 255, 255 };
+				if ( !r_fullbright->integer || lightmapNum != -3 )
+				{
+					VK_ColorShiftLightingBytes( c, shifted );
+				}
 				WorldVertex &wv = cpuVerts[surf.firstVert + v];
 				wv.color[0] = shifted[0] / 255.0f;
 				wv.color[1] = shifted[1] / 255.0f;
@@ -4721,6 +4808,7 @@ void RE_LoadWorldMap( const char *name )
 				VK_GetShaderDepthWrite( shaders[surf.shaderNum].shader ),
 				VK_GetShaderTwoSided( shaders[surf.shaderNum].shader ) } );
 			s_worldSurfaces.back().groupId = i;
+			s_worldSurfaces.back().lightmap = lightmap != s_whiteLightmap && !fogOnly ? lightmap : nullptr;
 			if ( VK_GetShaderPolygonOffset( shaders[surf.shaderNum].shader ) )
 			{
 				// The fixed pipelines have no depth bias: the equivalent
@@ -4748,6 +4836,7 @@ void RE_LoadWorldMap( const char *name )
 		for ( size_t b = batchesBefore; b < s_worldSurfaces.size(); b++ )
 		{
 			s_worldSurfaces[b].patchLod = patchLodIndex;
+			s_worldSurfaces[b].curve = isPatch;
 			s_worldSurfaces[b].bmodel = surfaceModel[i];
 			s_worldSurfaces[b].forceSight = ( shaders[surf.shaderNum].surfaceFlags & SURF_FORCESIGHT ) != 0;
 		}
@@ -5118,7 +5207,7 @@ static void VK_BuildProjectionMatrix( const refdef_t *fd, float *out )
 	// measured worst case (camera at one corner, geometry at the opposite
 	// one) with margin for other maps, without being large enough to cause
 	// obviously bad depth-buffer precision for near geometry.
-	const float zFar = 65536.0f;
+	const float zFar = VK_Z_FAR;
 
 	float ymax = zNear * tanf( fd->fov_y * (float)M_PI / 360.0f );
 	float ymin = -ymax;
@@ -5174,6 +5263,10 @@ static void VK_ExtractFrustumPlanes( const float *mvp, float planes[6][4] )
 // outsidePlane, if given, gets the plane that rejected it.
 static bool VK_AABBOutsideFrustum( const float mins[3], const float maxs[3], const float planes[6][4], int *outsidePlane )
 {
+	if ( r_nocull->integer == 1 )
+	{
+		return false;
+	}
 	for ( int i = 0; i < 6; i++ )
 	{
 		const float *p = planes[i];
@@ -5254,7 +5347,7 @@ void VK_ShutdownFlareQueries( void )
 void VK_DrawWorldFlares( const float *mvp, const refdef_t *fd )
 {
 	static cvar_t *r_flares = ri.Cvar_Get( "r_flares", "1", CVAR_ARCHIVE_ND );
-	if ( s_worldFlares.empty() || !vk.frameActive || !r_flares->integer || vk.glowPass )
+	if ( s_worldFlares.empty() || !vk.frameActive || !r_flares->integer || vk.glowPass || !r_drawworld->integer )
 	{
 		return;
 	}
@@ -5342,7 +5435,11 @@ void VK_DrawWorldFlares( const float *mvp, const refdef_t *fd )
 		}
 		else if ( rgbGen == STAGECOLOR_WAVE )
 		{
-			color[0] = color[1] = color[2] = Com_Clamp( 0.0f, 1.0f, VK_EvalStageWave( flare.stage->rgbWave, timeSeconds ) );
+			color[0] = color[1] = color[2] = Com_Clamp( 0.0f, 1.0f, VK_EvalStageRgbWave( flare.stage->rgbWave, timeSeconds ) );
+		}
+		if ( flare.stage && flare.stage->identityLight && rgbGen != STAGECOLOR_WAVE )
+		{
+			VectorScale( color, VK_IdentityLightColor(), color );
 		}
 		// rd-vanilla's adjustColorsForFog for an additive stage (poly.vert's
 		// flag 8). The quad faces the camera, so all of it is at one depth.
@@ -5359,6 +5456,9 @@ void VK_DrawWorldFlares( const float *mvp, const refdef_t *fd )
 		draws.push_back( { s_flareCursor, &flare } );
 		addQuad( origin, radius, radius, color );
 	}
+	vk_pc.flareAdds += (int)s_worldFlares.size();
+	vk_pc.flareTests += (int)tests.size();
+	vk_pc.flareRenders += (int)draws.size();
 	if ( draws.empty() && tests.empty() )
 	{
 		return;
@@ -5442,6 +5542,15 @@ static bool s_sceneOnClearColor = false;
 
 void RE_RenderScene( const refdef_t *fd )
 {
+	if ( r_norefresh->integer )
+	{
+		VK_ConsumeSceneLists();
+		return;
+	}
+	if ( !r_drawentities->integer )
+	{
+		VK_DropSceneEntities();
+	}
 	VectorCopy( fd->viewaxis[0], s_lastViewForward );
 	// Dynamic glow (r_DynamicGlow): like vanilla, for scenes with a world.
 	const bool glow = r_DynamicGlow->integer && vk.frameActive && s_worldLoaded && !( fd->rdflags & RDF_NOWORLDMODEL );
@@ -5571,6 +5680,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		VK_DrawBurningEntities();
 		VK_DrawDistortionEntities( mvp, fd, viewport, scissor );
 		VK_DrawDistortionFill( fd, viewport, scissor );
+		VK_DrawDebugLines( &viewport );
 		VK_RestoreFullViewport( vk.activeCommandBuffer );
 		return;
 	}
@@ -5707,6 +5817,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		uint32_t bridge = 0;
 		// The state group and stage it was built for (-1: don't compare).
 		int stateGroup = -1, stageIndex = 0;
+		bool culled = false;	// for VK_DebugDraw
 	} pending;
 	// A surface left out because it is outside one of the view's side
 	// planes has no pixels, so drawing it changes nothing but costs its
@@ -5723,12 +5834,22 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	};
 	// boundStyleSet: set 1 and vertex bindings 1-3 (WorldSurfaceBatch::styleSet).
 	VkDescriptorSet boundSet = VK_NULL_HANDLE, boundStyleSet = VK_NULL_HANDLE;
+	bool drawingDlights = false;
 	auto flushPending = [&]()
 	{
 		if ( pending.count )
 		{
 			vkCmdDrawIndexed( cmd, pending.count, 1, pending.firstIndex, pending.vertexOffset, 0 );
 			vk.statsWorldDraws++;
+			if ( drawingDlights )
+			{
+				vk_pc.dlightIndexes += pending.count;
+			}
+			else
+			{
+				VK_DebugBuffers( deformBufferBound ? s_deformVertexBuffer : s_worldVertexBuffer, 0, s_worldIndexBuffer );
+				VK_DebugDraw( DEBUG_VERTEX_WORLD, worldPush.mvp, pending.firstIndex, pending.count, pending.vertexOffset, pending.culled );
+			}
 			pending.count = 0;
 			pending.bridge = 0;
 			pending.stateGroup = -1;
@@ -5756,7 +5877,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			// depth 0); from inside it fogs by distance.
 			return;
 		}
-		if ( batch.fogPass && ( vk.glowPass || !( s_laGoggles || ( batch.fogIndex >= 0 && batch.fogIndex != s_globalFogIndex ) ) ) )
+		if ( batch.fogPass && ( vk.glowPass || !( s_laGoggles || ( batch.fogIndex >= 0 && ( batch.fogIndex != s_globalFogIndex || r_drawfog->integer == 1 ) ) ) ) )
 		{
 			return;	// not in a fog volume
 		}
@@ -5809,8 +5930,18 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		// worldPipelineAlphaDepthWrite rather than a strict two-total bound -
 		// an accepted, minor cost for how rare real usage is, not worth a
 		// second sort key over.
+		const bool onlyLightmap = r_lightmap->integer && batch.lightmap;
+		if ( r_lightmap->integer && !batch.lightmap && batch.stageIndex && !batch.fogPass )
+		{
+			return;	// only a surface's lightmap, or else its first stage
+		}
 		VkPipeline pipeline;
-		if ( batch.pipeline )
+		if ( onlyLightmap )
+		{
+			// In place of the earlier stages, not blended with them.
+			pipeline = VK_GetWorldStagePipeline( false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, true, !batch.twoSided, false, false, false );
+		}
+		else if ( batch.pipeline )
 		{
 			pipeline = batch.pipeline;
 		}
@@ -5826,7 +5957,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 				? ( batch.depthWrite ? vk.worldPipelineAlphaDepthWriteCulled : vk.worldPipelineAlphaCulled )
 				: ( batch.blendMode == BLEND_ADDITIVE ) ? vk.worldPipelineAdditiveCulled : vk.worldPipelineCulled;
 		}
-		if ( !batch.pipeline )
+		if ( !batch.pipeline && !onlyLightmap )
 		{
 			pipeline = VK_WorldPipelineFor( pipeline, batch.alphaFunc );
 		}
@@ -5893,12 +6024,16 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			}
 			if ( batch.rgbWave )
 			{
-				const float glow = VK_EvalStageWave( batch.rgbWaveParams, batchTime );
+				const float glow = VK_EvalStageRgbWave( batch.rgbWaveParams, batchTime );
 				color[0] = color[1] = color[2] = glow;
 			}
 			if ( batch.alphaWave )
 			{
 				color[3] = VK_EvalStageWave( batch.alphaWaveParams, batchTime );
+			}
+			if ( batch.identityLight )
+			{
+				VectorScale( color, VK_IdentityLightColor(), color );
 			}
 			for ( int c = 0; c < 4; c++ )
 			{
@@ -5907,8 +6042,12 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			}
 		}
 		// Bit 6: lightmaps white (light amplification goggles).
-		next.lightDirPacked = ( flags | ( s_laGoggles ? 64u : 0u ) ) << 24;
+		next.lightDirPacked = ( flags | ( s_laGoggles || r_fullbright->integer ? 64u : 0u ) ) << 24;
 		next.directedPacked = stageColorPacked;
+		if ( batch.identityLight && !( flags & 1u ) )
+		{
+			next.ambientPacked = 0x007f7f7fu;	// world.vert's tint for the vertex colour
+		}
 
 		if ( VK_SurfaceFogPush( batch.fogIndex, next.fogColor, next.fogColor[3], next.fogStart[0] ) )
 		{
@@ -5938,7 +6077,14 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			next.fogColor[0] = next.fogColor[1] = next.fogColor[2] = next.fogColor[3] = 0.0f;
 			next.fogStart[0] = 0.0f;
 		}
-		if ( batch.styleSet )
+		if ( onlyLightmap )
+		{
+			next.lightDirPacked = ( next.lightDirPacked & ( 64u << 24 ) ) | ( 3u << 24 );
+			next.directedPacked = batch.lightStyle >= 0 ? stageColorPacked : 0xffffffffu;
+			next.ambientPacked = 0;
+			next.uvScale[3] = next.turb[0] = 0.0f;
+		}
+		else if ( batch.styleSet )
 		{
 			// world_styles.frag: the further styles' current colours.
 			uint32_t colors[MAXLIGHTMAPS - 1] = {};
@@ -5958,6 +6104,11 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		{
 			set = batch.animFrames[VK_AnimMapFrame( batch.stage, (int)batch.animFrames.size(), batch.animFreq, batchTime, animIndex )];
 		}
+		if ( onlyLightmap )
+		{
+			set = VK_GetStageDescriptorSet( s_whiteLightmap, batch.lightmap, false );
+		}
+		const VkDescriptorSet styleSet = onlyLightmap ? VK_NULL_HANDLE : batch.styleSet;
 		// A deformed surface draws its per-frame copy: same indices, which
 		// point into the world buffer, shifted by vertexOffset onto the
 		// copy's place in s_deformVertexBuffer.
@@ -5981,7 +6132,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		// tess buffer; driver cost is per draw call, and t2_rancor issued
 		// ~12000 of them per frame.
 		if ( pending.count && pipeline == vk.lastBoundPipeline && set == boundSet &&
-			( !batch.styleSet || batch.styleSet == boundStyleSet ) && deformed == deformBufferBound &&
+			( !styleSet || styleSet == boundStyleSet ) && deformed == deformBufferBound &&
 			vertexOffset == pending.vertexOffset && memcmp( &next, &worldPush, sizeof( next ) ) == 0 && extendPending() )
 		{
 			pending.stateGroup = batch.stateGroup;
@@ -6006,7 +6157,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 				0, 1, &set, 0, nullptr );
 			boundSet = set;
 		}
-		if ( batch.styleSet && batch.styleSet != boundStyleSet )
+		if ( styleSet && styleSet != boundStyleSet )
 		{
 			if ( !boundStyleSet )
 			{
@@ -6019,8 +6170,8 @@ static void VK_RenderSceneView( const refdef_t *fd )
 				vkCmdBindVertexBuffers( cmd, 1, MAXLIGHTMAPS - 1, buffers, offsets );
 			}
 			vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
-				1, 1, &batch.styleSet, 0, nullptr );
-			boundStyleSet = batch.styleSet;
+				1, 1, &styleSet, 0, nullptr );
+			boundStyleSet = styleSet;
 		}
 		if ( deformed != deformBufferBound )
 		{
@@ -6033,6 +6184,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		pending.vertexOffset = vertexOffset;
 		pending.stateGroup = batch.stateGroup;
 		pending.stageIndex = batch.stageIndex;
+		pending.culled = !batch.twoSided;
 	};
 
 	// Inline BSP models (doors, movers, fans, func_static, breakables),
@@ -6097,7 +6249,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			for ( uint32_t index : bm.batches )
 			{
 				const WorldSurfaceBatch &batch = s_worldSurfaces[index];
-				if ( ( batch.blendMode != BLEND_OPAQUE ) == blended )
+				if ( ( batch.blendMode != BLEND_OPAQUE ) == blended && !( batch.curve && r_nocurves->integer ) )
 				{
 					drawBatch( batch, base, entTime, VK_EntityAnimIndex( *ent ) );
 				}
@@ -6122,6 +6274,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			return;
 		}
 		flushPending();
+		drawingDlights = true;
 		struct
 		{
 			float mvp[16];
@@ -6147,8 +6300,10 @@ static void VK_RenderSceneView( const refdef_t *fd )
 					origin[2] + r < surf.mins[2] || origin[2] - r > surf.maxs[2] ||
 					( cullToFrustum && VK_AABBOutsideFrustum( surf.mins, surf.maxs, frustumPlanes ) ) )
 				{
+					vk_pc.dlightSurfacesCulled++;
 					continue;
 				}
+				vk_pc.dlightSurfaces++;
 				int32_t vertexOffset = 0;
 				const bool deformed = surf.deformGroup >= 0 && s_deformVertexBuffer;
 				if ( deformed )
@@ -6257,6 +6412,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			vkCmdBindVertexBuffers( cmd, 0, 1, &s_worldVertexBuffer, &zero );
 			deformBufferBound = false;
 		}
+		drawingDlights = false;
 		// The dlight push overwrote the world push constants: make the next
 		// drawBatch push its own again (no real push is all 0xff bytes).
 		memset( &worldPush, 0xff, sizeof( worldPush ) );
@@ -6296,7 +6452,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	{
 		skyDrawn = true;
 		int skyFirst[6][2], skyLast[6][2];
-		const bool showsSky = s_skyLoaded && !( s_skyboxPortal && !( fd->rdflags & RDF_SKYBOXPORTAL ) ) && !vk.glowPass;
+		const bool showsSky = s_skyLoaded && r_drawworld->integer && !( s_skyboxPortal && !( fd->rdflags & RDF_SKYBOXPORTAL ) ) && !vk.glowPass;
 		for ( int skyIndex = 0; showsSky && skyIndex < s_numSkies; skyIndex++ )
 		{
 			if ( s_sceneOnClearColor && s_skyIsClearColor[skyIndex] )
@@ -6349,11 +6505,15 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			// .shader-driven surface the same way BSP geometry is).
 			skyPush.uvScale[0] = 1.0f;
 			skyPush.uvScale[1] = 1.0f;
+			if ( vk.overbrightBits && !s_skyIsClearColor[skyIndex] )
+			{
+				skyPush.ambientPacked = 0x007f7f7fu;	// DrawSkyBox: tr.identityLight
+			}
 			vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 				0, sizeof( skyPush ), &skyPush );
 
 			VkViewport skyViewport = viewport;
-			skyViewport.minDepth = skyViewport.maxDepth = 1.0f;
+			skyViewport.minDepth = skyViewport.maxDepth = r_showsky->integer ? viewport.minDepth : 1.0f;
 			vkCmdSetViewport( cmd, 0, 1, &skyViewport );
 
 			VkDeviceSize skyVertexOffset = 0;
@@ -6410,7 +6570,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	// the same vertex shader wrote, so of several surfaces at one depth the
 	// last one drawn still wins.
 	static cvar_t *r_depthPrepass = ri.Cvar_Get( "r_depthPrepass", "1", CVAR_ARCHIVE );
-	if ( r_depthPrepass->integer && !vk.glowPass )
+	if ( r_depthPrepass->integer && !vk.glowPass && r_drawworld->integer && !r_nocurves->integer )
 	{
 		for ( int culled = 0; culled < 2; culled++ )
 		{
@@ -6513,8 +6673,14 @@ static void VK_RenderSceneView( const refdef_t *fd )
 		memset( &worldPush, 0xff, sizeof( worldPush ) );
 	};
 
+	// r_showsky: the sky over everything, at the end.
+	const bool showSkyLast = r_showsky->integer && !vk.glowPass;
+	skyDrawn = showSkyLast;
+
 	int drawnCount = 0;
-	for ( const VisibleBatch &visible : pvsView.batches )
+	vk_pc.leafs += pvsView.leafs;
+	static const std::vector<VisibleBatch> noBatches;
+	for ( const VisibleBatch &visible : r_drawworld->integer ? pvsView.batches : noBatches )
 	{
 		int outsidePlane = 0;
 		if ( VK_AABBOutsideFrustum( visible.mins, visible.maxs, frustumPlanes, &outsidePlane ) )
@@ -6523,9 +6689,14 @@ static void VK_RenderSceneView( const refdef_t *fd )
 			{
 				skipOutsideBatch( s_worldSurfaces[visible.index] );
 			}
+			vk_pc.surfacesCulled++;
 			continue;
 		}
 		const WorldSurfaceBatch &batch = s_worldSurfaces[visible.index];
+		if ( batch.curve && r_nocurves->integer )
+		{
+			continue;
+		}
 		drawnCount++;
 		if ( !solidDone && batch.blendMode != BLEND_OPAQUE )
 		{
@@ -6544,6 +6715,7 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	}
 	drawBrushEntities( true );
 	flushPending();
+	vk_pc.surfaces += drawnCount;
 	if ( s_debugCullLogsRemaining > 0 )
 	{
 		s_debugCullLogsRemaining--;
@@ -6590,6 +6762,12 @@ static void VK_RenderSceneView( const refdef_t *fd )
 	{
 		VK_DrawWeatherEffects( mvp, fd );
 	}
+	if ( showSkyLast )
+	{
+		skyDrawn = false;
+		drawSkyOverWorld();
+	}
+	VK_DrawDebugLines( &viewport );
 
 	// Restore the full-screen viewport/scissor for any 2D drawing
 	// (RE_StretchPic) that follows this scene render within the same frame -
@@ -6838,10 +7016,8 @@ static void VK_SampleLightGrid( const float origin[3], float ambient[3], float d
 		VectorScale( ambient, 1.0f / totalFactor, ambient );
 		VectorScale( directed, 1.0f / totalFactor, directed );
 	}
-	// r_ambientScale / r_directedScale defaults (rd-vanilla tr_init.cpp,
-	// both CVAR_CHEAT, so fixed in normal play).
-	VectorScale( ambient, 0.5f, ambient );
-	VectorScale( directed, 1.0f, directed );
+	VectorScale( ambient, r_ambientScale->value, ambient );
+	VectorScale( directed, r_directedScale->value, directed );
 	VectorNormalize2( direction, dir );
 }
 
@@ -6898,31 +7074,40 @@ static uint32_t VK_PackSnorm4x8( float x, float y, float z )
 // minimum ambient add, ambient clamped to 255, and the light direction
 // moved into entity space. Packed for world.vert (vkWorldPushConstants_t's
 // comment, tr_local.h), which evaluates RB_CalcDiffuseColor per vertex.
-// tr.identityLight is 1 here (overbright bits are always 0, see
-// VK_ColorShiftLightingBytes).
 float VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWorldPushConstants_t &push, float *outLocalLightDir )
 {
 	const float *lightOrigin = ( ent.renderfx & RF_LIGHTING_ORIGIN ) ? ent.lightingOrigin : ent.origin;
 	float ambient[3], directed[3], dir[3];
 	if ( !( fd->rdflags & RDF_NOWORLDMODEL ) && !s_lightGridData.empty() )
 	{
-		VK_SampleLightGrid( lightOrigin, ambient, directed, dir );
+		if ( r_fullbright->integer )
+		{
+			ambient[0] = ambient[1] = ambient[2] = 255.0f;
+			directed[0] = directed[1] = directed[2] = 255.0f;
+			dir[0] = 0.45f; dir[1] = 0.3f; dir[2] = 0.9f;	// tr.sunDirection
+			VectorNormalize( dir );
+		}
+		else
+		{
+			VK_SampleLightGrid( lightOrigin, ambient, directed, dir );
+		}
 	}
 	else
 	{
-		ambient[0] = ambient[1] = ambient[2] = 150.0f;
-		directed[0] = directed[1] = directed[2] = 150.0f;
+		ambient[0] = ambient[1] = ambient[2] = 150.0f * VK_IdentityLight();
+		directed[0] = directed[1] = directed[2] = 150.0f * VK_IdentityLight();
 		// rd-vanilla's default tr.sunDirection (RE_LoadWorldMap_Actual).
 		dir[0] = 0.45f; dir[1] = 0.3f; dir[2] = 0.9f;
 		VectorNormalize( dir );
 	}
-	const float add = ( ent.renderfx & RF_MORELIGHT ) ? 96.0f : 32.0f;
+	const float add = ( ( ent.renderfx & RF_MORELIGHT ) ? 96.0f : 32.0f ) * VK_IdentityLight();
+	const float maxAmbient = 255.0f * VK_IdentityLightColor();
 	for ( int i = 0; i < 3; i++ )
 	{
 		ambient[i] += add;
-		if ( ambient[i] > 255.0f )
+		if ( ambient[i] > maxAmbient )
 		{
-			ambient[i] = 255.0f;
+			ambient[i] = maxAmbient;
 		}
 	}
 	// Dynamic lights, rd-vanilla's R_SetupEntityLighting: each adds
@@ -6951,6 +7136,11 @@ float VK_SetEntityLightingPush( const refdef_t *fd, const refEntity_t &ent, vkWo
 		}
 		VectorNormalize( lightDir );
 		VectorCopy( lightDir, dir );
+	}
+	if ( r_debugLight->integer )
+	{
+		ri.Printf( PRINT_ALL, "amb:%i  dir:%i  direction: (%4.2f, %4.2f, %4.2f)\n", (int)VectorLength( ambient ),
+			(int)VectorLength( directed ), dir[0], dir[1], dir[2] );
 	}
 	float localDir[3] = {
 		DotProduct( dir, ent.axis[0] ),

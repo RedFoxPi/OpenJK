@@ -239,7 +239,7 @@ static std::unordered_map<std::string, int> s_shaderAlphaFunc;
 // stage's `map` doesn't match its own shader name (`textures/imperial/
 // floorgrate` instead), and the existing map-image-fallback safety gate
 // (RE_LoadWorldMap) only covers BLEND_OPAQUE/BLEND_ADDITIVE, not
-// BLEND_ALPHA - see "What's not implemented yet"'s own note on that gap -
+// BLEND_ALPHA at the time -
 // so this surface is currently skipped outright (confirmed absent from the
 // same debug print) regardless of this fix. Several other real `depthWrite`
 // hits (`textures/imperial/grate02_broke`, `textures/vjun/grate`/`grate1`)
@@ -412,7 +412,7 @@ static bool VK_SkipLineTokens( const char **p )
 
 static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 {
-	bool haveScale = false, scaleBeforeScroll = false, haveScroll = false;
+	bool haveScale = false, scaleBeforeScroll = false, haveScroll = false, haveRgbGen = false;
 	for ( ;; )
 	{
 		const char *tok = COM_ParseExt( p, qtrue );
@@ -599,6 +599,9 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 		else if ( !Q_stricmp( tok, "rgbGen" ) )
 		{
 			const char *a = COM_ParseExt( p, qfalse );
+			haveRgbGen = true;
+			stage.identityLight = !Q_stricmp( a, "vertex" ) || !Q_stricmp( a, "oneMinusVertex" ) ||
+				!Q_stricmp( a, "wave" ) || !Q_stricmp( a, "identityLighting" );
 			if ( !Q_stricmp( a, "vertex" ) || !Q_stricmp( a, "exactVertex" ) )
 			{
 				stage.rgbGen = STAGECOLOR_VERTEX;
@@ -761,6 +764,12 @@ static void VK_ParseStageBody( const char **p, vkShaderStage_t &stage )
 	{
 		stage.scrollS *= stage.scaleS;
 		stage.scrollT *= stage.scaleT;
+	}
+	if ( !haveRgbGen )
+	{
+		// ParseStage's default: identityLighting for these, else identity.
+		stage.identityLight = stage.blend &&
+			( stage.srcBlend == VK_BLEND_FACTOR_ONE || stage.srcBlend == VK_BLEND_FACTOR_SRC_ALPHA );
 	}
 	if ( stage.mapType == STAGEMAP_IMAGE && stage.images.empty() )
 	{
@@ -930,6 +939,12 @@ float VK_EvalStageWave( const vkStageWave_t &wave, float timeSeconds )
 	default: t = sinf( x * 2.0f * (float)M_PI ); break;
 	}
 	return wave.base + t * wave.amp;
+}
+
+float VK_EvalStageRgbWave( const vkStageWave_t &wave, float timeSeconds )
+{
+	// RB_CalcWaveColor: tr.identityLight for all but noise.
+	return VK_EvalStageWave( wave, timeSeconds ) * ( wave.func == 5 ? 1.0f : VK_IdentityLight() );
 }
 
 // Composes "apply T after the current matrix".

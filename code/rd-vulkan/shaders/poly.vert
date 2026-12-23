@@ -27,7 +27,7 @@ layout(push_constant) uniform PushConstants {
     // colour, and a 2x3 texture matrix in tex0.xyz / tex1.xyz; tex0.w
     // flags: 1 = rgb from `color`, 2 = alpha from `color` (else the vertex),
     // 4 = alpha test GLS_ATEST_LT_80 (poly.frag), 8 = rgb fades with fog,
-    // 16 = alpha fades with fog.
+    // 16 = alpha fades with fog, 32 = rgb halved (overbright bits).
     vec4 color;
     vec4 tex0;
     vec4 tex1;
@@ -44,6 +44,7 @@ void main() {
     fragFlags = flags;
     fragColor = vec4( ( flags & 1u ) != 0u ? pc.color.rgb : inColor.rgb,
                       ( flags & 2u ) != 0u ? pc.color.a : inColor.a );
+    if ( ( flags & 32u ) != 0u ) fragColor.rgb *= 127.0 / 255.0;
     fragFogDist = gl_Position.w;
     fragFog = vec4( unpackUnorm4x8( floatBitsToUint( pc.fog.x ) ).rgb, pc.fog.y );
     fragFogStart = pc.fog.z;

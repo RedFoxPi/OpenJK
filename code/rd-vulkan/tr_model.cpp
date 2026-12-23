@@ -73,6 +73,7 @@ struct ModelStagePass
 	float turbAmplitude = 0.0f, turbPhase = 0.0f, turbFrequency = 0.0f;
 	uint32_t stageFlags = 0;	// world.vert stage colour bits
 	float stageColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	bool identityLight = false;	// vkShaderStage_t::identityLight, but for waves
 	bool rgbWave = false, alphaWave = false;
 	vkStageWave_t rgbWaveParams, alphaWaveParams;
 	int fogOverride = 0;		// 0 fog colour, 1 black, 2 white
@@ -651,6 +652,7 @@ static void VK_BuildModelStagePasses( const char *shaderName, std::vector<ModelS
 			// Model vertices are white, so "vertex" sources and identity
 			// agree; only const/wave need the stage constant.
 			pass.stageFlags = 1u | 2u;
+			pass.identityLight = st.identityLight && !plain && st.rgbGen != STAGECOLOR_WAVE;
 			if ( plain )
 			{
 				// white
@@ -726,7 +728,7 @@ static void VK_BuildModelSurfacePasses( const char *shaderName, std::vector<Mode
 				Q_stricmp( stripExt( st.images[0] ).c_str(), stripExt( shaderName ).c_str() ) != 0;
 			if ( st.rgbGen == STAGECOLOR_CONST || st.rgbGen == STAGECOLOR_WAVE ||
 				st.alphaGen == STAGECOLOR_CONST || st.alphaGen == STAGECOLOR_WAVE ||
-				st.blend || st.tcGenEnvironment || !st.texMods.empty() || st.turbAmplitude != 0.0f || otherMap )
+				st.blend || ( st.identityLight && vk.overbrightBits ) || st.tcGenEnvironment || !st.texMods.empty() || st.turbAmplitude != 0.0f || otherMap )
 			{
 				minPasses = 1;
 			}
@@ -1832,6 +1834,11 @@ static std::vector<vkDlight_t> s_sceneDlights;
 
 // After each RE_RenderScene: the next scene starts with empty lists, as
 // vanilla's r_firstSceneEntity/Poly/Dlight do.
+void VK_DropSceneEntities( void )
+{
+	s_sceneEntities.clear();
+}
+
 void VK_ConsumeSceneLists( void )
 {
 	s_sceneEntities.clear();
@@ -1940,6 +1947,7 @@ static std::vector<SortedPoly> s_sortedPolys;
 
 // The entity (or poly) being added: the sort fields it shares.
 static bool s_polyAlphaFade = false;
+static const float *s_polyMvp = nullptr;	// the scene's, for VK_DebugDraw
 static int s_polyShader = 0, s_polyEntity = REFENTITYNUM_WORLD;
 
 static void VK_SetPolySort( qhandle_t shader, const refEntity_t *ent )
@@ -2109,7 +2117,7 @@ static bool VK_DrawPolyStages( VkCommandBuffer cmd, const image_t *img, uint32_t
 			break;
 		case STAGECOLOR_WAVE:
 			flags |= 1u;
-			push.color[0] = push.color[1] = push.color[2] = VK_EvalStageWave( st.rgbWave, timeSeconds );
+			push.color[0] = push.color[1] = push.color[2] = VK_EvalStageRgbWave( st.rgbWave, timeSeconds );
 			break;
 		default:
 			if ( !st.rgbLightingDiffuse )
@@ -2117,6 +2125,10 @@ static bool VK_DrawPolyStages( VkCommandBuffer cmd, const image_t *img, uint32_t
 				flags |= 1u;
 			}
 			break;
+		}
+		if ( vk.overbrightBits && st.identityLight && st.rgbGen != STAGECOLOR_WAVE )
+		{
+			flags |= 32u;
 		}
 		switch ( st.alphaGen )
 		{
@@ -2180,6 +2192,9 @@ static bool VK_DrawPolyStages( VkCommandBuffer cmd, const image_t *img, uint32_t
 static void VK_DrawPolyNow( VkCommandBuffer cmd, image_t *img, uint32_t firstVertex, uint32_t vertexCount,
 	VkPipeline forcedPipeline, float shaderTime )
 {
+	// (The polys' mvp stays pushed for all of them: VK_DrawScenePolys.)
+	VK_DebugBuffers( vk.polyVertexBuffer, (VkDeviceSize)firstVertex * sizeof( PolyVertex ), VK_NULL_HANDLE );
+	VK_DebugDraw( DEBUG_VERTEX_POLY, s_polyMvp, 0, vertexCount );
 	if ( !forcedPipeline && VK_DrawPolyStages( cmd, img, firstVertex, vertexCount, shaderTime ) )
 	{
 		return;
@@ -2220,23 +2235,27 @@ static void VK_DrawPolyNow( VkCommandBuffer cmd, image_t *img, uint32_t firstVer
 	// No script: vanilla's implicit shader, one stage blended by alpha. A
 	// forced pipeline is RT_BEAM's, which vanilla draws without fog.
 	const bool fogged = s_polyFogged && !forcedPipeline;
+	const bool halved = vk.overbrightBits && !forcedPipeline;	// its rgbGen vertex
 	const size_t pushOffset = offsetof( vkPolyPushConstants_t, color );
 	const float unusedMvp[16] = {};
 	vkPolyPushConstants_t push;
 	VK_PolyPushIdentity( push, unusedMvp );
-	if ( fogged )
+	if ( fogged || halved )
 	{
 		vkPolyPushConstants_t fogPush = push;
-		uint32_t flags = 0;
+		uint32_t flags = halved ? 32u : 0u;
 		const bool blend = img->blendMode != BLEND_OPAQUE, additive = img->blendMode == BLEND_ADDITIVE;
-		VK_PolyFogStage( fogPush, flags, blend, !blend, !blend, blend,
-			additive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA,
-			additive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0 );
+		if ( fogged )
+		{
+			VK_PolyFogStage( fogPush, flags, blend, !blend, !blend, blend,
+				additive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA,
+				additive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0 );
+		}
 		fogPush.tex0[3] = (float)flags;
 		vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, pushOffset, sizeof( push ) - pushOffset, fogPush.color );
 	}
 	vkCmdDraw( cmd, vertexCount, 1, 0, 0 );
-	if ( fogged )
+	if ( fogged || halved )
 	{
 		vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, pushOffset, sizeof( push ) - pushOffset, push.color );
 	}
@@ -2645,6 +2664,7 @@ void VK_DrawScenePolys( const float *mvp, const refdef_t *fd )
 		vkPolyPushConstants_t polyPush;
 		VK_PolyPushIdentity( polyPush, mvp );
 		vkCmdPushConstants( cmd, vk.polyPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof( polyPush ), &polyPush );
+		s_polyMvp = mvp;
 	}
 
 	// The write position in this frame's vk.polyVertexBuffer, shared by
@@ -4005,7 +4025,11 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 			}
 			if ( pass.rgbWave )
 			{
-				color[0] = color[1] = color[2] = VK_EvalStageWave( pass.rgbWaveParams, timeSeconds );
+				color[0] = color[1] = color[2] = VK_EvalStageRgbWave( pass.rgbWaveParams, timeSeconds );
+			}
+			if ( pass.identityLight )
+			{
+				VectorScale( color, VK_IdentityLightColor(), color );
 			}
 			if ( pass.alphaWave )
 			{
@@ -4076,6 +4100,7 @@ static void VK_DrawModelStagePasses( VkCommandBuffer cmd, const vkWorldPushConst
 		VK_CountModelDraw();
 	}
 	s_modelPushStale = true;
+	VK_DebugDraw( DEBUG_VERTEX_WORLD, push.mvp, firstIndex, indexCount, 0, !passes.empty() && passes[0].culled );
 }
 
 void VK_ReplayModelRegistrations( void )
@@ -4454,6 +4479,7 @@ static void VK_DrawSolidModels( VkCommandBuffer cmd )
 			indexBuffer = ent.indexBuffer;
 			vkCmdBindVertexBuffers( cmd, 0, 1, &ent.vertexBuffer, &ent.vertexOffset );
 			vkCmdBindIndexBuffer( cmd, ent.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
+			VK_DebugBuffers( ent.vertexBuffer, ent.vertexOffset, ent.indexBuffer );
 			VK_CountModelState( 2 );
 		}
 		if ( draw.passes )
@@ -4470,6 +4496,7 @@ static void VK_DrawSolidModels( VkCommandBuffer cmd )
 			VK_CountModelState();
 		}
 		vkCmdDrawIndexed( cmd, draw.indexCount, 1, draw.firstIndex, 0, 0 );
+		VK_DebugDraw( DEBUG_VERTEX_WORLD, ent.push.mvp, draw.firstIndex, draw.indexCount, 0, !draw.surface->twoSided );
 		VK_CountModelDraw();
 	}
 	s_countStaticModel = false;
@@ -4517,8 +4544,10 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 	VK_MultiplyMatrix( staticModel_, mvp, staticEntityMvp );
 	if ( VK_BoxOutsideView( staticEntityMvp, model.drawMins, model.drawMaxs ) )
 	{
+		vk_pc.modelsCulled++;
 		return false;
 	}
+	vk_pc.models++;
 
 	if ( part == MODEL_SOLID )
 	{
@@ -4606,6 +4635,7 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 
 	vkCmdBindVertexBuffers( cmd, 0, 1, &vertexBuffer, &vertexOffset );
 	vkCmdBindIndexBuffer( cmd, model.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
+	VK_DebugBuffers( vertexBuffer, vertexOffset, model.indexBuffer );
 	std::vector<ModelStagePass> overridden;
 	if ( staticCustom && stageImageOverride )
 	{
@@ -4651,6 +4681,7 @@ static bool VK_DrawStaticModelEntity( VkCommandBuffer cmd, const float *mvp, con
 		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
 			0, 1, &surface.descriptorSet, 0, nullptr );
 		vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
+		VK_DebugDraw( DEBUG_VERTEX_WORLD, staticPush.mvp, surface.firstIndex, surface.indexCount, 0, !surface.twoSided );
 		VK_CountModelState();
 		VK_CountModelDraw();
 	}
@@ -5164,7 +5195,8 @@ bool VK_DynamicGlowBegin( const VkRect2D &view, const VkViewport &viewport )
 	return true;
 }
 
-// rd-vanilla sets the display's gamma ramp, for the whole desktop, which
+// rd-vanilla sets the display's gamma ramp (with the overbright bits in it),
+// for the whole desktop, which
 // Wayland doesn't allow; here the frame itself goes through the same table.
 float VK_Gamma( void )
 {
@@ -5190,7 +5222,7 @@ void VK_DrawGamma( float gamma )
 		return;
 	}
 	const VkCommandBuffer cmd = vk.activeCommandBuffer;
-	const float push[12] = { 1.0f / gamma };
+	const float push[12] = { 1.0f / gamma, (float)( 1 << vk.overbrightBits ) };
 	vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetGlowPipeline( 4 ) );
 	vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_GetGlowBlurLayout(), 0, 1, &s_gammaImage->descriptorSet, 0, nullptr );
 	vkCmdPushConstants( cmd, VK_GetGlowBlurLayout(), VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof( push ), push );
@@ -5521,6 +5553,7 @@ static void VK_DrawRecordedGhoulDraws( VkCommandBuffer cmd, const std::vector<Gl
 			vkCmdBindIndexBuffer( cmd, d.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
 			boundIb = d.indexBuffer;
 		}
+		VK_DebugBuffers( d.vertexBuffer, d.vertexOffset, d.indexBuffer );
 		vkCmdPushConstants( cmd, vk.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 			0, sizeof( d.push ), &d.push );
 		s_modelPushStale = false;
@@ -5535,6 +5568,7 @@ static void VK_DrawRecordedGhoulDraws( VkCommandBuffer cmd, const std::vector<Gl
 		vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
 			0, 1, &d.surface->descriptorSet, 0, nullptr );
 		vkCmdDrawIndexed( cmd, d.surface->indexCount, 1, d.surface->firstIndex, 0, 0 );
+		VK_DebugDraw( DEBUG_VERTEX_WORLD, d.push.mvp, d.surface->firstIndex, d.surface->indexCount, 0, !d.surface->twoSided );
 	}
 	VK_ApplyEntityDepthRange( cmd, 0 );
 }
@@ -5838,6 +5872,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 
 			vkCmdBindVertexBuffers( cmd, 0, 1, &skinSlot.buffer, &skinSlot.offset );
 			vkCmdBindIndexBuffer( cmd, drawLod.indexBuffer, 0, VK_INDEX_TYPE_UINT32 );
+			VK_DebugBuffers( skinSlot.buffer, skinSlot.offset, drawLod.indexBuffer );
 
 			if ( ent.customShader == VK_DISTORTION_SHADER_HANDLE )
 			{
@@ -5911,6 +5946,7 @@ void VK_DrawGhoul2Entities( const float *mvp, const refdef_t *fd )
 				vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.worldPipelineLayout,
 					0, 1, &surface.descriptorSet, 0, nullptr );
 				vkCmdDrawIndexed( cmd, surface.indexCount, 1, surface.firstIndex, 0, 0 );
+				VK_DebugDraw( DEBUG_VERTEX_WORLD, entityPush.mvp, surface.firstIndex, surface.indexCount, 0, !surface.twoSided );
 			}
 			if ( !lateSurfaces.empty() )
 			{

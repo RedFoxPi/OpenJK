@@ -593,6 +593,12 @@ typedef struct
 
 	float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 	float drawColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	// tr.overbrightBits, 0 or 1: r_overBrightBits, in fullscreen only as in
+	// rd-vanilla. With 1 the finished frame is doubled (VK_DrawGamma) and
+	// the colours that take tr.identityLight are halved (VK_IdentityLight).
+	int overbrightBits = 0;
+	// Optional device features, for r_showtris and r_shownormals.
+	bool fillModeNonSolid = false, geometryShader = false;
 
 	std::vector<image_t *> images;
 	std::unordered_map<std::string, qhandle_t> imagesByName;
@@ -633,6 +639,7 @@ void RE_LoadWorldMap( const char *name );
 void RE_RenderScene( const refdef_t *fd );
 // Empties the scene's entity, poly and dlight lists (tr_model.cpp).
 void VK_ConsumeSceneLists( void );
+void VK_DropSceneEntities( void );	// r_drawentities 0
 // A box in the space mvp transforms from, entirely outside the view
 // (tr_world.cpp).
 bool VK_BoxOutsideView( const float *mvp, const float mins[3], const float maxs[3] );
@@ -994,6 +1001,11 @@ struct vkShaderStage_t
 	vkStageColorGen_t rgbGen = STAGECOLOR_IDENTITY;
 	float rgbConst[3] = { 1.0f, 1.0f, 1.0f };
 	vkStageWave_t rgbWave;
+	// rd-vanilla scales this rgbGen by tr.identityLight: identityLighting
+	// (also what an added or alpha-blended stage without an rgbGen gets),
+	// vertex, oneMinusVertex and wave - not identity, exactVertex, const,
+	// entity and lightingDiffuse. See vkGlobals_t::overbrightBits.
+	bool identityLight = false;
 	// `rgbGen lightingDiffuse(Entity)` - entity light-grid lighting on a
 	// model; drawn as identity on world geometry (rgbGen above stays
 	// IDENTITY for it).
@@ -1218,8 +1230,15 @@ void VK_WriteImageDescriptorSet( const image_t *img );
 void VK_WriteWorldDescriptorSet( VkDescriptorSet set, const image_t *diffuse, const image_t *lightmap, bool diffuseClamp );
 void VK_RewriteWorldDescriptorSets( void );
 void VK_RewriteModelDescriptorSets( void );
+// r_overBrightBits (vkGlobals_t::overbrightBits): the factor on the colours
+// rd-vanilla multiplies by tr.identityLight, and that factor as a colour
+// (tr.identityLightByte).
+static inline float VK_IdentityLight( void ) { return vk.overbrightBits ? 0.5f : 1.0f; }
+static inline float VK_IdentityLightColor( void ) { return vk.overbrightBits ? 127.0f / 255.0f : 1.0f; }
+// A stage's rgbGen wave as a colour, not clamped (RB_CalcWaveColor).
+float VK_EvalStageRgbWave( const vkStageWave_t &wave, float timeSeconds );
 // r_gamma: its value within vanilla's limits, and the finished frame drawn
-// through it (outside a render pass; leaves the image as a pass does).
+// through it and the overbright bits (outside a render pass; leaves the image as a pass does).
 float VK_Gamma( void );
 void VK_DrawGamma( float gamma );
 // Frees the images and models the level just loaded doesn't use.
@@ -1231,7 +1250,11 @@ VkDescriptorSet VK_GetPlainDescriptorSet( image_t *img, bool nearest );
 // A `nomipmaps` shader uses this image (tr_shader.cpp).
 bool VK_IsNoMipImage( const char *name );
 bool VK_IsNoPicMipImage( const char *name );
+// r_intensity: a mipmapped image's colours, made brighter at upload.
+extern cvar_t *r_intensity;
 bool VK_IsNoCompressImage( const char *name );
+// rd-vanilla's tr.defaultImage, a grey square with a white border.
+image_t *VK_DefaultImage( void );
 image_t *VK_CreateSolidImage( const char *name, byte r, byte g, byte b, byte a );
 // opaqueAlpha: sampled with alpha 1 (a view swizzle) - for screen copies,
 // as vanilla's GL framebuffer has no alpha channel (sdl_window.cpp asks for
@@ -1290,3 +1313,47 @@ void VK_RecreateSwapchain( void );
 // The extent the swapchain must have now (tr_init.cpp); false while the
 // window has no area (minimized).
 bool VK_SwapchainTargetExtent( VkExtent2D &out );
+
+// tr_debug.cpp: rd-vanilla's settings for looking at how a scene is drawn.
+extern cvar_t *r_showtris, *r_showtriscolor, *r_shownormals, *r_lightmap, *r_fullbright, *r_singleShader, *r_colorMipLevels;
+extern cvar_t *r_drawworld, *r_drawentities, *r_drawfog, *r_nocull, *r_nocurves, *r_novis, *r_lockpvs, *r_showcluster;
+extern cvar_t *r_showsky, *r_showImages, *r_norefresh, *r_clear, *r_speeds;
+extern cvar_t *r_ambientScale, *r_directedScale, *r_debugLight, *r_surfaceSprites;
+void VK_RegisterDebugCvars( void );
+void VK_ShutdownDebug( void );
+bool VK_DebugClearColor( float color[4] );
+// What r_speeds prints, counted anew each frame.
+struct vkSceneCounters_t
+{
+	int draws, indexes, surfaces, surfacesCulled, leafs, viewCluster;
+	int models, modelsCulled;
+	int dlightSurfaces, dlightSurfacesCulled, dlightIndexes;
+	int flareAdds, flareTests, flareRenders;
+};
+extern vkSceneCounters_t vk_pc;
+// Draws are noted (for r_showtris, r_shownormals and r_speeds) this frame.
+extern bool vk_debugDraws;
+enum vkDebugVertex_t { DEBUG_VERTEX_WORLD, DEBUG_VERTEX_POLY, DEBUG_VERTEX_UI };
+void VK_DebugBeginFrame( void );
+void VK_NoteBuffers( VkBuffer vertexBuffer, VkDeviceSize offset, VkBuffer indexBuffer );
+void VK_NoteDraw( vkDebugVertex_t vertexType, const float *mvp, uint32_t first, uint32_t count, int32_t vertexOffset, bool culled );
+// The buffers of the draws that follow, and one of those draws (culled:
+// without the triangles that face away).
+static inline void VK_DebugBuffers( VkBuffer vertexBuffer, VkDeviceSize offset, VkBuffer indexBuffer )
+{
+	if ( vk_debugDraws ) VK_NoteBuffers( vertexBuffer, offset, indexBuffer );
+}
+static inline void VK_DebugDraw( vkDebugVertex_t vertexType, const float *mvp, uint32_t first, uint32_t count,
+	int32_t vertexOffset = 0, bool culled = false )
+{
+	if ( vk_debugDraws ) VK_NoteDraw( vertexType, mvp, first, count, vertexOffset, culled );
+}
+// The noted draws' lines, at the end of a scene (viewport: its) or, for the
+// 2D ones, of the frame (null).
+void VK_DrawDebugLines( const VkViewport *sceneViewport );
+void VK_DrawShowImages( void );
+void VK_DrawImageQuad( const image_t *img, float x, float y, float w, float h );
+void VK_PerformanceCounters( void );
+void VK_ColorMipLevel( int level, std::vector<byte> &pixels );
+// The projection's far plane (VK_BuildProjectionMatrix).
+#define VK_Z_FAR 65536.0f

@@ -1,4 +1,4 @@
-# rd-vulkan (work in progress)
+# rd-vulkan
 
 A Vulkan renderer plugin for the SP (`code/`) engine, implementing the same
 `refexport_t`/`GetRefAPI()` plugin ABI as `rd-vanilla`, selectable at runtime
@@ -7,10 +7,17 @@ iOS via MoltenVK (Vulkan-to-Metal translation, not yet tested on an actual
 Apple device - the `__APPLE__`-gated extension/flag code is there but
 unverified).
 
-**This is a first-pass scaffold, not a feature-complete renderer.** Read this
-before assuming any particular scene will render correctly - and see
-"Verified state" below for what's actually been run and checked, as opposed
-to just compiled.
+It covers the single-player game: every one of its 34 maps, its cutscenes,
+the force powers and large fights were compared with rd-vanilla picture by
+picture. What it draws is listed in "What's
+implemented", what it doesn't in "What's not implemented", and the few
+places where the picture differs on purpose in "Every map compared with
+vanilla".
+
+Everything from "Verified state" on is the log of how it got here, roughly
+in the order of the work. Older sections describe the renderer as it was
+then: where one says that something is missing, a later section usually
+adds it. "Open point N" refers to a numbered list that has been worked off.
 
 ## Building and running
 
@@ -80,6 +87,58 @@ needs `xvfb-run` (package `xvfb`) and a Python with Pillow (set
 Mesa's software Vulkan driver (lavapipe), which the check uses by default
 when it is installed; on a GPU driver small rounding differences are
 expected.
+
+## What's implemented
+
+- **Maps** (`tr_world.cpp`): flat surfaces, triangle meshes and curves with
+  vanilla's subdivision and level of detail; lightmaps with switchable and
+  flickering light styles, vertex light, dynamic lights; global fog, fog
+  volumes and the sniper scope's ranged fog; sky boxes and sky portals;
+  flares; grass and other surface sprites; doors, lifts and other moving
+  parts. Culled by visibility data, the view and facing, as in vanilla.
+- **Shader scripts** (`tr_shader.cpp`): all stages with their blending,
+  alpha and depth tests, colour, alpha and texture coordinate generators,
+  texture modifiers, animated and video images, vertex deformations, `sort`,
+  `glow` and `surfaceSprites`. The exceptions are listed below.
+- **Characters** (`tr_model.cpp`): Ghoul2 is rd-vanilla's own code
+  (animation, bones, bolts, attachments, ragdoll, collision, gore, save
+  games - see "The vanilla Ghoul2 core"), skinned on the CPU and drawn at the
+  level of detail it picks, lit by the map's light grid.
+- **Other models:** MD3 with animation, tags and levels of detail.
+- **Effects:** polys and every entity type (sprites, sabers, beams, lines,
+  lightning, ...) in vanilla's order, marks, cloaking and force push
+  refraction, disintegration, fades and tints, dynamic glow, blob, stencil
+  and projected shadows.
+- **Weather** (`tr_weather.cpp`): rain, snow, dust, fog banks and wind.
+- **2D:** menus, fonts, the HUD, 3D models in menus, videos, the dissolve
+  after loading, screenshots as PNG, JPEG and TGA.
+- **Settings:** those in the video menus, `r_gamma`, `r_overBrightBits`,
+  `r_intensity`, `r_picmip`, `r_textureMode`, texture compression and
+  anisotropic filtering, vertical sync, and most of vanilla's settings for
+  debugging (see "Debugging settings").
+
+## What's not implemented
+
+Unused by the shipped game (checked in its shaders and all 34 maps):
+- mirrors and other portal surfaces (`sort portal`),
+- cloud layers and inner boxes of skies,
+- `tcGen vector`, `alphaGen dot`, "effect" surface sprites,
+- growing and fading gore.
+
+Settings of vanilla's that do nothing here:
+- `r_fastsky`, `r_drawSun`, `r_vertexLight`, `r_environmentMapping`,
+  `r_subdivisions` (fixed at vanilla's default, 4), `r_znear`,
+  `r_simpleMipMaps`, `r_texturebits`,
+- for debugging: `r_measureOverdraw`, `r_debugSort`, `r_debugStyle`,
+  `r_skipBackEnd`, `r_facePlaneCull`, `r_portalOnly`, `r_noportals`,
+  `r_nobind`, `r_finish`, and those that name an
+  OpenGL feature (`r_logFile`, `r_ignoreGLErrors`, `r_primitives`,
+  `r_offsetfactor`, `r_ext_multitexture` and the like),
+- the console commands `imagelist`, `shaderlist`, `skinlist`, `fontlist`,
+  `modellist`, `gfxinfo`, `r_we`, `r_fogDistance` and `r_fogColor`.
+
+Tested on an Intel HD 620 and in Mesa's software driver (lavapipe) only;
+other GPUs, Windows and macOS hardly or not at all.
 
 ## Verified state
 
@@ -179,8 +238,8 @@ frames:
 - **Sky** now renders as a real camera-centered skybox (see `VK_LoadSky` in
   `tr_world.cpp`) instead of `SURF_SKY` surfaces just being skipped: the
   sky-flagged shader's name is used directly as a skybox basename (this
-  renderer doesn't parse `.shader` `skyparms`, see "What's not implemented
-  yet" below, so it can't follow a `skyparms` override to a *different*
+  renderer didn't parse `.shader` `skyparms` then, see "Sky boxes from
+  `skyParms`" below, so it can't follow a `skyparms` override to a *different*
   basename - it works here because academy1's sky shader's own name matches
   its face image names, the common case), its 6 `_rt`/`_lf`/`_bk`/`_ft`/
   `_up`/`_dn` faces are loaded and built into a box using rd-vanilla's exact
@@ -478,7 +537,7 @@ exists (see "Skeletal animation" below) - meshes are skinned per bone,
 not held in a fixed bind pose - but only up to a real, specific limit:
 every model instance always plays **frame 0 of its `.gla`'s animation
 data**, not whatever animation the game actually asked for. `G2API_SetBoneAnim`
-and friends are still stubs (see "What's not implemented yet"), so there is
+and friends are still stubs (they are vanilla's since "The vanilla Ghoul2 core"), so there is
 not yet any live, time-driven, game-selected animation - just a single,
 correctly-posed *static* frame instead of the old single *bind-pose* frame.
 GLM parsing is a fresh implementation (see "Ghoul2 is not reused from
@@ -1113,7 +1172,7 @@ entities are skipped unconditionally: rd-vanilla's real
 `R_AddEntitySurfaces` (`tr_main.cpp`) only draws those in a portal/mirror
 view ("self blood sprites, talk balloons, etc should not be drawn in the
 primary view"), and this renderer has no portal/mirror support at all (see
-"What's not implemented yet" below), so its one and only rendered view is
+"What's not implemented"), so its one and only rendered view is
 always that primary view - the real check's condition is unconditionally
 true here rather than something that varies per frame.
 
@@ -1407,7 +1466,7 @@ before this was discovered," not as "yavin1 was confirmed fine."
 ### RT_LATHE and RT_CLOUDS ref entities (tr_model.cpp)
 
 The last two `refEntityType_t` values - every one of them is now handled in
-some form (see "What's actually implemented" below). Both are lathed
+some form (see "What's implemented"). Both are lathed
 (surface-of-revolution) shapes, copied from rd-vanilla's real
 `RB_SurfaceLathe`/`RB_SurfaceClouds` (`tr_surface.cpp`), and both resolve
 the entity's real `customShader` like the rest of this bucket.
@@ -2213,7 +2272,7 @@ through to "skip this surface."
   covering hoth2's actual measured worst case with margin, still far short
   of causing obviously bad depth-buffer precision loss for near geometry.
   Still a fixed constant, not rd-vanilla's real per-frame computed `zFar`
-  from actual visibility bounds (see "What's not implemented yet" below) -
+  from actual visibility bounds (see "What's not implemented") -
   a bigger, unrelated undertaking this fix doesn't attempt.
 - View-frustum culling itself was directly verified correct in the course
   of ruling it out above (see "First ruled out" - forcing zero culling
@@ -3997,7 +4056,7 @@ cameras, and won't become a visible fix either**: the radius only feeds a
 *distance* cull (`VectorLengthSquared(origin - vieworg) - radius <=
 8192*8192` - a genuinely enormous ~67 million-unit-squared threshold), and
 `gi.inPVS` is unconditionally `qtrue` in this renderer (no real PVS culling
-- see "What's not implemented yet" below; *correction:* `gi.inPVS` is the
+- see "What's not implemented"; *correction:* `gi.inPVS` is the
 server's collision-model PVS and was never `qtrue` - only the renderer's
 own `R_inPVS`, which SP doesn't call, was, see "The remaining stubs"), so a zero-vs-real radius could
 only ever change the outcome for a prop already within a few hundred units
@@ -6170,7 +6229,7 @@ unmodified:
 | save games | `G2API_SaveGhoul2Models`/`LoadGhoul2Models` were stubs. Save and load on t3_rift gives the same picture as vanilla, and a save made with either renderer loads in the other with the characters intact (the files are the same format, see "Save games: the same files as vanilla"). |
 | first person | t2_rancor with the rifle: 0.91 mean to vanilla, the player's body hidden as in vanilla. |
 | `vid_restart` | characters draw after it (and after 17 in a row, also when the module really unloads - see "`vid_restart`: Ghoul2 instances, frame counter, present mode"). |
-| gore | `G2API_AddSkinGore` is vanilla's now: wound geometry is built (not drawn yet, see open point 10), no crash. |
+| gore | `G2API_AddSkinGore` is vanilla's now: wound geometry is built (drawn since "Skin gore"), no crash. |
 | performance | lavapipe, old and new interleaved, two runs each: frame times within noise; CPU recording time academy1 2.34 -> 2.26 ms, yavin1 2.02 -> 2.21, t2_rancor 1.87 -> 2.34. |
 
 One difference this didn't change. With gore marks on (`cg_g2Marks 1`,
@@ -6180,7 +6239,8 @@ head comes off) than in rd-vulkan, both before this change and after
 match. The core's gore code is now the same in both. Shifting rd-vulkan's
 own random-number stream, which ragdoll draws from, didn't change the
 outcome. So the cause is outside the core, perhaps a side effect of
-vanilla's drawing of gore. See open point 12.
+vanilla's drawing of gore. (It was `R_MarkFragments` - see "`R_MarkFragments`:
+the stub that split the fight".)
 
 A bug from the previous commit turned up here. The patch triangulation
 (`RE_LoadWorldMap`) kept a reference to a vertex of `cpuVerts` while
@@ -6303,7 +6363,7 @@ the two sides can't disagree on a signature.
 (`cg_g2Marks 1`): the trooper shows red-edged saber wounds and black burns
 like vanilla's, where it showed none before. A pixel comparison with
 vanilla isn't meaningful for this scene, since the fight itself ends
-differently (open point 12). The 14 reference scenes are unchanged.
+differently (solved since, see "Game divergence: what's left"). The 14 reference scenes are unchanged.
 
 ## Scenes without a world (`RDF_NOWORLDMODEL`): UI models
 
@@ -6887,9 +6947,9 @@ driver, so the game runs under XWayland.
   rebuild on every SUBOPTIMAL is what rebuilt the swapchain every frame in
   fullscreen before (see "Fullscreen"). Another driver may want one rebuild
   there.
-- **Brightness (open point 2).** The menu's brightness slider sets
-  `r_gamma` (0.5-3, `ui/setup.menu`). rd-vulkan doesn't read `r_gamma`
-  at all. Vanilla applies it through the display's gamma ramp when the
+- **Brightness.** The menu's brightness slider sets `r_gamma` (0.5-3,
+  `ui/setup.menu`), which rd-vulkan didn't read at the time (it does since
+  "Brightness and texture settings"). Vanilla applies it through the display's gamma ramp when the
   device supports gamma (it logs "GAMMA: hardware" here, also windowed)
   and bakes it into the textures otherwise. On this desktop, a capture of
   the real screen (Spectacle) doesn't change between `r_gamma 1` and `2`
@@ -7233,15 +7293,16 @@ no glow).
 four directions) against vanilla: looking through the wide window into the
 lit room the frame differed from vanilla by 3.67 on average without the
 fog surfaces and by 1.84 with them, and what remains is a strip of sky at
-the top edge that vanilla shows black (open point 17, there without this
-change too). The window region itself now matches: on average 0.12
+the top edge that vanilla shows black (there without this change too, gone
+since "Sky only through sky surfaces"). The window region itself now matches: on average 0.12
 darker than vanilla, 4.31 brighter without the fog surfaces. New reference scene `sp_t2_rancor_fogtunnel`
 (the build without the fog surfaces fails it: mean 2.88/0.50, blob
 273/12).
 
 `sp_hoth2_cloak` was re-blessed: it had failed since the branch's
 `R_MarkFragments` work (the player's blob shadow is drawn now, without
-fog - open point 16), with or without this change.
+fog, which it has since "Fog on marks and effects"), with or without this
+change.
 
 ## Projected shadows (`cg_shadows 3`) and `r_shadowRange`
 
@@ -7381,7 +7442,7 @@ twice vanilla's time. Changes, in the order of their gain on yavin1:
   pipeline without a fragment stage to the fragment shaders after it, and
   walls and floors came out black (academy1's opening: mean 62.88 from its
   reference, 0.58 with the second push; 23 of the 36 reference scenes
-  passed there, now 32). Newer Mesa and the Intel driver were fine.
+  passed there, now 32). The laptop, with Mesa 26.2, never showed it.
 - **Sky after the solid surfaces**, at the farthest depth, instead of
   before them. Surfaces that blend with what is behind them
   (`WorldSurfaceBatch::needsBackdrop`) still find it drawn.
@@ -7542,119 +7603,6 @@ for its messages. Three real problems, all fixed:
 Earlier, in the `vid_restart` work, the same layer found the 2D pipelines
 missing their depth-stencil state (see "`vid_restart`: Ghoul2 instances,
 frame counter, present mode").
-
-## What's actually implemented
-
-- Real Vulkan bring-up: instance, physical/logical device, swapchain, render
-  pass, framebuffers, per-frame command buffers and sync objects.
-- A working, verified 2D textured-quad draw path (`RE_StretchPic`, the
-  function the entire UI/menu layer and font glyph rendering go through).
-  Blending, scissoring via viewport, and `SetColor` all work correctly.
-- Texture registration (`RegisterShader`/`RegisterShaderNoMip`): the named
-  image is decoded and uploaded as a single RGBA texture (one `image_t` per
-  name, cached), same as before. What's new is `tr_shader.cpp`: a minimal
-  `.shader` script scanner that looks up the same name in the enumerated
-  `shaders/*.shader` files (`ri.FS_ListFiles("shaders", ".shader", ...)`,
-  matching rd-vanilla's convention) and records *only* its first stage's
-  blend mode (`vkBlendMode_t` in `tr_local.h`: `BLEND_ALPHA`,
-  `BLEND_ADDITIVE`, or `BLEND_OPAQUE` for a stage with no `blendFunc`
-  keyword at all - see "History" above for why that distinction matters).
-  `RE_StretchPic` picks the matching one of three baked `VkPipeline`
-  variants per draw. This is still not real `.shader` support: later
-  stages, `tcMod` animation, `rgbGen` (other than the implicit push-constant
-  color), sky, and fog are all ignored, so a shader whose *effect* depends
-  on more than its first stage's base texture and blend mode won't
-  reproduce that effect (see "Verified state" above for what this actually
-  looks like on a real menu, and what's specifically missing).
-- `screenshot_png` and `GetScreenShot`, via a persistent readback image
-  copied out of the swapchain every frame - this is what
-  `tests/render-regression` needs to work at all, and it's been verified to
-  produce correct pixel data, not just "a file gets written."
-- Static world/BSP geometry (`tr_world.cpp`: `RE_LoadWorldMap`,
-  `RE_RenderScene`, `RE_ClearScene`) - see "3D world geometry" above for what
-  was actually verified. Concretely: a `.bsp`'s `LUMP_SHADERS`/
-  `LUMP_DRAWVERTS`/`LUMP_DRAWINDEXES`/`LUMP_SURFACES`/`LUMP_LIGHTMAPS` lumps
-  (shared, GL-agnostic structs from `qcommon/qfiles.h`) are parsed; only
-  `MST_PLANAR`/`MST_TRIANGLE_SOUP` surfaces are kept, and `MST_PATCH`
-  (curved surfaces) are subdivided as rd-vanilla does - see "Mipmaps and
-  vanilla's patch subdivision"; `MST_FLARE` surfaces are parsed into their own
-  list and drawn as camera-facing additive quads - see "Static flares"
-  above; `SURF_NODRAW`/`SURF_SKY`
-  surfaces are skipped; each surface's diffuse texture is resolved through
-  the same first-stage-only `.shader` lookup the 2D path uses, multiplied by
-  its baked lightmap (or a white 1x1 fallback for surfaces with none); a
-  surface whose diffuse texture fails to resolve is skipped rather than
-  drawn wrong (see the `dark_dust` bug below); surfaces entirely outside the
-  view frustum are culled (per-surface AABB vs. the frame's frustum planes,
-  see "3D world geometry" above) but there's still no BSP visibility
-  culling or back-face culling (see the "no culling" comment on
-  `VK_CreateWorldPipeline` in `tr_init.cpp` for why not even back-face
-  culling is safe to turn on yet); each surface's own `.shader`-driven
-  blend mode picks one of three pipelines (opaque/alpha/additive - see
-  "World geometry blend modes" above), the same selection the 2D path has
-  had all along; drawn with a real per-frame camera built from `refdef_t`
-  (see `VK_BuildViewMatrix`/`VK_BuildProjectionMatrix` in `tr_world.cpp`).
-- Skybox rendering (`tr_world.cpp`: `VK_LoadSky`) - see "3D world geometry"
-  above for what was verified. A flat (non-subdivided, non-warped) 6-face
-  box using the sky shader's own name as its basename, always camera-
-  centered; drawn depth-test/write-disabled before world geometry.
-- Ghoul2 (character/weapon models): everything a Ghoul2 instance does -
-  model registry, animation, bone angles, bolts, surface on/off,
-  attachment, ragdoll, IK, collision, gore data, save games - is
-  rd-vanilla's own code (see "The vanilla Ghoul2 core"). `tr_model.cpp`
-  draws it: a drawable copy of each `.glm` per skin (`.skin` files, single
-  and three-part), skinned on the CPU with the bone matrices the core
-  computes, at the LOD the core picks, through the same pipeline/vertex
-  format as world geometry, skin gore included.
-- Runtime polys (`RE_AddPolyToScene`, `tr_model.cpp`) - see "Runtime polys"
-  above. Real per-scene queueing, CPU fan-to-triangle-list expansion, and a
-  dedicated pipeline with the same three blend-mode variants (alpha/
-  additive/opaque) the UI path has, reusing the UI descriptor-set layout/
-  sampler rather than new descriptor infrastructure.
-- `RT_SPRITE` (camera-facing billboard) and `RT_ORIENTED_QUAD`
-  (fixed-direction quad) ref entities - see "Sprite and oriented-quad ref
-  entities" above. Real quad-stamp geometry matching rd-vanilla's corner
-  math and winding exactly, drawn through the same pipeline runtime polys
-  use (no new pipeline needed).
-- `RT_SABER_GLOW` (lightsaber blade glow) and `RT_BEAM` (a flat-colored
-  tube between two points) ref entities - see "Saber glow and beam ref
-  entities" above. Real geometry math (including `RT_BEAM`'s real
-  never-translated-by-origin quirk, preserved rather than fixed) drawn
-  through the same pipeline as the other poly/sprite paths, with a
-  `forcedPipeline` override so their real hardcoded-additive-white-texture
-  behavior is reproduced exactly rather than resolving a shader real
-  vanilla ignores.
-- `RT_LINE` (a camera-edge-on tracer quad) and `RT_CYLINDER` (a tapered
-  tube/cone) ref entities - see "Line and cylinder ref entities" above.
-  Both resolve the entity's real `customShader` like `RT_SPRITE` does;
-  `RT_CYLINDER`'s cone/cylinder split and view-distance-adaptive segment
-  count match the real code exactly rather than using this renderer's
-  usual fixed-subdivision simplification.
-- `RT_ELECTRICITY` (procedural fractal lightning bolts) ref entities - see
-  "RT_ELECTRICITY ref entities" above. The only ref-entity type so far
-  needing genuine recursion (real `DoBoltSeg`/`ApplyShape` copied
-  one-for-one, not flattened) rather than a fixed-shape quad/tube, and the
-  only one stress-tested directly (synthetic worst-case entity, all
-  relevant `renderfx` flags at once) rather than only confirmed to compile
-  and never get queued by a captured scene.
-- `RT_LATHE` (a lathed cubic-Bezier profile) and `RT_CLOUDS` (a lathed
-  disk/tube of fixed keyframes) ref entities - see "RT_LATHE and
-  RT_CLOUDS ref entities" above. The last two `refEntityType_t` values;
-  every one of them now does something other than `RT_MODEL` (or, for
-  `RT_PORTALSURFACE`, correctly nothing - matching rd-vanilla's own real
-  behavior for it).
-
-## What's not implemented yet
-
-- **`r_overBrightBits` and `r_intensity`** (both off by default, not in the
-  menu).
-- **Vanilla's debugging cvars** (`r_showtris`, `r_lightmap`, `r_speeds` and the
-  like). `r_frameStats` gives this renderer's own times.
-- **`tcGen vector`, the "effect" surface sprites and growing or fading gore:**
-  nothing in the shipped single-player game uses them.
-- Other GPUs than the Intel HD 620 and lavapipe are hardly tested.
-
-Where the pictures differ on purpose: see "Every map compared with vanilla".
 
 ## Ghoul2 is not reused from rd-vanilla (superseded)
 
@@ -8163,6 +8111,90 @@ wasn't set. **`r_detailtextures 0`** leaves out the stages marked `detail`
 **The HUD has mipmaps.** `RE_RegisterShaderNoMip` keeps them only from plain
 pictures; a scripted shader has them unless it says `nomipmaps`. In a 640x360
 window the HUD's corners differed from vanilla by 5.2, now by 0.03.
+
+## Overbright bits and intensity
+
+**`r_overBrightBits 1`** makes the walls twice as bright, as in vanilla,
+where it only acts in fullscreen and on a display with a gamma ramp. Vanilla
+puts the doubling into that ramp and halves (`tr.identityLight`) what should
+stay as it is. The same here, without the ramp: `gamma.frag` doubles the
+finished frame, and the colours vanilla halves are halved
+(`vkShaderStage_t::identityLight`): `rgbGen vertex`, `identityLighting` and
+`wave`, added and blended stages without an `rgbGen`, 2D pictures, the sky
+box, and the least and most ambient light of models. `rgbGen identity`,
+`exactVertex`, `const` and `entity`, so lightmaps above all, come out
+brighter. It takes a `vid_restart`, in vanilla too.
+
+For this `glConfig.isFullscreen` had to be right; it always said windowed. So
+the mouse now also stays caught in fullscreen while the console is open, as
+with vanilla.
+
+**`r_intensity`** multiplies the colours of mipmapped textures when they are
+loaded (`R_LightScaleTexture`).
+
+**Verified** against rd-vanilla, for the overbright bit a copy of it built to
+use the bit in a window, its frame doubled as the ramp would. Mean
+difference:
+
+| scene | setting | with it | default |
+|---|---|---|---|
+| `sp_t3_rift_saber` | overbright | 0.09 | 0.05 |
+| `sp_t3_rift_explosion` | overbright | 0.23 | 0.16 |
+| `sp_yavin1_spawn` | overbright | 0.37 | 0.18 |
+| `sp_t3_bounty_lights` | overbright | 0.37 | 0.19 |
+| `sp_yavin2_ruins` | overbright | 1.88 | 0.86 (swaying grass) |
+| `sp_menu` | overbright | 2.59 | 2.48 (its animations) |
+| `sp_t2_rancor_spawn` | `r_intensity 2` | 0.13 | 0.07 |
+| `sp_t3_rift_saber` | `r_intensity 2` | 0.17 | 0.05 |
+
+(A doubled frame doubles the differences too.) Vanilla's PNG screenshots
+leave out the ramp, its JPEG and TGA ones have it; here all have it.
+
+## Debugging settings
+
+`tr_debug.cpp` has rd-vanilla's settings for looking at how a scene is drawn.
+All need cheats (`helpusobi 1` or `devmap`) and are off by default:
+
+| setting | shows |
+|---|---|
+| `r_showtris` 1, 2 | triangles as lines, through everything or only the visible ones; `r_showtriscolor` 1-8, 42 |
+| `r_shownormals` | a line along the normal of each vertex |
+| `r_lightmap` 1, 2 | only the lightmaps; 2: as colours for their brightness (reload the map) |
+| `r_fullbright` | no lightmaps, models fully lit (`vid_restart`) |
+| `r_singleShader` | the default picture on every surface (`vid_restart`) |
+| `r_colorMipLevels` | each smaller size of a texture in another colour (`vid_restart`) |
+| `r_showImages` 1, 2 | the loaded pictures; 2: in proportion to their size |
+| `r_showsky` | the sky over everything |
+| `r_drawworld`, `r_drawentities`, `r_surfaceSprites`, `r_nocurves` | the scene without the map, the models, the grass, the curves |
+| `r_drawfog` 0, 1, 2 | no fog, the global fog as a pass over each surface, normal |
+| `r_nocull`, `r_novis`, `r_lockpvs`, `r_showcluster` | no view culling, no visibility data, the visible part of the map kept while moving, its number printed |
+| `r_ambientScale`, `r_directedScale`, `r_debuglight` | the light on models: its two parts scaled, printed |
+| `r_clear` 1-8, 42 | another colour behind a scene without global fog |
+| `r_norefresh` | no scenes |
+| `r_speeds` 1-7 | draws and triangles, culling, cluster, dynamic lights, far plane, flares, memory |
+
+- **Lines:** vanilla draws a surface's lines right after it, in front of
+  everything. Here each draw is noted (`VK_DebugDraw`) and drawn again as
+  lines at the end of the scene. Normals come from a geometry shader. A GPU
+  without `fillModeNonSolid` or `geometryShader` leaves the one or the other
+  out.
+- **`r_speeds`** counts draws where vanilla counts shader changes, and all of
+  a level's textures, not only the visible ones.
+- **`r_drawfog 0`** also stops blended surfaces from fading out in fog;
+  vanilla lets them.
+- `r_drawworld 0` leaves vanilla's last picture standing behind the models,
+  here the background is cleared. `r_debugSurface` does nothing in vanilla
+  either (`CM_DrawDebugSurface` is empty).
+
+**Verified** against rd-vanilla in `sp_t2_rancor_shadows` (0.21 with the
+settings off): `r_lightmap` 0.22 and 0.21, `r_fullbright` 0.25,
+`r_colorMipLevels` 0.19, `r_drawentities 0` 0.19, the light scales 0.44,
+`r_nocurves` 0.69, `r_singleShader` 0.70, `r_shownormals` 1.13, `r_showtris`
+2.94 and 1.30 (the lines are the same, not all of their pixels); `r_drawfog`
+0 and 1 in `sp_t3_rift_saber` 0.10 and 1.00, `r_surfaceSprites 0` and
+`r_showsky` in `sp_t2_rancor_canyon` 0.11 and 2.68. `r_showcluster` gives the
+same number. No messages from the validation layer (1.3.275).
+
 
 ## The cutscenes compared
 

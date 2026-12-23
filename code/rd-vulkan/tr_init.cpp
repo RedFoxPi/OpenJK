@@ -38,6 +38,7 @@ cvar_t *com_buildScript = nullptr;
 cvar_t *r_lodbias = nullptr;
 cvar_t *r_ghoul2AnimDebug = nullptr;
 cvar_t *r_mapOverBrightBits = nullptr;
+cvar_t *r_intensity = nullptr;
 cvar_t *r_dynamiclight = nullptr;
 cvar_t *r_picmip = nullptr;
 cvar_t *r_DynamicGlow = nullptr;
@@ -442,6 +443,11 @@ static void VK_CreateLogicalDevice( void )
 	const cvar_t *compress = ri.Cvar_Get( "r_ext_compress_textures", "1", CVAR_ARCHIVE_ND | CVAR_LATCH );
 	vk.textureCompression = supported.textureCompressionBC && compress->integer;
 	features.textureCompressionBC = vk.textureCompression ? VK_TRUE : VK_FALSE;
+
+	features.fillModeNonSolid = supported.fillModeNonSolid;
+	features.geometryShader = supported.geometryShader;
+	vk.fillModeNonSolid = supported.fillModeNonSolid;
+	vk.geometryShader = supported.geometryShader;
 
 	VkDeviceCreateInfo ci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 	ci.queueCreateInfoCount = 1;
@@ -2177,9 +2183,10 @@ void R_Init( void )
 	vk.glConfig.stencilBits = vk.depthHasStencil ? 8 : 0;
 	vk.glConfig.vidWidth = vk.swapchainExtent.width;
 	vk.glConfig.vidHeight = vk.swapchainExtent.height;
-	vk.glConfig.isFullscreen = qfalse;
+	// isFullscreen: as WIN_Init left it.
 
 	r_verbose = ri.Cvar_Get( "r_verbose", "0", CVAR_CHEAT );
+	VK_RegisterDebugCvars();
 	se_language = ri.Cvar_Get( "se_language", "english", CVAR_ARCHIVE | CVAR_NORESTART );
 	com_buildScript = ri.Cvar_Get( "com_buildScript", "0", 0 );
 	// Same name/default/flags as rd-vanilla's real registration (tr_init.cpp)
@@ -2195,6 +2202,14 @@ void R_Init( void )
 	// rd-vanilla's switch for dynamic lights (RE_RenderScene drops the
 	// scene's dlights when it is 0).
 	r_dynamiclight = ri.Cvar_Get( "r_dynamiclight", "1", CVAR_ARCHIVE );
+	// R_SetColorMappings: at most one bit, and never in a window.
+	const cvar_t *r_overBrightBits = ri.Cvar_Get( "r_overBrightBits", "0", CVAR_ARCHIVE_ND | CVAR_LATCH );
+	vk.overbrightBits = vk.glConfig.isFullscreen && r_overBrightBits->integer > 0 ? 1 : 0;
+	r_intensity = ri.Cvar_Get( "r_intensity", "1", CVAR_ARCHIVE_ND | CVAR_LATCH );
+	if ( r_intensity->value < 1.0f )
+	{
+		ri.Cvar_Set( "r_intensity", "1.0" );
+	}
 	// rd-vanilla's: halve 3D textures this many times (tr_image.cpp).
 	r_picmip = ri.Cvar_Get( "r_picmip", "0", CVAR_ARCHIVE | CVAR_LATCH );
 	ri.Cvar_CheckRange( r_picmip, 0, 16, qtrue );
@@ -2322,6 +2337,7 @@ void VK_Shutdown( qboolean destroyWindow, qboolean restarting )
 	if ( vk.styleDescriptorSetLayout ) vkDestroyDescriptorSetLayout( vk.device, vk.styleDescriptorSetLayout, nullptr );
 	vk.styleDescriptorSetLayout = VK_NULL_HANDLE;
 
+	VK_ShutdownDebug();
 	if ( vk.polyPipeline ) vkDestroyPipeline( vk.device, vk.polyPipeline, nullptr );
 	if ( vk.polyPipelineAdditive ) vkDestroyPipeline( vk.device, vk.polyPipelineAdditive, nullptr );
 	if ( vk.polyPipelineOpaque ) vkDestroyPipeline( vk.device, vk.polyPipelineOpaque, nullptr );

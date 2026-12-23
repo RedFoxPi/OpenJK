@@ -56,6 +56,15 @@ void RE_SetColor( const float *rgba )
 	}
 }
 
+// A 2D quad's vertices for r_showtris (VK_DebugDraw).
+static void VK_DebugQuad( VkDeviceSize offset )
+{
+	// From the 640x480 virtual screen, as ui.vert.
+	static const float mvp[16] = { 2.0f / 640.0f, 0, 0, 0, 0, 2.0f / 480.0f, 0, 0, 0, 0, 1, 0, -1, -1, 0, 1 };
+	VK_DebugBuffers( vk.uiVertexBuffer, offset, VK_NULL_HANDLE );
+	VK_DebugDraw( DEBUG_VERTEX_UI, mvp, 0, 6 );
+}
+
 // Shared quad submission for every 2D draw path (RE_StretchPic and, below,
 // RE_DrawRotatePic/RE_DrawRotatePic2 - tr_init.cpp) - the only difference
 // between them is how the 4 corner positions are computed; the pipeline
@@ -110,8 +119,12 @@ static void VK_DrawQuadStages( const float corners[4][4], const std::vector<vkSh
 		{
 		case STAGECOLOR_VERTEX: color[0] = vk.drawColor[0]; color[1] = vk.drawColor[1]; color[2] = vk.drawColor[2]; break;
 		case STAGECOLOR_CONST: color[0] = st.rgbConst[0]; color[1] = st.rgbConst[1]; color[2] = st.rgbConst[2]; break;
-		case STAGECOLOR_WAVE: color[0] = color[1] = color[2] = VK_EvalStageWave( st.rgbWave, timeSeconds ); break;
+		case STAGECOLOR_WAVE: color[0] = color[1] = color[2] = VK_EvalStageRgbWave( st.rgbWave, timeSeconds ); break;
 		default: break;
+		}
+		if ( st.identityLight && st.rgbGen != STAGECOLOR_WAVE )
+		{
+			VectorScale( color, VK_IdentityLightColor(), color );
 		}
 		switch ( st.alphaGen )
 		{
@@ -159,6 +172,7 @@ static void VK_DrawQuadStages( const float corners[4][4], const std::vector<vkSh
 		VkDeviceSize offset = s_uiVertexCursor * sizeof( UiVertex );
 		vkCmdBindVertexBuffers( cmd, 0, 1, &vk.uiVertexBuffer, &offset );
 		vkCmdDraw( cmd, 6, 1, 0, 0 );
+		VK_DebugQuad( offset );
 		s_uiVertexCursor += 6;
 	}
 }
@@ -240,13 +254,48 @@ void VK_DrawQuad( float x0, float y0, float u0, float v0,
 	pc.viewportSize[0] = 640.0f;
 	pc.viewportSize[1] = 480.0f;
 	memcpy( pc.color, vk.drawColor, sizeof( pc.color ) );
+	if ( vk.overbrightBits )
+	{
+		// rgbGen vertex, as vanilla's shader for a plain picture has.
+		const std::vector<vkShaderStage_t> *stages = VK_GetShaderStages( img->name.c_str() );
+		if ( !stages || stages->empty() || ( *stages )[0].identityLight )
+		{
+			VectorScale( pc.color, VK_IdentityLightColor(), pc.color );
+		}
+	}
 	vkCmdPushConstants( cmd, vk.uiPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		0, sizeof( pc ), &pc );
 
 	VkDeviceSize offset = s_uiVertexCursor * sizeof( UiVertex );
 	vkCmdBindVertexBuffers( cmd, 0, 1, &vk.uiVertexBuffer, &offset );
 	vkCmdDraw( cmd, 6, 1, 0, 0 );
+	VK_DebugQuad( offset );
 
+	s_uiVertexCursor += 6;
+}
+
+// One picture as it is, for r_showImages.
+void VK_DrawImageQuad( const image_t *img, float x, float y, float w, float h )
+{
+	if ( s_uiVertexCursor + 6 > UI_VERTEX_BUFFER_CAPACITY * 6 )
+	{
+		return;
+	}
+	const UiVertex quad[4] = { { { x, y }, { 0, 0 } }, { { x + w, y }, { 1, 0 } }, { { x + w, y + h }, { 1, 1 } }, { { x, y + h }, { 0, 1 } } };
+	UiVertex *verts = (UiVertex *)vk.uiVertexBufferMapped + s_uiVertexCursor;
+	verts[0] = quad[0]; verts[1] = quad[1]; verts[2] = quad[2];
+	verts[3] = quad[0]; verts[4] = quad[2]; verts[5] = quad[3];
+	VK_InsertScenery();
+	vk.colorClean = false;
+	const VkCommandBuffer cmd = vk.activeCommandBuffer;
+	vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.uiPipeline );
+	vk.lastBoundPipeline = vk.uiPipeline;
+	vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.uiPipelineLayout, 0, 1, &img->descriptorSet, 0, nullptr );
+	const vkPushConstants_t pc = { { 640.0f, 480.0f }, {}, { 1.0f, 1.0f, 1.0f, 1.0f } };
+	vkCmdPushConstants( cmd, vk.uiPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof( pc ), &pc );
+	const VkDeviceSize offset = s_uiVertexCursor * sizeof( UiVertex );
+	vkCmdBindVertexBuffers( cmd, 0, 1, &vk.uiVertexBuffer, &offset );
+	vkCmdDraw( cmd, 6, 1, 0, 0 );
 	s_uiVertexCursor += 6;
 }
 
@@ -338,6 +387,7 @@ void RE_BeginFrame( stereoFrame_t stereoFrame )
 	}
 	vk.frameSequence++;
 	VK_FrameStatsBegin();
+	VK_DebugBeginFrame();
 
 	vkFrame_t &frame = vk.frames[vk.currentFrame];
 	vkWaitForFences( vk.device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX );
@@ -401,7 +451,13 @@ void RE_BeginFrame( stereoFrame_t stereoFrame )
 	VK_BeginFlareFrame( frame.commandBuffer );
 
 	VkClearValue clearValues[2];
-	clearValues[0].color = { { vk.clearColor[0], vk.clearColor[1], vk.clearColor[2], vk.clearColor[3] } };
+	float clearColor[4];
+	const bool debugClear = VK_DebugClearColor( clearColor );
+	if ( !debugClear )
+	{
+		memcpy( clearColor, vk.clearColor, sizeof( clearColor ) );
+	}
+	clearValues[0].color = { { clearColor[0], clearColor[1], clearColor[2], clearColor[3] } };
 	clearValues[1].depthStencil = { 1.0f, 0 };
 
 	VkRenderPassBeginInfo rpInfo = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
@@ -422,7 +478,8 @@ void RE_BeginFrame( stereoFrame_t stereoFrame )
 	vk.frameActive = true;
 	vk.scenery = vk.SCENERY_NONE;
 	vk.sceneDrawn = false;
-	vk.colorClean = vk.depthClean = true;
+	vk.colorClean = !debugClear;
+	vk.depthClean = true;
 	s_uiVertexCursor = 0;
 	// Each command buffer starts with no pipeline bound - force the first
 	// draw this frame (2D or 3D) to bind one rather than trusting last
@@ -444,6 +501,9 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 		return;
 	}
 
+	VK_DrawDebugLines( nullptr );
+	VK_DrawShowImages();
+	VK_PerformanceCounters();
 	const auto endStart = std::chrono::steady_clock::now();
 	if ( s_frameStats.started )
 	{
@@ -476,7 +536,7 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec )
 	}
 	// After that copy, as vanilla reads the frame without it.
 	const float gamma = VK_Gamma();
-	if ( gamma != 1.0f )
+	if ( gamma != 1.0f || vk.overbrightBits )
 	{
 		VK_DrawGamma( gamma );
 	}
@@ -813,14 +873,17 @@ static void VK_ReadbackPixelRGB( uint32_t x, uint32_t y, byte out[3] )
 	}
 	// R_GammaCorrect
 	static float s_tableGamma = 0.0f;
+	static int s_tableBits = 0;
 	static byte s_table[256];
 	const float gamma = VK_Gamma();
-	if ( gamma != s_tableGamma )
+	if ( gamma != s_tableGamma || vk.overbrightBits != s_tableBits )
 	{
 		s_tableGamma = gamma;
+		s_tableBits = vk.overbrightBits;
 		for ( int i = 0; i < 256; i++ )
 		{
-			s_table[i] = gamma == 1.0f ? i : (byte)std::min( 255.0f, 255.0f * powf( i / 255.0f, 1.0f / gamma ) + 0.5f );
+			const int value = gamma == 1.0f ? i : (int)( 255.0f * powf( i / 255.0f, 1.0f / gamma ) + 0.5f );
+			s_table[i] = (byte)std::min( 255, value << vk.overbrightBits );
 		}
 	}
 	for ( int k = 0; k < 3; k++ )

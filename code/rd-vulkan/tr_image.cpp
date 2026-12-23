@@ -330,6 +330,10 @@ void VK_UploadImage( image_t *img, const byte *pixels, int width, int height, bo
 		{
 			chain.emplace_back();
 			VK_MipMapLevel( prev, w, h, chain.back() );
+			if ( r_colorMipLevels->integer )
+			{
+				VK_ColorMipLevel( (int)chain.size(), chain.back() );
+			}
 			w >>= 1; h >>= 1;
 			if ( w < 1 ) w = 1;
 			if ( h < 1 ) h = 1;
@@ -444,6 +448,35 @@ VkDescriptorSet VK_GetPlainDescriptorSet( image_t *img, bool nearest )
 	return set;
 }
 
+// R_CreateDefaultImage. Registered under its name, so it is freed with the
+// others when a level doesn't use it.
+image_t *VK_DefaultImage( void )
+{
+	static const char *const name = "*default";
+	const auto known = vk.imagesByName.find( name );
+	if ( known != vk.imagesByName.end() )
+	{
+		VK_TouchImage( vk.images[known->second] );
+		return vk.images[known->second];
+	}
+	const int size = 16;
+	byte pixels[size * size * 4];
+	for ( int i = 0; i < size * size; i++ )
+	{
+		const int x = i % size, y = i / size;
+		const bool border = x == 0 || y == 0 || x == size - 1 || y == size - 1;
+		memset( pixels + i * 4, border ? 255 : 32, 4 );
+	}
+	image_t *img = new image_t();
+	img->name = name;
+	img->blendMode = BLEND_OPAQUE;
+	VK_UploadImage( img, pixels, size, size, true );
+	vk.imagesByName[name] = (qhandle_t)vk.images.size();
+	vk.images.push_back( img );
+	VK_TouchImage( img );
+	return img;
+}
+
 image_t *VK_CreateSolidImage( const char *name, byte r, byte g, byte b, byte a )
 {
 	image_t *img = new image_t();
@@ -522,6 +555,24 @@ image_t *VK_FindImage( const char *name, bool allowMipmap, bool allowCompress )
 			width = std::max( width >> 1, 1 );
 			height = std::max( height >> 1, 1 );
 		}
+	}
+
+	// r_intensity, as R_LightScaleTexture: brighter colours, for mipmapped
+	// images only and before their mipmaps are made.
+	if ( mipmap && r_intensity->value > 1.0f )
+	{
+		if ( scaled.empty() )
+		{
+			scaled.assign( data, data + (size_t)width * height * 4 );
+		}
+		for ( size_t i = 0; i < scaled.size(); i++ )
+		{
+			if ( ( i & 3 ) != 3 )
+			{
+				scaled[i] = (byte)std::min( 255, (int)( scaled[i] * r_intensity->value ) );
+			}
+		}
+		data = scaled.data();
 	}
 
 	image_t *img = new image_t();

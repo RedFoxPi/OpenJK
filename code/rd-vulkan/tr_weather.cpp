@@ -907,6 +907,8 @@ void VK_DrawWeatherEffects( const float *mvp, const refdef_t *fd )
 		VkDeviceSize offset = (VkDeviceSize)drawStart * sizeof( PolyVertex );
 		vkCmdBindVertexBuffers( cmd, 0, 1, &vk.weatherVertexBuffer, &offset );
 		vkCmdDraw( cmd, drawEnd - drawStart, 1, 0, 0 );
+		VK_DebugBuffers( vk.weatherVertexBuffer, offset, VK_NULL_HANDLE );
+		VK_DebugDraw( DEBUG_VERTEX_POLY, mvp, 0, drawEnd - drawStart );
 	};
 
 	for ( VulkanParticleCloud &cloud : s_particleClouds )

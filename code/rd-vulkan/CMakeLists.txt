@@ -133,6 +133,7 @@ if(BuildSPRdVulkan)
 		"${SPDir}/rd-vulkan/tr_marks.cpp"
 		"${SPDir}/rd-vulkan/tr_model.cpp"
 		"${SPDir}/rd-vulkan/tr_weather.cpp"
+		"${SPDir}/rd-vulkan/tr_debug.cpp"
 		)
 	source_group("renderer" FILES ${SPRDVulkanMainFiles})
 	set(SPRDVulkanFiles ${SPRDVulkanFiles} ${SPRDVulkanMainFiles})
@@ -187,6 +188,10 @@ if(BuildSPRdVulkan)
 	compile_and_embed_shader("glowblur.vert" "glowblur_vert_spv")
 	compile_and_embed_shader("glowblur.frag" "glowblur_frag_spv")
 	compile_and_embed_shader("gamma.frag" "gamma_frag_spv")
+	compile_and_embed_shader("debug.vert" "debug_vert_spv")
+	compile_and_embed_shader("debug.frag" "debug_frag_spv")
+	compile_and_embed_shader("normals.vert" "normals_vert_spv")
+	compile_and_embed_shader("normals.geom" "normals_geom_spv")
 
 	list(APPEND SPRDVulkanRendererIncludeDirectories ${SPRDVulkanShaderGenDir})
 
